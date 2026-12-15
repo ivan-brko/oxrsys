@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "NetworkReceiver.h"
+#include "QuestVideoPackets.h"
 #include "UsbNetworkLink.h"
 #include <FecCodec.h>
 
@@ -421,13 +422,20 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
 void NetworkReceiver::ReassembleFrame(const protocol::VideoPacketHeader& header,
                                       const uint8_t* payload, size_t payloadSize)
 {
+    // Drop inconsistent packets before they can replace the frame being reassembled.
+    if (!quest_video::IsPacketInFrame(header, header.totalPackets))
+    {
+        return;
+    }
+
     // FEC parity packet — store it separately
     if (header.flags & protocol::VIDEO_FLAG_FEC)
     {
-        if (header.frameIndex == pendingFrame_.frameIndex && pendingFrame_.totalPackets > 0)
+        if (header.frameIndex == pendingFrame_.frameIndex &&
+            quest_video::IsPacketInFrame(header, pendingFrame_.totalPackets))
         {
             uint32_t groupIdx = header.packetIndex;
-            if (groupIdx < pendingFrame_.fecGroupCount && !pendingFrame_.fecReceived[groupIdx])
+            if (!pendingFrame_.fecReceived[groupIdx])
             {
                 size_t fecOffset = groupIdx * protocol::MAX_PACKET_PAYLOAD;
                 memcpy(pendingFrame_.fecData.data() + fecOffset, payload,
@@ -502,7 +510,7 @@ void NetworkReceiver::ReassembleFrame(const protocol::VideoPacketHeader& header,
     }
 
     // Store this packet's data
-    if (header.packetIndex < header.totalPackets &&
+    if (quest_video::IsPacketInFrame(header, pendingFrame_.totalPackets) &&
         !pendingFrame_.packetReceived[header.packetIndex])
     {
         size_t offset = header.packetIndex * protocol::MAX_PACKET_PAYLOAD;
