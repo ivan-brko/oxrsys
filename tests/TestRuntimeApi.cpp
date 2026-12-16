@@ -28,6 +28,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -42,6 +43,7 @@
 #include <mach/thread_policy.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/param.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -5495,10 +5497,14 @@ bool LoopbackUdpRefused(uint16_t port)
     return refused;
 }
 
-int ConnectLoopbackTcp(uint16_t port)
+int ConnectLoopbackTcp(uint16_t port, int receiveBytes = 0)
 {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     REQUIRE(fd >= 0);
+    if (receiveBytes > 0)
+    {
+        REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBytes, sizeof(receiveBytes)) == 0);
+    }
     timeval timeout = {2, 0};
     REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     sockaddr_in address = {};
@@ -5830,6 +5836,18 @@ public:
         return text;
     }
 
+    // While the log still goes on.
+    bool Contains(const std::string& wanted) const
+    {
+        std::string text;
+        char buffer[4096];
+        for (ssize_t size = 0; (size = pread(fileno(file_), buffer, sizeof(buffer), text.size())) > 0;)
+        {
+            text.append(buffer, static_cast<size_t>(size));
+        }
+        return text.find(wanted) != std::string::npos;
+    }
+
 private:
     void Restore()
     {
@@ -5889,11 +5907,40 @@ private:
     std::filesystem::path parent_;
 };
 
+// The runtime's end of the video connection. The runtime runs in this process.
+int RuntimeVideoSocket()
+{
+    for (int fd = 0; fd < getdtablesize(); ++fd)
+    {
+        sockaddr_in own = {};
+        sockaddr_in peer = {};
+        socklen_t ownSize = sizeof(own);
+        socklen_t peerSize = sizeof(peer);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&own), &ownSize) == 0 && own.sin_family == AF_INET &&
+            own.sin_port == htons(oxr::protocol::VIDEO_PORT) &&
+            getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peerSize) == 0)
+        {
+            return fd;
+        }
+    }
+    return -1;
+}
+
+int64_t SteadyNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // The headset's video channel: collects what arrives until it is closed.
 class VideoChannel
 {
 public:
-    VideoChannel() : socket_(ConnectLoopbackTcp(oxr::protocol::VIDEO_PORT)), thread_([this] { Read(); }) {}
+    // receiveBytes: size of the headset's socket buffer, 0 for the usual one.
+    explicit VideoChannel(int receiveBytes = 0)
+        : socket_(ConnectLoopbackTcp(oxr::protocol::VIDEO_PORT, receiveBytes)), thread_([this] { Read(); })
+    {
+    }
     ~VideoChannel() { Close(); }
     VideoChannel(const VideoChannel&) = delete;
     VideoChannel& operator=(const VideoChannel&) = delete;
@@ -5902,16 +5949,21 @@ public:
     {
         if (thread_.joinable())
         {
+            closing_ = true;
             shutdown(socket_, SHUT_RDWR);
             thread_.join();
             close(socket_);
         }
     }
     size_t FramesWithVideo() const { return frames_.load(); }
+    // A headset that hangs: the socket stays open, but nobody reads it.
+    void StopReading() { hanging_ = true; }
+    void ReadAgain() { hanging_ = false; }
 
     // After Close.
     std::map<int64_t, oxr::protocol::TcpRenderPose> poses; // by presentationTimeNs
     std::map<int64_t, size_t> videoBytes;
+    std::map<int64_t, bool> keyframes;
     bool poseSizeChanged = false;
 
 private:
@@ -5919,7 +5971,7 @@ private:
     {
         oxr::protocol::TcpRecordHeader header = {};
         std::vector<uint8_t> payload;
-        while (ReadVideoRecord(socket_, header, payload))
+        while (WaitForData() && ReadVideoRecord(socket_, header, payload))
         {
             if (header.type == oxr::protocol::TcpRecordType::RenderPose)
             {
@@ -5933,12 +5985,24 @@ private:
                 oxr::protocol::TcpVideoNalHeader nal;
                 std::memcpy(&nal, payload.data(), sizeof(nal));
                 videoBytes[nal.presentationTimeNs] += payload.size() - sizeof(nal);
+                keyframes[nal.presentationTimeNs] |= (nal.flags & oxr::protocol::VIDEO_FLAG_KEYFRAME) != 0;
                 frames_ = videoBytes.size();
             }
         }
     }
 
+    bool WaitForData()
+    {
+        while (hanging_ && !closing_)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return !hanging_;
+    }
+
     int socket_;
+    std::atomic<bool> closing_{false};
+    std::atomic<bool> hanging_{false};
     std::atomic<size_t> frames_{0};
     std::thread thread_;
 };
@@ -5962,7 +6026,7 @@ struct LabScene
         lab::SampleMatch match = lab::SampleMatch::Exact;
     };
 
-    LabScene() : context({XR_KHR_METAL_ENABLE_EXTENSION_NAME})
+    LabScene() : context({XR_KHR_METAL_ENABLE_EXTENSION_NAME, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME})
     {
         XrReferenceSpaceCreateInfo spaceInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
         spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
@@ -6069,14 +6133,19 @@ struct LabScene
         lastLocated = frame.sample;
     }
 
-    void End(const Frame& frame, const Expected& expectedRecord)
+    // overlay: a second layer. newImage false: the last image once more, which takes less time.
+    void End(const Frame& frame, const Expected& expectedRecord,
+             const XrCompositionLayerBaseHeader* overlay = nullptr, bool newImage = true)
     {
-        uint32_t imageIndex = 0;
-        XR_CHECK(xrAcquireSwapchainImage(swapchain, nullptr, &imageIndex));
-        XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        waitInfo.timeout = XR_INFINITE_DURATION;
-        XR_CHECK(xrWaitSwapchainImage(swapchain, &waitInfo));
-        XR_CHECK(xrReleaseSwapchainImage(swapchain, nullptr));
+        if (newImage)
+        {
+            uint32_t imageIndex = 0;
+            XR_CHECK(xrAcquireSwapchainImage(swapchain, nullptr, &imageIndex));
+            XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            waitInfo.timeout = XR_INFINITE_DURATION;
+            XR_CHECK(xrWaitSwapchainImage(swapchain, &waitInfo));
+            XR_CHECK(xrReleaseSwapchainImage(swapchain, nullptr));
+        }
         XrCompositionLayerProjectionView views[2] = {};
         for (int eye = 0; eye < 2; ++eye)
         {
@@ -6090,18 +6159,19 @@ struct LabScene
         projection.space = stage;
         projection.viewCount = 2;
         projection.views = views;
-        const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+        const XrCompositionLayerBaseHeader* layers[] = {
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection), overlay};
         XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
         endInfo.displayTime = frame.displayTime;
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 1;
-        endInfo.layers = &layer;
+        endInfo.layerCount = overlay != nullptr ? 2 : 1;
+        endInfo.layers = layers;
         XR_CHECK(xrEndFrame(context.session, &endInfo));
         expected.push_back(expectedRecord);
     }
 
     // One frame that is submitted before the next one is asked for.
-    void PlainFrame(LoopbackTrackingPeer& peer, int64_t firstId, float headX,
+    Frame PlainFrame(LoopbackTrackingPeer& peer, int64_t firstId, float headX,
                     lab::SampleMatch match = lab::SampleMatch::Exact)
     {
         Send(peer, firstId, headX);
@@ -6109,6 +6179,36 @@ struct LabScene
         Begin();
         Locate(frame);
         End(frame, {frame.sample, frame.sample, frame.sample, match});
+        return frame;
+    }
+
+    // Afterwards the headset has stopped reading, data waits in the runtime's socket, and that socket takes no more:
+    // the next frame is refused from its first byte on.
+    void FillSocket(LoopbackTrackingPeer& peer, VideoChannel& video, int64_t firstId, int runtimeSocket)
+    {
+        video.StopReading();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto waiting = [&] {
+            int bytes = 0;
+            socklen_t size = sizeof(bytes);
+            REQUIRE(getsockopt(runtimeSocket, SOL_SOCKET, SO_NWRITE, &bytes, &size) == 0);
+            return bytes;
+        };
+        int before = 0;
+        do
+        {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            PlainFrame(peer, firstId, static_cast<float>(latest + 1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); // until this frame is sent
+            before = waiting();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (before < 100 || waiting() != before);
+        SetSendBuffer(runtimeSocket, 1);
+    }
+
+    static void SetSendBuffer(int socket, int bytes)
+    {
+        REQUIRE(setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0);
     }
 
     // Until video arrives, the hand is active and the prediction has settled.
@@ -6150,6 +6250,7 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
     std::vector<LabScene::Expected> expected;
     std::map<int64_t, oxr::protocol::TcpRenderPose> poses;
     std::map<int64_t, size_t> videoBytes;
+    std::map<int64_t, bool> keyframes;
     const auto idOf = [](int64_t sample) { return sample < 0 ? 0 : kFirstSampleId + sample * 11'111'111; };
     StderrCapture log;
     {
@@ -6211,6 +6312,7 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
         CHECK_FALSE(video.poseSizeChanged);
         poses = video.poses;
         videoBytes = video.videoBytes;
+        keyframes = video.keyframes;
     }
 
     lab::FileHeader header;
@@ -6276,12 +6378,12 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
     const size_t line = text.find("LabRecorder: session end: ");
     REQUIRE(line != std::string::npos);
     CHECK(text.find("LabRecorder: session end: ", line + 1) == std::string::npos);
-    unsigned count[7] = {};
+    unsigned count[8] = {};
     REQUIRE(std::sscanf(text.c_str() + line,
                         "LabRecorder: session end: %u frames submitted to a client, %u without a right hand for their "
                         "displayTime (the app asked for the hand %u times in all), %u with more than one "
-                        "xrLocateViews, samples: %u tie_broken %u ambiguous %u unmatched",
-                        &count[0], &count[1], &count[2], &count[3], &count[4], &count[5], &count[6]) == 7);
+                        "xrLocateViews, samples: %u tie_broken %u ambiguous %u unmatched %u unknown",
+                        &count[0], &count[1], &count[2], &count[3], &count[4], &count[5], &count[6], &count[7]) == 8);
     const auto countIf = [&](auto condition) {
         return static_cast<unsigned>(std::count_if(frames.begin(), frames.end(), condition));
     };
@@ -6293,6 +6395,8 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
     CHECK(count[4] == countIf([](const lab::MacFrame& frame) { return frame.match == lab::SampleMatch::TieBroken; }));
     CHECK(count[5] == 0);
     CHECK(count[6] == 8);
+    CHECK(count[7] == countIf([](const lab::MacFrame& frame) { return frame.match == lab::SampleMatch::Unknown; }));
+    CHECK(count[7] > 0); // the frames before the first packet
 
     // What the headset got is what the records say, for every frame since the start.
     std::map<int64_t, lab::MacFrame> byTime;
@@ -6306,7 +6410,7 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
             continue;
         }
         ++sent;
-        CHECK(frame.encode_start_ns >= frame.submitted_ns);
+        CHECK(frame.encode_start_ns > frame.submitted_ns); // another thread starts it
         CHECK(frame.copy_done_ns >= frame.encode_start_ns);
         CHECK(frame.encode_done_ns > frame.copy_done_ns);
         CHECK(frame.first_write_ns >= frame.encode_done_ns);
@@ -6314,6 +6418,7 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
         CHECK(frame.bytes > 0);
     }
     CHECK(sent >= expected.size() / 4);
+    size_t sentKeyframes = 0;
     CHECK(poses.size() >= sent);
     for (const auto& [time, pose] : poses)
     {
@@ -6327,8 +6432,12 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
         if (frame.outcome == lab::FrameOutcome::Sent)
         {
             CHECK(videoBytes[time] == frame.bytes);
+            CHECK(keyframes[time] == (frame.keyframe == 1));
+            sentKeyframes += frame.keyframe;
         }
     }
+    CHECK(sentKeyframes > 0);
+    CHECK(sentKeyframes < sent);
     CHECK(movedOn > 0); // the fault of 1.3.0 is still there, and the records show it
 
     const std::vector<lab::Event> events = folder.Read<lab::Event>("mac-events.labrec", header);
@@ -6424,4 +6533,322 @@ TEST_CASE("Without a lab folder the stream is as before", "[runtime][lab][loopba
     }
     CHECK_FALSE(std::filesystem::exists(folder.path / "mac-frames.labrec"));
     CHECK(std::filesystem::exists(folder.path / "mac-events.labrec") == used);
+}
+
+TEST_CASE("After a write error no frame carries an old sample id", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("write-error");
+    StderrCapture log;
+    std::map<int64_t, oxr::protocol::TcpRenderPose> poses;
+    int64_t lastBeforeTheEnd = 0;
+    {
+        LabScene scene;
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+
+        // From now on the runtime's file for the frames refuses every write.
+        int recordFile = -1;
+        const std::string path = std::filesystem::canonical(folder.path / "mac-frames.labrec").string();
+        for (int fd = 0; fd < getdtablesize() && recordFile < 0; ++fd)
+        {
+            char name[MAXPATHLEN] = {};
+            recordFile = fcntl(fd, F_GETPATH, name) == 0 && path == name ? fd : -1;
+        }
+        REQUIRE(recordFile >= 0);
+        const int readOnly = open("/dev/null", O_RDONLY);
+        REQUIRE(dup2(readOnly, recordFile) == recordFile);
+        close(readOnly);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::vector<LabScene::Frame> recorded;
+        while (!log.Contains("recording ends here"))
+        {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            recorded.push_back(scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1)));
+        }
+        lastBeforeTheEnd = scene.latest;
+        REQUIRE(recorded.size() > 10);
+        const LabScene::Frame old = recorded[recorded.size() - 10]; // certainly before the end
+        for (int i = 0; i < 20; ++i)
+        {
+            scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+            LabScene::Frame frame = scene.Wait();
+            scene.Begin();
+            scene.Locate(frame);
+            scene.End(i % 2 == 0 ? frame : old, {}); // also one whose sample was still known
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        video.Close();
+        poses = video.poses;
+    }
+    size_t known = 0;
+    size_t afterTheEnd = 0;
+    for (const auto& [time, pose] : poses)
+    {
+        // The head's x is the number of its sample here.
+        const int64_t sample = std::lround(pose.position[0]);
+        const int64_t id = lab::JoinId(pose.reserved, pose.reserved2);
+        CAPTURE(sample);
+        CHECK((id == 0 || id == kFirstSampleId + sample * 11'111'111));
+        known += id != 0;
+        if (sample > lastBeforeTheEnd)
+        {
+            CHECK(id == 0);
+            ++afterTheEnd;
+        }
+    }
+    CHECK(known > 10);
+    CHECK(afterTheEnd > 10);
+}
+
+TEST_CASE("A layer fixed to the hand does not change the recorded hand", "[runtime][lab][loopback][usb-only]")
+{
+    const bool cylinder = GENERATE(false, true);
+    CAPTURE(cylinder);
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("hand-layer");
+    std::vector<LabScene::Expected> expected;
+    {
+        LabScene scene;
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+
+        scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+        LabScene::Frame frame = scene.Wait();
+        scene.Begin();
+        scene.Locate(frame);
+        // The runtime has the next frame's poses when it places the layer.
+        scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+        scene.Wait();
+
+        XrSwapchainSubImage image = {};
+        image.swapchain = scene.swapchain;
+        image.imageRect.extent = {16, 16};
+        XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        quad.space = scene.hand;
+        quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        quad.subImage = image;
+        quad.pose.orientation.w = 1.0f;
+        quad.size = {0.1f, 0.1f};
+        XrCompositionLayerCylinderKHR curved = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        curved.space = scene.hand;
+        curved.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        curved.subImage = image;
+        curved.pose.orientation.w = 1.0f;
+        curved.radius = 1.0f;
+        curved.centralAngle = 1.0f;
+        curved.aspectRatio = 2.0f;
+        scene.End(frame, {frame.sample, frame.sample},
+                  cylinder ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&curved)
+                           : reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad));
+        expected = scene.expected;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        video.Close();
+    }
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    REQUIRE_FALSE(frames.empty());
+    CHECK(frames.back().sample_id == kFirstSampleId + expected.back().sample * 11'111'111);
+    CHECK(frames.back().hand_sample_id == frames.back().sample_id);
+    CHECK(std::lround(frames.back().hand.position[0]) == expected.back().sample);
+}
+
+TEST_CASE("The drawn head is in room space when the app draws in LOCAL", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("local");
+    XrPosef leftEye = {};
+    int64_t sample = -1;
+    {
+        LabScene scene;
+        XrReferenceSpaceCreateInfo info = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        info.poseInReferenceSpace.orientation.w = 1.0f;
+        XrSpace local = XR_NULL_HANDLE;
+        XR_CHECK(xrCreateReferenceSpace(scene.context.session, &info, &local));
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+        scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+        LabScene::Frame frame = scene.Wait();
+        sample = scene.latest;
+        scene.Begin();
+        const XrSpace room = std::exchange(scene.stage, local);
+        scene.Locate(frame);
+        leftEye = frame.views[0].pose;
+        scene.End(frame, {});
+        scene.stage = room;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        video.Close();
+    }
+    // LOCAL starts at the first head, 1.5 m above the floor.
+    CHECK(std::fabs(leftEye.position.y) < 0.01f);
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    REQUIRE_FALSE(frames.empty());
+    const lab::MacFrame& last = frames.back();
+    CHECK(last.sample_id == kFirstSampleId + sample * 11'111'111);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        CHECK(std::fabs(last.drawn_head.position[axis] - last.sent_head.position[axis]) < 0.001f);
+    }
+    CHECK(std::fabs(last.drawn_head.position[1] - 1.5f) < 0.01f);
+}
+
+TEST_CASE("Lab records tell which frames were never encoded", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("bursts");
+    StderrCapture log;
+    std::map<int64_t, size_t> videoBytes;
+    constexpr int kBursts = 30;
+    constexpr int kBurst = 12;
+    {
+        LabScene scene;
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+        for (int burst = 0; burst < kBursts; ++burst)
+        {
+            // All at once, so that newer frames come while older ones wait, or with enough time between them to fill
+            // all places of the encoder.
+            scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+            LabScene::Frame frame;
+            for (int i = 0; i < kBurst; ++i)
+            {
+                frame = scene.Wait();
+            }
+            scene.Locate(frame);
+            for (int i = 0; i < kBurst; ++i)
+            {
+                XR_CHECK(xrBeginFrame(scene.context.session, nullptr));
+                scene.End(frame, {}, nullptr, i == 0);
+                if (burst % 2 == 1)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(500));
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        video.Close();
+        videoBytes = video.videoBytes;
+    }
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    REQUIRE(frames.size() >= static_cast<size_t>(kBursts * kBurst));
+    std::map<lab::FrameOutcome, size_t> outcomes;
+    for (const lab::MacFrame& frame : frames)
+    {
+        ++outcomes[frame.outcome];
+        CHECK(frame.outcome != lab::FrameOutcome::Unknown);
+        CHECK((frame.outcome == lab::FrameOutcome::Sent) == (videoBytes.count(frame.submitted_ns) == 1));
+        if (frame.outcome == lab::FrameOutcome::Replaced || frame.outcome == lab::FrameOutcome::EncodeFailed)
+        {
+            CHECK(frame.encode_done_ns == 0);
+            CHECK(frame.first_write_ns == 0);
+        }
+    }
+    CHECK(outcomes[lab::FrameOutcome::Replaced] > 0);
+    CHECK(outcomes[lab::FrameOutcome::EncodeFailed] > 0);
+    // The encoder counts what it dropped. A frame that was passed over for a newer one is not among them.
+    const std::string text = log.Text();
+    const size_t line = text.find("VideoEncoder: Shut down (submitted=");
+    REQUIRE(line != std::string::npos);
+    unsigned long submitted = 0;
+    unsigned long dropped = 0;
+    REQUIRE(std::sscanf(text.c_str() + line, "VideoEncoder: Shut down (submitted=%lu dropped=%lu", &submitted,
+                        &dropped) == 2);
+    CHECK(outcomes[lab::FrameOutcome::EncodeFailed] == dropped);
+}
+
+TEST_CASE("The first write of a lab record comes after the pose message", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("first-write");
+    int64_t readAgainNs = 0;
+    {
+        LabScene scene;
+        VideoChannel video(4096);
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+        const int runtimeSocket = RuntimeVideoSocket();
+        REQUIRE(runtimeSocket >= 0);
+        scene.FillSocket(peer, video, kFirstSampleId, runtimeSocket);
+
+        // The pose message of this frame waits for the headset, less than the 100 ms after which it is given up.
+        scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        readAgainNs = SteadyNowNs();
+        LabScene::SetSendBuffer(runtimeSocket, 131072);
+        video.ReadAgain();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        video.Close();
+    }
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    REQUIRE_FALSE(frames.empty());
+    const lab::MacFrame& last = frames.back();
+    REQUIRE(last.outcome == lab::FrameOutcome::Sent);
+    CHECK(last.encode_done_ns < readAgainNs);
+    CHECK(last.first_write_ns >= readAgainNs);
+}
+
+TEST_CASE("Lab records tell which frames a hanging headset did not get", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("hanging");
+    {
+        LabScene scene;
+        VideoChannel video(4096);
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+        const int runtimeSocket = RuntimeVideoSocket();
+        REQUIRE(runtimeSocket >= 0);
+        scene.FillSocket(peer, video, kFirstSampleId, runtimeSocket);
+        // A piece is given up after 100 ms. Until then the send queue of two frames runs over.
+        for (int i = 0; i < 30; ++i)
+        {
+            scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        video.Close();
+    }
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    std::map<lab::FrameOutcome, size_t> outcomes;
+    int64_t refusedNs = 0;
+    for (const lab::MacFrame& frame : frames)
+    {
+        CAPTURE(frame.seq);
+        ++outcomes[frame.outcome];
+        CHECK(frame.outcome != lab::FrameOutcome::Unknown);
+        if (frame.outcome == lab::FrameOutcome::SendFailed)
+        {
+            CHECK(frame.first_write_ns > 0);
+            CHECK(frame.last_write_ns == 0);
+            refusedNs = refusedNs == 0 ? frame.first_write_ns : std::min(refusedNs, frame.first_write_ns);
+        }
+        if (frame.outcome == lab::FrameOutcome::SendDropped)
+        {
+            CHECK(frame.encode_done_ns > 0);
+            CHECK(frame.bytes > 0);
+            CHECK(frame.first_write_ns == 0);
+        }
+    }
+    CHECK(outcomes[lab::FrameOutcome::SendFailed] > 0);
+    CHECK(outcomes[lab::FrameOutcome::SendDropped] > 0);
+    for (const lab::MacFrame& frame : frames)
+    {
+        // The connection ends with the first refused piece.
+        CHECK((frame.outcome != lab::FrameOutcome::Sent || frame.last_write_ns <= refusedNs));
+    }
 }

@@ -232,7 +232,7 @@ static void LocateRelativePose(const LocatedWorldPose& thisPose, const LocatedWo
     }
 }
 
-XrResult Space::LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* location)
+XrResult Space::LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* location, bool forApp)
 {
     if (location == nullptr || baseSpace == nullptr)
     {
@@ -251,7 +251,7 @@ XrResult Space::LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* loca
 
     const uint32_t poseVersion = inputManager.GetPoseVersion();
     LocatedWorldPose thisPose = GetWorldPose(this, inputManager);
-    if (thisPose.rightGrip)
+    if (forApp && thisPose.rightGrip)
     {
         session_->RecordHand(time, thisPose.gripPose, poseVersion);
     }

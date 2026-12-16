@@ -25,12 +25,16 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/param.h>
 #include <unistd.h>
 
 using namespace oxrsys::lab_records;
@@ -697,6 +701,53 @@ TEST_CASE("Lab records survive threads that add values while the writer works", 
     }
 }
 
+TEST_CASE("Input manager forgets the samples when recording ends with a write error", "[lab]")
+{
+    LabFolder folder;
+    Recorder& recorder = Recorder::Get();
+    recorder.Start("test-commit");
+    REQUIRE(recorder.Recording());
+    TrackingReceiver receiver;
+    InputManager input;
+    input.SetTrackingReceiver(&receiver);
+    const auto update = [&](int64_t id) {
+        oxr::protocol::TrackingPacket packet = {};
+        packet.timestampNs = id;
+        packet.headPosition[0] = static_cast<float>(id);
+        packet.headOrientation[3] = 1.0f;
+        packet.rightControllerRot[3] = 1.0f;
+        packet.trackingFlags = oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE;
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        input.Update(0.0f);
+        return input.GetLabSamples(input.GetPoseVersion());
+    };
+    CHECK(update(101).head.id == 101);
+
+    const std::string path = std::filesystem::canonical(folder.path / "mac-frames.labrec").string();
+    int recordFile = -1;
+    for (int fd = 0; fd < getdtablesize() && recordFile < 0; ++fd)
+    {
+        char name[MAXPATHLEN] = {};
+        recordFile = fcntl(fd, F_GETPATH, name) == 0 && path == name ? fd : -1;
+    }
+    REQUIRE(recordFile >= 0);
+    const int readOnly = open("/dev/null", O_RDONLY);
+    REQUIRE(dup2(readOnly, recordFile) == recordFile);
+    close(readOnly);
+    recorder.Finish(recorder.BeginFrame(FrameNow(1)), lab::FrameOutcome::Sent);
+    for (int i = 0; i < 100 && recorder.Recording(); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    REQUIRE_FALSE(recorder.Recording());
+
+    const InputManager::LabSamples samples = update(102);
+    CHECK(input.GetHeadPose().position.x > 101.5f);
+    CHECK(samples.head.id == 0);
+    CHECK(samples.rightHandId == 0);
+    recorder.Stop();
+}
+
 // Not part of a normal run: ask for it by its tag, on a quiet machine.
 TEST_CASE("Cost of one million lab records", "[.lab-cost]")
 {
@@ -710,6 +761,16 @@ TEST_CASE("Cost of one million lab records", "[.lab-cost]")
     std::vector<int64_t> costs;
     costs.reserve(kRecords);
     int64_t matched = 0;
+    // Stand-ins for what Session and Space add, which this program does not contain: the lookup of the layer's space
+    // in the handle table, the space conversion and the name of the hand's component.
+    std::mutex handleMutex;
+    std::unordered_map<uint64_t, void*> handles;
+    for (uint64_t handle = 1; handle <= 64; ++handle)
+    {
+        handles[handle] = &handles;
+    }
+    const std::string bindingPath = "/user/hand/right/input/grip/pose";
+    const XrPosef origin = PoseAt(0.5f, 0.3f);
     for (int i = 0; i < kRecords; ++i)
     {
         if (i % kBatch == 0)
@@ -722,8 +783,23 @@ TEST_CASE("Cost of one million lab records", "[.lab-cost]")
         // All that one frame adds: two xrLocateViews, the hand, the search, the record, its stamps and its end.
         Locate(*history, i + 1, eyes, i + 1);
         Locate(*history, i + 1, eyes, i + 1);
-        history->hands.Push({i + 1, i + 1, eyes.poses[0]});
+        if (bindingPath.substr(bindingPath.find("/input/") + 7) == "grip/pose")
+        {
+            history->hands.Push({i + 1, i + 1, eyes.poses[0]});
+        }
         lab::MacFrame frame;
+        {
+            std::lock_guard<std::mutex> lock(handleMutex);
+            const auto space = handles.find(kSpace);
+            frame.reserved = space != handles.end() && space->second == nullptr ? 1 : 0;
+        }
+        const XrPosef head = HeadCentre(eyes.poses);
+        const glm::quat turn(origin.orientation.w, origin.orientation.x, origin.orientation.y, origin.orientation.z);
+        const glm::quat rotation = turn * glm::quat(head.orientation.w, head.orientation.x, head.orientation.y,
+                                                    head.orientation.z);
+        const glm::vec3 place = glm::vec3(origin.position.x, origin.position.y, origin.position.z) +
+                                turn * glm::vec3(head.position.x, head.position.y, head.position.z);
+        frame.drawn_head = {{place.x, place.y, place.z}, {rotation.x, rotation.y, rotation.z, rotation.w}};
         const DrawnSample drawn = Find(*history, eyes, i + 1);
         LocatedHand hand;
         FindHand(*history, i + 1, hand);

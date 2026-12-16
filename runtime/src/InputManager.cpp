@@ -427,7 +427,10 @@ void InputManager::UpdateFromStreaming()
     {
         return;
     }
-    if (recording)
+    // When recording has ended, the poses go on but their samples are not known any more: 0 once, not the last ids.
+    const bool changeSamples =
+        recording || latestLabSamples_.head.id != 0 || latestLabSamples_.rightHandId != 0;
+    if (changeSamples)
     {
         poseVersion_.fetch_add(1);
         std::atomic_thread_fence(std::memory_order_release);
@@ -514,10 +517,11 @@ void InputManager::UpdateFromStreaming()
                                            packet.rightControllerAimRot[1],
                                            packet.rightControllerAimRot[2]);
     }
-    if (recording)
+    if (changeSamples)
     {
         // An inactive controller keeps its last pose, so it keeps that pose's sample too.
-        labSamples.rightHandId = rightControllerActive ? labSamples.head.id : latestLabSamples_.rightHandId;
+        labSamples.rightHandId =
+            rightControllerActive || !recording ? labSamples.head.id : latestLabSamples_.rightHandId;
         StoreLabSamples(labSamples);
         poseVersion_.fetch_add(1, std::memory_order_release);
     }
