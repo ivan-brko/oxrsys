@@ -3985,13 +3985,11 @@ void XrApp::RunFrame()
 #if OXRSYS_LAB
         labSample_.view_state_flags =
             XR_SUCCEEDED(labLocateResult) ? static_cast<uint32_t>(viewState.viewStateFlags) : 0;
-        constexpr XrViewStateFlags kLabTracked =
-            XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
-            XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
-        constexpr uint32_t kLabValid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+        static_assert(lab::kValid == (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT));
+        static_assert(lab::kFullyTracked ==
+                      (lab::kValid | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT));
         const lab::Pose labRealHead = ToLabPose(BuildCurrentHeadPose());
-        lab::TheRun().OnRefresh(frameState.predictedDisplayTime,
-                                (labSample_.view_state_flags & kLabTracked) == kLabTracked, labRealHead);
+        lab::TheRun().OnRefresh(frameState.predictedDisplayTime, labSample_.view_state_flags, labRealHead);
 #if OXRSYS_LAB_MOTION
         if (lab::TheRun().PathOn())
         {
@@ -3999,7 +3997,7 @@ void XrApp::RunFrame()
             lab::Pose eyes[2] = {ToLabPose(views_[0].pose), ToLabPose(views_[1].pose)};
             labInjector_.OnRefresh(
                 lab::standard_v1::Evaluate(lab::TheRun().PathTimeNs(frameState.predictedDisplayTime)),
-                (labSample_.view_state_flags & kLabValid) == kLabValid, eyes);
+                (labSample_.view_state_flags & lab::kValid) == lab::kValid, eyes);
             views_[0].pose = ToXrPose(eyes[0]);
             views_[1].pose = ToXrPose(eyes[1]);
         }
@@ -4106,7 +4104,7 @@ void XrApp::RunFrame()
             labDrawnHead = {NormalizeQuaternion({q[0], q[1], q[2], q[3]}), {p[0], p[1], p[2]}};
         }
         labInterval.drawn_head = lab::Record(ToLabPose(labDrawnHead));
-        if ((labSample_.view_state_flags & kLabValid) == kLabValid)
+        if ((labSample_.view_state_flags & lab::kValid) == lab::kValid)
         {
             labInterval.real_head = lab::Record(labRealHead);
         }

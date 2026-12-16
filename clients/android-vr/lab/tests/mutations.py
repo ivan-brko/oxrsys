@@ -38,6 +38,26 @@ FAULTS = [
      "labInterval.presentation_time_us != labShownPresentationTimeUs_", "true"),
     ("sample time after sending", "records.Records.test_one_run", "XrApp.cpp",
      "labSample_.id = packet.timestampNs;", "labSample_.id = packet.timestampNs; labSample_.sample_ns = SteadyClockNowNs();"),
+    ("sample time after xrLocateViews", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "        labSample_.view_state_flags =\n",
+     "        labSample_.sample_ns = SteadyClockNowNs();\n        labSample_.view_state_flags =\n"),
+    ("sent time after Send", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;", "labSample_.sent_ns = labSent ? SteadyClockNowNs() : 0;"),
+    ("decoder output after the real release", "records.Records.test_stamps_are_on_the_right_side_of_the_calls",
+     "VideoDecoder.cpp", "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());\n#endif\n"
+     "        // Release to surface (render = true) so AImageReader receives the frame\n"
+     "        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);",
+     "#endif\n        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);\n"
+     "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());"),
+    ("end of frame before xrEndFrame", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "    XrResult endResult = xrEndFrame(session_, &endInfo);\n#if OXRSYS_LAB\n"
+     "    labInterval.end_ns = SteadyClockNowNs();\n",
+     "    labInterval.end_ns = SteadyClockNowNs();\n    XrResult endResult = xrEndFrame(session_, &endInfo);\n"
+     "#if OXRSYS_LAB\n"),
+    ("a worn headset never starts measuring", "records.Records.test_measuring_starts_while_the_headset_is_worn",
+     "LabRun.cpp", "(mustLieStill_ && HasMoved", "(HasMoved"),
+    ("full tracking needed without the path", "records.Records.test_measuring_starts_while_the_headset_is_worn",
+     "LabRun.cpp", "mustLieStill_ ? kFullyTracked : kValid", "kFullyTracked"),
     ("missing input buffer not recorded", "records.Records.test_lost_pieces", "VideoDecoder.cpp",
      "lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);", ""),
     ("pause does not end the run", "records.Records.test_ends", "main.cpp",

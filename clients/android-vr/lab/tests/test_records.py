@@ -79,8 +79,32 @@ class Records(ClientTest):
                 self.assertEqual(v["pose_source"], 3)
         self.assertEqual(seen, {(1, False), (1, True), (2, True)})
 
+    def test_stamps_are_on_the_right_side_of_the_calls(self):
+        out = self.client(order_text(), refreshes=600)
+        intervals = {v["display_ns"]: v for v in out.records["intervals"]}
+        self.assertGreater(len(out.records["samples"]), 590)
+        for s in out.records["samples"]:
+            locate, header, send = (out.calls[name, s["id"]] for name in ("locate", "header", "send"))
+            self.assertLessEqual(s["sample_ns"], locate[0], "sample time is taken before xrLocateViews")
+            self.assertLess(locate[1], s["sent_ns"], "sent time is taken after it")
+            self.assertLessEqual(s["sent_ns"], header[0], "and before the first byte is sent")
+            self.assertLess(header[0], send[0])
+            end = intervals[s["id"]]["end_ns"]
+            self.assertLessEqual(out.calls["end", s["id"]][1], end, "end of frame is taken after xrEndFrame")
+        outputs = [f for f in out.records["frames"] if f["decoder_output_ns"]]
+        self.assertGreater(len(outputs), 590)
+        for f in outputs:
+            release = out.calls["release", f["presentation_time_us"]]
+            self.assertLessEqual(f["decoder_output_ns"], release[0], "output time is taken before the release")
+            self.assertLess(f["last_submit_ns"], f["decoder_output_ns"])
+
+    def test_measuring_starts_while_the_headset_is_worn(self):
+        out = self.client(order_text(), refreshes=12000, worn=1, untracked_at=500)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual([e[1] for e in out.events if e[0] == "MeasureStart"], [DISPLAY_0 + (1 + 901 + 10801) * PERIOD])
+
     def test_steady_time_starts_again(self):
-        for options in ({"no_render_at": 500}, {"untracked_at": 500}, {"locate_fails_at": 500}, {"move_at": 501}):
+        for options in ({"no_render_at": 500}, {"invalid_at": 500}, {"locate_fails_at": 500}):
             with self.subTest(options):
                 out = self.client(order_text(), refreshes=12700, **options)
                 start = [e[1] for e in out.events if e[0] == "MeasureStart"]

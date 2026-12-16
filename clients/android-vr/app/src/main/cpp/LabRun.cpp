@@ -66,13 +66,14 @@ bool HasMoved(const Pose& from, const Pose& to)
 
 // --- StartClock -----------------------------------------------------------------------------------------------------
 
-void StartClock::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
+void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
-    if (!tracked)
+    const uint32_t needed = mustLieStill_ ? kFullyTracked : kValid;
+    if ((viewStateFlags & needed) != needed)
     {
         steady_ = false;
     }
-    else if (!steady_ || HasMoved(steadyHead_, realHead))
+    else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead)))
     {
         steady_ = true;
         steadySinceNs_ = displayNs;
@@ -149,6 +150,7 @@ void Run::TakeOrder(const char* filesFolder)
     CopyText(header_.path_sha256, order.pathSha256);
     endDeadlineNs_ = EndDeadlineNs(bootNowNs, wallNowS, order.endS);
     startClock_.SetWarmup(order.warmupS);
+    startClock_.SetMustLieStill(order.path != "none");
 #if OXRSYS_LAB_MOTION
     pathStartLimitNs_ = bootNowNs + kPathStartLimitNs;
 #endif
@@ -240,12 +242,13 @@ void Run::RecordExit(ExitReason reasonIfNone)
     recorder_.Event(EventType::Exit, ClockNs(CLOCK_MONOTONIC), static_cast<int64_t>(endReason_.load()));
 }
 
-void Run::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
+void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
 #if OXRSYS_LAB_MOTION
+    const bool tracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
     const bool moving = startClock_.PathStartNs() != 0;
 #endif
-    AdvanceStartClock(displayNs, tracked, realHead);
+    AdvanceStartClock(displayNs, viewStateFlags, realHead);
 #if OXRSYS_LAB_MOTION
     if (pathOn_ && !moving && startClock_.PathStartNs() != 0)
     {
@@ -271,14 +274,14 @@ void Run::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
 #endif
 }
 
-void Run::AdvanceStartClock(int64_t displayNs, bool tracked, const Pose& realHead)
+void Run::AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
     if (!active_)
     {
         return;
     }
     const bool measuring = startClock_.MeasureStartNs() != 0;
-    startClock_.OnRefresh(displayNs, tracked, realHead);
+    startClock_.OnRefresh(displayNs, viewStateFlags, realHead);
     if (!measuring && startClock_.MeasureStartNs() != 0)
     {
         recorder_.Event(EventType::MeasureStart, displayNs);

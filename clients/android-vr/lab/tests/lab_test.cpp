@@ -324,12 +324,14 @@ static void TestMoved()
 
 static void TestStartClock()
 {
-    const auto run = [](int64_t warmupS, int64_t pictureAt, int64_t lostAt, int64_t movedAt) {
+    const auto run = [](int64_t warmupS, int64_t pictureAt, int64_t lostAt, int64_t movedAt, bool still = true,
+                        uint32_t lostFlags = 7) {
         StartClock clock;
         clock.SetWarmup(warmupS);
+        clock.SetMustLieStill(still);
         for (int64_t n = 1; n < 70000; ++n)
         {
-            clock.OnRefresh(n * kFrame, n != lostAt, At(movedAt != 0 && n >= movedAt ? 0.06 : 0, 0));
+            clock.OnRefresh(n * kFrame, n != lostAt ? 15 : lostFlags, At(movedAt != 0 && n >= movedAt ? 0.06 : 0, 0));
             if (n >= pictureAt)
             {
                 clock.OnPictureShown();
@@ -344,6 +346,9 @@ static void TestStartClock()
     CHECK(run(0, 3000, 0, 0) == std::pair<int64_t, int64_t>(3001, 3001 + steps(120))); // the picture comes last
     CHECK(run(0, 1, 500, 0) == std::pair(501 + steps(10), 501 + steps(10) + steps(120)));
     CHECK(run(0, 1, 0, 500) == std::pair(500 + steps(10), 500 + steps(10) + steps(120)));
+    CHECK(run(0, 1, 0, 500, false) == std::pair(1 + steps(10), 1 + steps(10) + steps(120))); // worn
+    CHECK(run(0, 1, 500, 0, false, 3) == std::pair(1 + steps(10), 1 + steps(10) + steps(120))); // valid is enough
+    for (const uint32_t flags : {0, 1, 2, 13, 14}) CHECK(run(0, 1, 500, 0, false, flags) == std::pair(501 + steps(10), 501 + steps(10) + steps(120)));
     CHECK(run(0, 100000, 0, 0) == std::pair<int64_t, int64_t>(0, 0));
 }
 

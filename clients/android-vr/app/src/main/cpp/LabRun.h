@@ -15,6 +15,10 @@ namespace lab
 
 PoseF Record(const Pose& pose);
 
+// OpenXR's view state flags: position and orientation valid, and also tracked.
+inline constexpr uint32_t kValid = 3;
+inline constexpr uint32_t kFullyTracked = 15;
+
 // More than 5 cm or 10 degrees.
 bool HasMoved(const Pose& from, const Pose& to);
 
@@ -23,8 +27,11 @@ class StartClock
 {
 public:
     void SetWarmup(int64_t warmupS) { warmupS_ = warmupS; }
-    // Once per refresh, with the real headset. Steady means: tracked in 6DOF and not moved, in every refresh for 10 s.
-    void OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead);
+    // With the path on the headset lies still. Without it someone may wear the headset and move.
+    void SetMustLieStill(bool mustLieStill) { mustLieStill_ = mustLieStill; }
+    // Once per refresh, with the real headset and OpenXR's view state flags. Steady means for 10 s in every refresh:
+    // valid, or fully tracked and not moved if the headset must lie still.
+    void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
     void OnPictureShown() { pictureShown_ = true; }
     // Before PathStart: the 10 s start again, and the next connection has to show a picture of its own.
     void OnConnectionLost();
@@ -34,6 +41,7 @@ public:
 
 private:
     int64_t warmupS_ = 0;
+    bool mustLieStill_ = false;
     bool pictureShown_ = false;
     bool steady_ = false;
     int64_t steadySinceNs_ = 0;
@@ -60,10 +68,11 @@ public:
     // After the network has stopped: writes what is left and closes the files.
     void Finish() { recorder_.Finish(); }
 
-    // Render thread, after xrLocateViews. With the path on, also the safety stops.
-    void OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead);
+    // Render thread, after xrLocateViews. Flags 0 if it failed. With the path on, also the safety
+    // stops.
+    void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
     // Render thread, in a refresh that OpenXR does not want drawn. Nothing is located there, so it is not steady.
-    void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, false, {}); }
+    void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, 0, {}); }
     // Render thread, when a new picture was given to the compositor.
     void OnPictureShown();
     // Render thread, before the app connects again.
@@ -86,7 +95,7 @@ public:
     Recorder& Records() { return recorder_; }
 
 private:
-    void AdvanceStartClock(int64_t displayNs, bool tracked, const Pose& realHead);
+    void AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
 
     bool active_ = false;
     QuestFileHeader header_;
