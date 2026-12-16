@@ -19,6 +19,18 @@ PoseF Record(const Pose& pose);
 inline constexpr uint32_t kValid = 3;
 inline constexpr uint32_t kFullyTracked = 15;
 
+struct Change
+{
+    double metres = 0.0;
+    double degrees = 0.0;
+    // A pose that is not a number counts as more.
+    bool IsMoreThan(double metresLimit, double degreesLimit) const
+    {
+        return !(metres <= metresLimit && degrees <= degreesLimit);
+    }
+};
+Change ChangeOf(const Pose& from, const Pose& to);
+
 // More than 5 cm or 10 degrees.
 bool HasMoved(const Pose& from, const Pose& to);
 
@@ -38,6 +50,9 @@ public:
 
     // True from the first time that tracking was steady for 10 s, with or without a connection.
     bool WasSteady() const { return wasSteady_; }
+    // How often movement, not lost tracking, has started the 10 s again, and how large the last one was.
+    int Movements() const { return movements_; }
+    const Change& LastMovement() const { return lastMovement_; }
     int64_t PathStartNs() const { return pathStartNs_; }       // 0: not yet
     int64_t MeasureStartNs() const { return measureStartNs_; } // 0: not yet
 
@@ -47,7 +62,9 @@ private:
     bool pictureShown_ = false;
     bool steady_ = false;
     int64_t steadySinceNs_ = 0;
-    Pose steadyHead_;
+    Pose steadyHead_;              // at the beginning of the present 10 s, then at the end of the first 10 s
+    int movements_ = 0;
+    Change lastMovement_;
     bool wasSteady_ = false;
     bool connectionLost_ = false;  // since the last refresh
     int64_t connectedSinceNs_ = 0; // the refresh after the last lost connection
@@ -73,8 +90,7 @@ public:
     // After the network has stopped: writes what is left and closes the files.
     void Finish() { recorder_.Finish(); }
 
-    // Render thread, after xrLocateViews. Flags 0 if it failed. With the path on, also the safety
-    // stops.
+    // Render thread, after xrLocateViews. Flags 0 if it failed. With the path on, also the safety stops.
     void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
     // Render thread, in a refresh that OpenXR does not want drawn. Nothing is located there, so it is not steady.
     void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, 0, {}); }
@@ -111,8 +127,13 @@ private:
 #if OXRSYS_LAB_MOTION
     // Safety stops that count time, with the same clock as the end time.
     void CheckPathTimes(int64_t bootNowNs);
+    // Safety stops for a headset that someone lifts. Before the stop is armed small tracking corrections are allowed.
+    void CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose& realHead);
+    void EndAsMoved(const char* rule, const Change& change);
 
     bool pathOn_ = false;
+    bool firstHeadKnown_ = false;
+    Pose firstHead_;                 // the real headset when it was fully tracked for the first time after the order
     bool stopOnMovement_ = false;
     Pose startHead_;                 // the real headset when it had been steady for the first time
     int64_t notTrackedSinceNs_ = 0;  // display time, while the path moves. 0: fully tracked

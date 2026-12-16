@@ -52,8 +52,14 @@ struct Options
 {
     long refreshes = 500;       // then Android destroys the activity
     long worn = 0;              // someone wears the headset: it moves by 30 cm and 40 degrees all the time
-    long move_at = 0;           // the real headset moves 6 cm to the side
-    long turn_at = 0;           // the real headset turns by 12 degrees
+    long move_at = 0;           // the real headset moves to the side
+    long move2_at = 0;          // and once more
+    long move3_at = 0;          // and again
+    long move_by = 60;          // mm, each time
+    long turn_at = 0;           // the real headset turns
+    long turn_by = 12;          // degrees
+    long creep = 0;             // the real headset slides by so many micrometres per refresh
+    long lift_at = 0;           // someone puts the headset on within 2 s (50 cm, 70 degrees) and then sits still
     long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
     long untracked_at = 0;      // one refresh without position tracking
     long untracked_for = 1;     // or more
@@ -620,8 +626,18 @@ static void RealHead(lab::Pose* head)
         yaw += 40 * std::sin(t);
         x += 0.3 * std::sin(0.7 * t);
     }
-    if (options.move_at != 0 && refresh >= options.move_at) x += 0.06;
-    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += 12;
+    if (options.move_at != 0 && refresh >= options.move_at) x += 0.001 * options.move_by;
+    if (options.move2_at != 0 && refresh >= options.move2_at) x += 0.001 * options.move_by;
+    if (options.move3_at != 0 && refresh >= options.move3_at) x += 0.001 * options.move_by;
+    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += options.turn_by;
+    x += 1e-6 * (double)(options.creep * refresh);
+    if (options.lift_at != 0 && refresh >= options.lift_at)
+    {
+        double part = std::min(1.0, (double)(refresh - options.lift_at) / 180);
+        part = part * part * (3 - 2 * part);
+        x += part * (0.5 + 0.01 * std::sin(3.1 * t));
+        yaw += part * (70 + 2 * std::sin(2.3 * t));
+    }
     if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
     const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
     head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
@@ -892,7 +908,8 @@ int main(int count, char** arguments)
     folder = arguments[1];
     std::map<std::string, long*> names = {
 #define OPTION(name) {#name, &options.name}
-        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at), OPTION(shift_at), OPTION(untracked_at),
+        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
+        OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(stop_at), OPTION(pause_at),

@@ -29,9 +29,13 @@ constexpr int64_t kSteadyNs = 10000000000;
 constexpr int64_t kPathStartLimitNs = 90000000000; // after the order
 constexpr int64_t kNoPictureNs = 10000000000;      // while the path moves
 constexpr int64_t kTrackingLostNs = 500000000;     // while the path moves
+// Before the movement stop is armed: more than this is a person, not a correction of the tracking.
+constexpr int kMovementsLimit = 3;
+constexpr double kFarMetres = 0.20;
+constexpr double kFarDegrees = 30.0;
 #endif
 constexpr double kMovedMetres = 0.05;
-constexpr double kMovedRadians = 10.0 * 3.14159265358979323846 / 180.0;
+constexpr double kMovedDegrees = 10.0;
 
 int64_t ClockNs(clockid_t clock)
 {
@@ -55,14 +59,18 @@ PoseF Record(const Pose& pose)
     return record;
 }
 
-bool HasMoved(const Pose& from, const Pose& to)
+Change ChangeOf(const Pose& from, const Pose& to)
 {
     const Vec3 way = Add(to.p, Scale(from.p, -1.0));
     const Quat turn = Multiply({-from.q.x, -from.q.y, -from.q.z, from.q.w}, to.q);
     const double angle =
         2.0 * std::atan2(std::sqrt(turn.x * turn.x + turn.y * turn.y + turn.z * turn.z), std::fabs(turn.w));
-    // Written so that a pose that is not a number counts as moved.
-    return !(std::sqrt(way.x * way.x + way.y * way.y + way.z * way.z) <= kMovedMetres && angle <= kMovedRadians);
+    return {std::sqrt(way.x * way.x + way.y * way.y + way.z * way.z), angle * 180.0 / 3.14159265358979323846};
+}
+
+bool HasMoved(const Pose& from, const Pose& to)
+{
+    return ChangeOf(from, to).IsMoreThan(kMovedMetres, kMovedDegrees);
 }
 
 // --- StartClock -----------------------------------------------------------------------------------------------------
@@ -76,9 +84,17 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
     }
     else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead)))
     {
+        if (steady_)
+        {
+            ++movements_;
+            lastMovement_ = ChangeOf(steadyHead_, realHead);
+        }
         steady_ = true;
         steadySinceNs_ = displayNs;
-        steadyHead_ = realHead;
+        if (!wasSteady_)
+        {
+            steadyHead_ = realHead;
+        }
     }
     if (connectionLost_)
     {
@@ -86,7 +102,11 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
         connectedSinceNs_ = displayNs;
     }
     const bool steadyNow = steady_ && displayNs - steadySinceNs_ >= kSteadyNs;
-    wasSteady_ = wasSteady_ || steadyNow;
+    if (steadyNow && !wasSteady_)
+    {
+        wasSteady_ = true;
+        steadyHead_ = realHead; // from now on movement counts from here
+    }
     if (pathStartNs_ == 0 && pictureShown_ && steadyNow && displayNs - connectedSinceNs_ >= kSteadyNs)
     {
         pathStartNs_ = displayNs;
@@ -255,6 +275,7 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
 #if OXRSYS_LAB_MOTION
     const bool tracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
     const bool moving = startClock_.PathStartNs() != 0;
+    const int movementsBefore = startClock_.Movements();
 #endif
     AdvanceStartClock(displayNs, viewStateFlags, realHead);
 #if OXRSYS_LAB_MOTION
@@ -267,13 +288,14 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
     if (pathOn_ && !stopOnMovement_)
     {
         // Not before the headset was steady: its tracking may correct itself after the app has started.
+        CheckMovementBeforeArmed(movementsBefore, tracked, realHead);
         stopOnMovement_ = startClock_.WasSteady();
         startHead_ = realHead;
     }
     else if (pathOn_ && tracked && HasMoved(startHead_, realHead))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
-        RequestEnd(ExitReason::HeadsetMoved);
+        EndAsMoved("change since the stop was armed", ChangeOf(startHead_, realHead));
     }
     if (tracked || !moving)
     {
@@ -289,6 +311,51 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
     }
 #endif
 }
+
+#if OXRSYS_LAB_MOTION
+void Run::CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose& realHead)
+{
+    if (!tracked)
+    {
+        return;
+    }
+    if (!firstHeadKnown_)
+    {
+        firstHeadKnown_ = true;
+        firstHead_ = realHead;
+    }
+    const Change sinceFirst = ChangeOf(firstHead_, realHead);
+    const Change& last = startClock_.LastMovement();
+    if (startClock_.Movements() != movementsBefore)
+    {
+        LOGI("LAB movement %d before the stop is armed: %.1f cm, %.1f degrees; since the first tracked pose %.1f cm, "
+             "%.1f degrees", startClock_.Movements(), last.metres * 100.0, last.degrees, sinceFirst.metres * 100.0,
+             sinceFirst.degrees);
+    }
+    if (sinceFirst.IsMoreThan(kFarMetres, kFarDegrees))
+    {
+        EndAsMoved("change since the first tracked pose", sinceFirst);
+    }
+    else if (startClock_.Movements() >= kMovementsLimit)
+    {
+        EndAsMoved("third movement before the stop was armed", last);
+    }
+    else if (startClock_.WasSteady())
+    {
+        LOGI("LAB movement stop armed: since the first tracked pose %.1f cm, %.1f degrees", sinceFirst.metres * 100.0,
+             sinceFirst.degrees);
+    }
+}
+
+void Run::EndAsMoved(const char* rule, const Change& change)
+{
+    if (endReason_.load() == ExitReason::Unknown)
+    {
+        LOGE("LAB headset moved, %s: %.1f cm, %.1f degrees", rule, change.metres * 100.0, change.degrees);
+    }
+    RequestEnd(ExitReason::HeadsetMoved);
+}
+#endif
 
 void Run::AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {

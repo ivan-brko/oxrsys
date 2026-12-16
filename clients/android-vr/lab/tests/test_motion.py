@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """The replayed path at both ends and its safety stops, checked with the separate code of path_reference.py."""
 import math
+import re
 import unittest
 
 import path_reference as ref
@@ -177,6 +178,57 @@ class Motion(ClientTest):
                 self.assertEqual((out.ends[-1][0], out.ends[-1][2]), (last, 0))
                 self.assertNotIn("PathStart", [e[0] for e in out.events])
 
+    def test_lifted_before_the_stop_is_armed(self):
+        first, third = "change since the first tracked pose", "third movement before the stop was armed"
+        lost = {"untracked_at": 400, "untracked_for": 10}
+        for options, rules, last in (
+                ({"lift_at": 180}, (first, third), range(181, 360)),
+                ({"lift_at": 810}, (first, third), range(811, PATH_START)),
+                # Put on while tracking is lost: this is no movement of a tracked headset.
+                ({"lift_at": 180, "untracked_at": 170, "untracked_for": 300}, (first,), [470]),
+                ({"lift_at": 180, "untracked_at": 170, "untracked_for": 300, "drop_at": 200}, (first,), [470]),
+                ({"move_at": 405, "move_by": 210, **lost}, (first,), [410]),
+                ({"turn_at": 405, "turn_by": 31, **lost}, (first,), [410]),
+                # 18 cm in all
+                ({"move_at": 200, "move2_at": 400, "move3_at": 600}, (third,), [600]),
+                ({"move_at": 200, "move2_at": 600, "move3_at": 900, "drop_at": 300}, (third,), [900])):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=PATH_START + 1200, **options)
+                self.assertEqual(self.exit_reason(out), "HeadsetMoved")
+                self.assertIn(out.ends[-1][0], last)
+                self.assertEqual(out.ends[-1][2], 0)  # shows nothing
+                self.assertNotIn("PathStart", [e[0] for e in out.events])
+                found = re.findall(r"LAB headset moved, (.*): ([\d.]+) cm, ([\d.]+) degrees", out.log)
+                self.assertEqual(len(found), 1)
+                rule, way, turn = found[0][0], float(found[0][1]), float(found[0][2])
+                self.assertIn(rule, rules)
+                if "lift_at" not in options:
+                    self.assertAlmostEqual(way, options.get("move_by", 60) / 10 if "move_at" in options else 0, delta=0.3)
+                    self.assertAlmostEqual(turn, options.get("turn_by", 0), delta=0.5)
+
+    def test_small_corrections_before_the_stop_is_armed(self):
+        lost = {"untracked_at": 400, "untracked_for": 10}
+        for options, start in (
+                ({"move_at": 45}, 45), ({"turn_at": 270}, 270),
+                ({"move_at": 200, "move2_at": 700}, 700), ({"move_at": 200, "turn_at": 700}, 700),
+                # Lost tracking is no movement, and before the first tracked pose nothing counts.
+                ({"move_at": 100, "move2_at": 300, **lost}, 410),
+                ({"move_at": 405, "move_by": 190, **lost}, 410), ({"turn_at": 405, "turn_by": 29, **lost}, 410),
+                ({"move_at": 20, "move_by": 500, "untracked_at": 1, "untracked_for": 49}, 50)):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=PATH_START + 900, **options)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertEqual(self.path_start(out), start + PATH_START - 1)
+                self.assertEqual(out.log.count("LAB movement stop armed"), 1)
+
+    def test_slow_creep_across_a_reconnect(self):
+        # Armed at 10 s, then the path starts later, 3 cm further on. 5 cm count from the pose at arming.
+        out = self.client(motion_order(), refreshes=3900, drop_at=800, creep=35)
+        self.assertLess(self.path_start(out), 1900)
+        self.assertEqual(self.exit_reason(out), "HeadsetMoved")
+        self.assertAlmostEqual(out.ends[-1][0], PATH_START + 1429, delta=120)
+        self.assertIn("LAB headset moved, change since the stop was armed: 5.0 cm", out.log)
+
     def path_start(self, out):
         starts = [e[1] for e in out.events if e[0] == "PathStart"]
         self.assertEqual(len(starts), 1)
@@ -207,7 +259,7 @@ class Motion(ClientTest):
 
     def test_path_that_does_not_start_in_90_s(self):
         limit = math.ceil(90e9 / PERIOD)
-        for options in ({"silent_at": 1}, {"worn": 1}, {"session": 0, "boot_jump_pass": 50, "boot_jump_s": 91}):
+        for options in ({"silent_at": 1}, {"untracked_at": 1, "untracked_for": 99999}, {"session": 0, "boot_jump_pass": 50, "boot_jump_s": 91}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=12000, boot_follows=1, **options)
                 self.assertEqual(self.exit_reason(out), "Other")
