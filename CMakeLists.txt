@@ -463,6 +463,7 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestVideoToolboxEncoder.mm
     tests/TestEncoderHelperClient.mm
+    tests/TestEncoderSessionProperties.mm
     tests/TestOverlayCompositor.mm
 )
 target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)

@@ -1238,8 +1238,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         return false;
     }
 
-    VTSessionSetProperty(compressionSession,
-        kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // RealTime stays unset on purpose. Set to true, the hardware encoder goes from about 10 to 28 ms
+    // per frame after about 3 x ExpectedFrameRate frames; set to false, it stalls when the CPU is busy.
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 

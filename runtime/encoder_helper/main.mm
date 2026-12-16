@@ -468,7 +468,7 @@ InitStatus CreateSession()
         return InitStatus::SessionCreateFailed;
     }
 
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // RealTime stays unset on purpose, as in the in-process session (runtime/src/VideoEncoder.mm).
     VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 
     // The same BT.709 colour contract as the in-process session, from the one

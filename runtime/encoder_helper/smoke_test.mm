@@ -259,7 +259,6 @@ static bool RunInProcess(SurfaceSet& surfaces, CodecCode codec, ProfileCode prof
         fprintf(stderr, "[smoke] in-process VTCompressionSessionCreate failed: %d\n", (int)st);
         return false;
     }
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     // Same colour contract as the runtime and the helper, so the comparison
     // stays property-for-property.
