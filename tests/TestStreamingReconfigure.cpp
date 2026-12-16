@@ -94,6 +94,24 @@ TEST_CASE("Streaming transport listener policy enables failover listeners for US
     }
 }
 
+TEST_CASE("usb_only removes every network listener", "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::ResolveTransportListeners;
+    using oxrsys::streaming_transport::TransportListenerPolicy;
+
+    const TransportListenerPolicy usbAdb = ResolveTransportListeners("usb_adb", true);
+    CHECK_FALSE(usbAdb.wifiEnabled);
+    CHECK(usbAdb.usbAdbEnabled);
+
+    for (const char* other : {"wifi", "usb_ncm", "auto", "unknown", ""})
+    {
+        CAPTURE(other);
+        const TransportListenerPolicy policy = ResolveTransportListeners(other, true);
+        CHECK_FALSE(policy.wifiEnabled);
+        CHECK_FALSE(policy.usbAdbEnabled);
+    }
+}
+
 TEST_CASE("Reserved spatial TCP listener is optional without a spatial backend", "[streaming][transport]")
 {
     using oxrsys::streaming_transport::UsbAdbTcpListenersReady;

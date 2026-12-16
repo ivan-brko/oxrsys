@@ -54,6 +54,9 @@ struct ConfigValues
     std::string encoderHelperPath; // empty = sibling of the runtime dylib
     bool linkEmulation = false; // Wired Quest Link uses its own USB interface.
     std::string streamingTransport = "wifi"; // "wifi", "usb_adb", "usb_ncm"
+    // usb_only: with transport "usb_adb", stream over the USB ADB listeners on 127.0.0.1 alone, with
+    // no Wi-Fi failover, discovery or UDP socket. Any other transport then refuses to start.
+    bool usbOnly = false;
     // wifi_peer_to_peer: with transport "wifi", advertise a Bonjour
     // _oxrsys-p2p._udp service that accepts a direct Wi-Fi peer-to-peer (AWDL) link and relays it
     // to the Wi-Fi server over loopback (see PeerToPeerBridge.h).

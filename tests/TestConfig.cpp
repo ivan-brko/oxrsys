@@ -557,6 +557,26 @@ TEST_CASE("Config parser accepts the 3 streaming transport modes and falls back 
     CHECK(ParseConfigToml(malformedInput, usbDefaults).streamingTransport == "usb_adb");
 }
 
+TEST_CASE("Config parser leaves usb_only off only for a clear false", "[config]")
+{
+    const auto parse = [](const std::string& text) {
+        std::istringstream input("[streaming]\n" + text + "\n");
+        return ParseConfigToml(input).usbOnly;
+    };
+    CHECK_FALSE(ConfigValues{}.usbOnly);
+    CHECK_FALSE(parse("transport = \"usb_adb\""));
+    for (const char* off : {"false", "False", "0", "no", "false # Wi-Fi failover"})
+    {
+        CAPTURE(off);
+        CHECK_FALSE(parse(std::string("usb_only = ") + off));
+    }
+    for (const char* on : {"true", "TRUE", "1", "yes", "true # no network", "\"true\"", "ture", ""})
+    {
+        CAPTURE(on);
+        CHECK(parse(std::string("usb_only = ") + on));
+    }
+}
+
 TEST_CASE("Config parser enables Quest logcat capture from TOML", "[config]")
 {
     std::istringstream input(R"TOML(

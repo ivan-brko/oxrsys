@@ -152,7 +152,9 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
 - `streaming.transport` supports `wifi`, `usb_adb`, and `usb_ncm` (no `auto`; unknown values fall
   back to `wifi`). Wi-Fi stays enabled in all three modes for failover, `usb_adb` and `usb_ncm`
   enable USB ADB TCP listeners, and a Vision Pro on a wired USB-Ethernet subnet reports as
-  `avp_usb`.
+  `avp_usb`. With `streaming.usb_only = true` and `usb_adb`, the runtime must open no socket other
+  than the USB ADB TCP listeners on `127.0.0.1`; with any other transport it must refuse to start
+  streaming rather than fall back to the network.
 - Opt-in Wi-Fi peer-to-peer (AWDL) streaming (`streaming.wifi_peer_to_peer` with
   `transport = "wifi"`) advertises Bonjour `_oxrsys-p2p._udp`, relays 1-byte channel-tagged
   datagrams (`PeerToPeerFraming.h`) over `127.0.0.1` using close-on-exec sockets, reports state in
