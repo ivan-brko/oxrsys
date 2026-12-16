@@ -39,8 +39,10 @@ public:
     std::string GetClientName() const override;
     TrackingReceiver* GetTrackingReceiver() override { return &tracking_; }
     bool SendHaptics(const oxr::protocol::HapticsCommand& command) override;
+    // Wired Link frames are not in the lab records; labFrame is ignored.
     void SendFrame(FrameSource frameSource, const float* renderHeadOrientation = nullptr,
-                   const float* renderHeadPosition = nullptr) override;
+                   const float* renderHeadPosition = nullptr,
+                   const lab::MacFrame* labFrame = nullptr) override;
 
 private:
     struct PendingPicture;

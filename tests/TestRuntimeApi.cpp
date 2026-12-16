@@ -9,6 +9,7 @@
 #include "OpenXRPlatform.h"
 #include <HandOrientationPacking.h>
 #include <Protocol.h>
+#include <lab/lab_records.h>
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -23,6 +25,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -445,6 +448,12 @@ public:
         packet.timestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         Send(trackingSocket_, oxr::protocol::TcpRecordType::Tracking, &packet, size);
+    }
+
+    // With the timestamp that the packet already has.
+    void SendSample(const oxr::protocol::TrackingPacket& packet)
+    {
+        Send(trackingSocket_, oxr::protocol::TcpRecordType::Tracking, &packet, sizeof(packet));
     }
 
     void Disconnect()
@@ -5786,4 +5795,633 @@ file_logging = false
     }
     XR_CHECK(xrRequestExitSession(context.session));
     XR_CHECK(xrEndSession(context.session));
+}
+
+namespace
+{
+
+// Collects stderr, where the runtime always logs, until Text is called.
+class StderrCapture
+{
+public:
+    StderrCapture() : file_(std::tmpfile()), saved_(dup(STDERR_FILENO))
+    {
+        REQUIRE(file_ != nullptr);
+        REQUIRE(saved_ >= 0);
+        REQUIRE(dup2(fileno(file_), STDERR_FILENO) == STDERR_FILENO);
+    }
+    ~StderrCapture()
+    {
+        Restore();
+        std::fclose(file_);
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Text()
+    {
+        Restore();
+        std::string text;
+        std::rewind(file_);
+        for (int c = std::fgetc(file_); c != EOF; c = std::fgetc(file_))
+        {
+            text += static_cast<char>(c);
+        }
+        return text;
+    }
+
+private:
+    void Restore()
+    {
+        if (saved_ >= 0)
+        {
+            std::fflush(stderr);
+            dup2(saved_, STDERR_FILENO);
+            close(saved_);
+            saved_ = -1;
+        }
+    }
+
+    FILE* file_ = nullptr;
+    int saved_ = -1;
+};
+
+
+class LabFolder
+{
+public:
+    explicit LabFolder(const char* runId)
+    {
+        std::string pattern = (std::filesystem::temp_directory_path() / "oxrsys-lab-XXXXXX").string();
+        REQUIRE(mkdtemp(pattern.data()) != nullptr);
+        parent_ = pattern;
+        path = parent_ / runId;
+        std::filesystem::create_directory(path);
+        setenv("OXRSYS_LAB_DIR", path.c_str(), 1);
+    }
+    ~LabFolder()
+    {
+        unsetenv("OXRSYS_LAB_DIR");
+        std::error_code ignored;
+        std::filesystem::remove_all(parent_, ignored);
+    }
+    LabFolder(const LabFolder&) = delete;
+    LabFolder& operator=(const LabFolder&) = delete;
+
+    template <typename Record>
+    std::vector<Record> Read(const char* name, lab::FileHeader& header) const
+    {
+        std::ifstream file(path / name, std::ios::binary);
+        REQUIRE(file.read(reinterpret_cast<char*>(&header), sizeof(header)));
+        CHECK(header.record_size == sizeof(Record));
+        std::vector<Record> records;
+        Record record;
+        while (file.read(reinterpret_cast<char*>(&record), sizeof(record)))
+        {
+            records.push_back(record);
+        }
+        return records;
+    }
+
+    std::filesystem::path path;
+
+private:
+    std::filesystem::path parent_;
+};
+
+// The headset's video channel: collects what arrives until it is closed.
+class VideoChannel
+{
+public:
+    VideoChannel() : socket_(ConnectLoopbackTcp(oxr::protocol::VIDEO_PORT)), thread_([this] { Read(); }) {}
+    ~VideoChannel() { Close(); }
+    VideoChannel(const VideoChannel&) = delete;
+    VideoChannel& operator=(const VideoChannel&) = delete;
+
+    void Close()
+    {
+        if (thread_.joinable())
+        {
+            shutdown(socket_, SHUT_RDWR);
+            thread_.join();
+            close(socket_);
+        }
+    }
+    size_t FramesWithVideo() const { return frames_.load(); }
+
+    // After Close.
+    std::map<int64_t, oxr::protocol::TcpRenderPose> poses; // by presentationTimeNs
+    std::map<int64_t, size_t> videoBytes;
+    bool poseSizeChanged = false;
+
+private:
+    void Read()
+    {
+        oxr::protocol::TcpRecordHeader header = {};
+        std::vector<uint8_t> payload;
+        while (ReadVideoRecord(socket_, header, payload))
+        {
+            if (header.type == oxr::protocol::TcpRecordType::RenderPose)
+            {
+                oxr::protocol::TcpRenderPose pose;
+                poseSizeChanged = poseSizeChanged || payload.size() != 48;
+                std::memcpy(&pose, payload.data(), std::min(payload.size(), sizeof(pose)));
+                poses[pose.presentationTimeNs] = pose;
+            }
+            else if (header.type == oxr::protocol::TcpRecordType::VideoNal)
+            {
+                oxr::protocol::TcpVideoNalHeader nal;
+                std::memcpy(&nal, payload.data(), sizeof(nal));
+                videoBytes[nal.presentationTimeNs] += payload.size() - sizeof(nal);
+                frames_ = videoBytes.size();
+            }
+        }
+    }
+
+    int socket_;
+    std::atomic<size_t> frames_{0};
+    std::thread thread_;
+};
+
+// An app with a right hand that submits each frame at the poses that it got for it.
+struct LabScene
+{
+    struct Frame
+    {
+        XrTime displayTime = 0;
+        XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        int64_t sample = -1;     // number of the sample that the app saw, read from the hand's place
+        bool handGiven = false;
+    };
+    // What the runtime must record for one submitted frame. Samples by number, -1 for id 0.
+    struct Expected
+    {
+        int64_t sample = -1;
+        int64_t handSample = -1;
+        int64_t sentSample = -1;
+        lab::SampleMatch match = lab::SampleMatch::Exact;
+    };
+
+    LabScene() : context({XR_KHR_METAL_ENABLE_EXTENSION_NAME})
+    {
+        XrReferenceSpaceCreateInfo spaceInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+        spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
+        XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &stage));
+
+        XrActionSetCreateInfo setInfo = {XR_TYPE_ACTION_SET_CREATE_INFO};
+        std::strcpy(setInfo.actionSetName, "lab");
+        std::strcpy(setInfo.localizedActionSetName, "lab");
+        XR_CHECK(xrCreateActionSet(context.instance, &setInfo, &actionSet));
+        XrActionCreateInfo actionInfo = {XR_TYPE_ACTION_CREATE_INFO};
+        actionInfo.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        std::strcpy(actionInfo.actionName, "grip");
+        std::strcpy(actionInfo.localizedActionName, "grip");
+        XrAction action = XR_NULL_HANDLE;
+        XR_CHECK(xrCreateAction(actionSet, &actionInfo, &action));
+        const XrActionSuggestedBinding binding = {action, context.Path("/user/hand/right/input/grip/pose")};
+        XrInteractionProfileSuggestedBinding suggested = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        suggested.interactionProfile = context.Path("/interaction_profiles/oculus/touch_controller");
+        suggested.suggestedBindings = &binding;
+        suggested.countSuggestedBindings = 1;
+        XR_CHECK(xrSuggestInteractionProfileBindings(context.instance, &suggested));
+        XrSessionActionSetsAttachInfo attachInfo = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        attachInfo.countActionSets = 1;
+        attachInfo.actionSets = &actionSet;
+        XR_CHECK(xrAttachSessionActionSets(context.session, &attachInfo));
+        XrActionSpaceCreateInfo actionSpaceInfo = {XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        actionSpaceInfo.action = action;
+        actionSpaceInfo.poseInActionSpace.orientation.w = 1.0f;
+        // An offset of the app's own. The records hold the grip pose without it.
+        actionSpaceInfo.poseInActionSpace.position.y = 0.125f;
+        XR_CHECK(xrCreateActionSpace(context.session, &actionSpaceInfo, &hand));
+        swapchain = CreateColorSwapchain(context.session, SelectColorSwapchainFormat(context.session));
+    }
+
+    // The number of a sample is its hand's x in metres. Prediction moves a pose by far less than half a metre.
+    void Send(LoopbackTrackingPeer& peer, int64_t firstId, float headX)
+    {
+        ++latest;
+        oxr::protocol::TrackingPacket packet = {};
+        packet.timestampNs = firstId + latest * 11'111'111;
+        packet.headPosition[0] = headX;
+        packet.headPosition[1] = 1.5f;
+        packet.headOrientation[3] = 1.0f;
+        packet.ipd = 0.06f;
+        packet.trackingFlags = oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE;
+        packet.rightControllerPos[0] = static_cast<float>(latest);
+        packet.rightControllerPos[1] = 1.0f;
+        packet.rightControllerRot[3] = 1.0f;
+        peer.SendSample(packet);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3)); // let it arrive
+    }
+
+    Frame Wait()
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        Frame frame;
+        while (true)
+        {
+            XrFrameState state = {XR_TYPE_FRAME_STATE};
+            XR_CHECK(xrWaitFrame(context.session, nullptr, &state));
+            frame.displayTime = state.predictedDisplayTime;
+            if (!warm)
+            {
+                return frame;
+            }
+            // On a busy Mac the latest packet can come in after xrWaitFrame has read the poses. The hand is asked for
+            // at a time that no frame has, so this does not show in the records.
+            XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+            XR_CHECK(xrLocateSpace(hand, stage, frame.displayTime - 1, &location));
+            if ((location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+                std::lround(location.pose.position.x) == latest)
+            {
+                return frame;
+            }
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+        }
+    }
+
+    void Begin()
+    {
+        XR_CHECK(xrBeginFrame(context.session, nullptr));
+        XrActiveActionSet active = {actionSet, XR_NULL_PATH};
+        XrActionsSyncInfo syncInfo = {XR_TYPE_ACTIONS_SYNC_INFO};
+        syncInfo.countActiveActionSets = 1;
+        syncInfo.activeActionSets = &active;
+        const XrResult result = xrSyncActions(context.session, &syncInfo);
+        CHECK((result == XR_SUCCESS || result == XR_SESSION_NOT_FOCUSED));
+    }
+
+    void Locate(Frame& frame)
+    {
+        XrViewLocateInfo locateInfo = {XR_TYPE_VIEW_LOCATE_INFO};
+        locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        locateInfo.displayTime = frame.displayTime;
+        locateInfo.space = stage;
+        XrViewState state = {XR_TYPE_VIEW_STATE};
+        uint32_t count = 0;
+        XR_CHECK(xrLocateViews(context.session, &locateInfo, &state, 2, &count, frame.views));
+        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+        XR_CHECK(xrLocateSpace(hand, stage, frame.displayTime, &location));
+        frame.handGiven = (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+        frame.sample = frame.handGiven ? std::lround(location.pose.position.x) : -1;
+        lastLocated = frame.sample;
+    }
+
+    void End(const Frame& frame, const Expected& expectedRecord)
+    {
+        uint32_t imageIndex = 0;
+        XR_CHECK(xrAcquireSwapchainImage(swapchain, nullptr, &imageIndex));
+        XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        waitInfo.timeout = XR_INFINITE_DURATION;
+        XR_CHECK(xrWaitSwapchainImage(swapchain, &waitInfo));
+        XR_CHECK(xrReleaseSwapchainImage(swapchain, nullptr));
+        XrCompositionLayerProjectionView views[2] = {};
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            views[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            views[eye].pose = frame.views[eye].pose;
+            views[eye].fov = {-0.5f, 0.5f, 0.5f, -0.5f};
+            views[eye].subImage.swapchain = swapchain;
+            views[eye].subImage.imageRect.extent = {16, 16};
+        }
+        XrCompositionLayerProjection projection = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        projection.space = stage;
+        projection.viewCount = 2;
+        projection.views = views;
+        const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+        XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
+        endInfo.displayTime = frame.displayTime;
+        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        endInfo.layerCount = 1;
+        endInfo.layers = &layer;
+        XR_CHECK(xrEndFrame(context.session, &endInfo));
+        expected.push_back(expectedRecord);
+    }
+
+    // One frame that is submitted before the next one is asked for.
+    void PlainFrame(LoopbackTrackingPeer& peer, int64_t firstId, float headX,
+                    lab::SampleMatch match = lab::SampleMatch::Exact)
+    {
+        Send(peer, firstId, headX);
+        Frame frame = Wait();
+        Begin();
+        Locate(frame);
+        End(frame, {frame.sample, frame.sample, frame.sample, match});
+    }
+
+    // Until video arrives, the hand is active and the prediction has settled.
+    void WarmUp(LoopbackTrackingPeer& peer, const VideoChannel& video, int64_t firstId)
+    {
+        warm = false;
+        const size_t before = video.FramesWithVideo();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (video.FramesWithVideo() < before + 10 || lastLocated != latest)
+        {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            PlainFrame(peer, firstId, static_cast<float>(latest + 1));
+        }
+        expected.clear();
+        warm = true;
+    }
+
+    RuntimeSessionContext context;
+    XrSpace stage = XR_NULL_HANDLE;
+    XrSpace hand = XR_NULL_HANDLE;
+    XrActionSet actionSet = XR_NULL_HANDLE;
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    int64_t latest = 0;
+    int64_t lastLocated = -1;
+    bool warm = false;
+    std::vector<Expected> expected; // since WarmUp
+};
+
+// High and low half both in use, and the low half with its top bit.
+constexpr int64_t kFirstSampleId = 0x01234567'f0000000;
+
+} // namespace
+
+TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("api-test.1");
+    std::vector<LabScene::Expected> expected;
+    std::map<int64_t, oxr::protocol::TcpRenderPose> poses;
+    std::map<int64_t, size_t> videoBytes;
+    const auto idOf = [](int64_t sample) { return sample < 0 ? 0 : kFirstSampleId + sample * 11'111'111; };
+    StderrCapture log;
+    {
+        LabScene scene;
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+
+        for (int round = 0; round < 8; ++round)
+        {
+            scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+
+            // The app asks for the next frame's poses before it submits this one. 1.3.0 then sends the newer head
+            // pose with this frame. The sample, the drawn pose and the hand must still be this frame's.
+            for (bool samePlace : {false, true})
+            {
+                const float x = static_cast<float>(scene.latest + 1);
+                for (int settle = 0; settle < 3; ++settle) // so that prediction adds nothing
+                {
+                    scene.PlainFrame(peer, kFirstSampleId, x,
+                                     settle == 2 ? lab::SampleMatch::TieBroken : lab::SampleMatch::Unknown);
+                }
+                scene.Send(peer, kFirstSampleId, x);
+                LabScene::Frame first = scene.Wait();
+                scene.Begin();
+                scene.Locate(first);
+                scene.Send(peer, kFirstSampleId, samePlace ? x : x + 3.0f);
+                LabScene::Frame second = scene.Wait();
+                scene.Locate(second);
+                REQUIRE(second.sample == first.sample + 1);
+                scene.End(first, {first.sample, first.sample, second.sample, lab::SampleMatch::TieBroken});
+                scene.Begin();
+                scene.End(second, {second.sample, second.sample, second.sample,
+                                   samePlace ? lab::SampleMatch::TieBroken : lab::SampleMatch::Exact});
+            }
+
+            // Two pose reads in one frame: the older one is drawn.
+            scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+            LabScene::Frame older = scene.Wait();
+            scene.Begin();
+            scene.Locate(older);
+            scene.Send(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
+            LabScene::Frame newer = scene.Wait();
+            newer.displayTime = older.displayTime;
+            scene.Locate(newer);
+            REQUIRE(newer.sample == older.sample + 1);
+            scene.End(older, {older.sample, newer.sample, newer.sample, lab::SampleMatch::Exact});
+            XR_CHECK(xrBeginFrame(scene.context.session, nullptr));
+
+            // A pose that the runtime never gave, and no hand for this displayTime.
+            LabScene::Frame foreign = newer;
+            foreign.displayTime += 1;
+            foreign.views[0].pose.position.z += 0.01f;
+            scene.End(foreign, {-1, -1, newer.sample, lab::SampleMatch::Unmatched});
+        }
+        expected = scene.expected;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        video.Close();
+        CHECK_FALSE(video.poseSizeChanged);
+        poses = video.poses;
+        videoBytes = video.videoBytes;
+    }
+
+    lab::FileHeader header;
+    std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    CHECK(std::string(header.run_id) == "api-test.1");
+    CHECK(std::string(header.app_id) == "oxrsys-runtime");
+    CHECK(std::string(header.commit).find_first_not_of("0123456789abcdef") >= 40); // a commit, maybe "-dirty"
+    for (size_t i = 0; i < frames.size(); ++i)
+    {
+        REQUIRE(frames[i].seq == i);
+    }
+    REQUIRE(frames.size() >= expected.size());
+    const std::vector<lab::MacFrame> checked(frames.end() - static_cast<ptrdiff_t>(expected.size()), frames.end());
+    std::map<lab::SampleMatch, int> matches;
+    size_t sent = 0;
+    for (size_t i = 0; i < expected.size(); ++i)
+    {
+        CAPTURE(i);
+        const lab::MacFrame& frame = checked[i];
+        const LabScene::Expected& want = expected[i];
+        CHECK(frame.sample_id == idOf(want.sample));
+        CHECK(frame.hand_sample_id == idOf(want.handSample));
+        if (want.match != lab::SampleMatch::Unknown) // "Unknown" stands for either, see settle
+        {
+            CHECK(frame.match == want.match);
+        }
+        ++matches[frame.match];
+        // The places say the same as the ids: the hand's x is the number of its sample, without the app's offset.
+        if (want.handSample >= 0)
+        {
+            CHECK(std::lround(frame.hand.position[0]) == want.handSample);
+            CHECK(std::fabs(frame.hand.position[1] - 1.0f) < 0.05f);
+        }
+        else
+        {
+            CHECK(frame.hand.orientation[3] == 0.0f);
+        }
+        CHECK(std::fabs(frame.drawn_head.position[1] - 1.5f) < 0.05f);
+        CHECK(std::fabs(frame.drawn_head.orientation[3] - 1.0f) < 1e-3f);
+        if (want.sample >= 0)
+        {
+            CHECK(frame.packet_received_ns > 0);
+            CHECK(frame.pose_read_ns >= frame.packet_received_ns);
+            CHECK(frame.submitted_ns > frame.pose_read_ns);
+            CHECK(frame.horizon_ms >= 0.0f);
+            CHECK(frame.horizon_ms <= 80.0f);
+        }
+        else
+        {
+            CHECK(frame.packet_received_ns == 0);
+            CHECK(frame.pose_read_ns == 0);
+            CHECK(frame.horizon_ms == -1.0f);
+        }
+        CHECK(frame.presentation_time_us == frame.submitted_ns / 1000);
+    }
+    CHECK(matches[lab::SampleMatch::Exact] >= 24);
+    CHECK(matches[lab::SampleMatch::TieBroken] >= 24);
+    CHECK(matches[lab::SampleMatch::Unmatched] == 8);
+    CHECK(matches[lab::SampleMatch::Ambiguous] == 0);
+
+    // The line at the end of the session counts what the records hold.
+    const std::string text = log.Text();
+    const size_t line = text.find("LabRecorder: session end: ");
+    REQUIRE(line != std::string::npos);
+    CHECK(text.find("LabRecorder: session end: ", line + 1) == std::string::npos);
+    unsigned count[7] = {};
+    REQUIRE(std::sscanf(text.c_str() + line,
+                        "LabRecorder: session end: %u frames submitted to a client, %u without a right hand for their "
+                        "displayTime (the app asked for the hand %u times in all), %u with more than one "
+                        "xrLocateViews, samples: %u tie_broken %u ambiguous %u unmatched",
+                        &count[0], &count[1], &count[2], &count[3], &count[4], &count[5], &count[6]) == 7);
+    const auto countIf = [&](auto condition) {
+        return static_cast<unsigned>(std::count_if(frames.begin(), frames.end(), condition));
+    };
+    CHECK(count[0] == frames.size());
+    CHECK(count[1] == countIf([](const lab::MacFrame& frame) { return frame.hand.orientation[3] == 0.0f; }));
+    CHECK(count[1] >= 8);
+    CHECK(count[2] > 0);
+    CHECK(count[3] == 8);
+    CHECK(count[4] == countIf([](const lab::MacFrame& frame) { return frame.match == lab::SampleMatch::TieBroken; }));
+    CHECK(count[5] == 0);
+    CHECK(count[6] == 8);
+
+    // What the headset got is what the records say, for every frame since the start.
+    std::map<int64_t, lab::MacFrame> byTime;
+    size_t movedOn = 0;
+    for (const lab::MacFrame& frame : frames)
+    {
+        byTime[frame.submitted_ns] = frame;
+        if (frame.outcome != lab::FrameOutcome::Sent)
+        {
+            CHECK(videoBytes.count(frame.submitted_ns) == 0);
+            continue;
+        }
+        ++sent;
+        CHECK(frame.encode_start_ns >= frame.submitted_ns);
+        CHECK(frame.copy_done_ns >= frame.encode_start_ns);
+        CHECK(frame.encode_done_ns > frame.copy_done_ns);
+        CHECK(frame.first_write_ns >= frame.encode_done_ns);
+        CHECK(frame.last_write_ns > frame.first_write_ns);
+        CHECK(frame.bytes > 0);
+    }
+    CHECK(sent >= expected.size() / 4);
+    CHECK(poses.size() >= sent);
+    for (const auto& [time, pose] : poses)
+    {
+        REQUIRE(byTime.count(time) == 1);
+        const lab::MacFrame& frame = byTime[time];
+        CHECK(lab::JoinId(pose.reserved, pose.reserved2) == frame.sample_id);
+        CHECK(pose.frameIndex == frame.frame_index);
+        CHECK(std::memcmp(pose.position, frame.sent_head.position, sizeof(pose.position)) == 0);
+        CHECK(std::memcmp(pose.orientation, frame.sent_head.orientation, sizeof(pose.orientation)) == 0);
+        movedOn += std::fabs(frame.sent_head.position[0] - frame.drawn_head.position[0]) > 0.5f;
+        if (frame.outcome == lab::FrameOutcome::Sent)
+        {
+            CHECK(videoBytes[time] == frame.bytes);
+        }
+    }
+    CHECK(movedOn > 0); // the fault of 1.3.0 is still there, and the records show it
+
+    const std::vector<lab::Event> events = folder.Read<lab::Event>("mac-events.labrec", header);
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].type == lab::EventType::Connected);
+    CHECK(events[1].type == lab::EventType::LocalOrigin);
+    CHECK(std::fabs(events[1].pose.position[1] - 1.5f) < 0.05f);
+    CHECK(events[1].time_ns > events[0].time_ns);
+}
+
+TEST_CASE("Lab records go on after a reconnect", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    LabFolder folder("reconnect");
+    int64_t firstIds[2] = {kFirstSampleId, 1'000'000'000}; // the second headset start has a younger clock
+    size_t framesOfClient[2] = {};
+    {
+        LabScene scene;
+        for (int client = 0; client < 2; ++client)
+        {
+            VideoChannel video;
+            LoopbackTrackingPeer peer(true);
+            scene.WarmUp(peer, video, firstIds[client]);
+            for (int i = 0; i < 10; ++i)
+            {
+                scene.PlainFrame(peer, firstIds[client], static_cast<float>(scene.latest + 1));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            peer.Disconnect();
+            CHECK(peer.WaitForDisconnect());
+            video.Close();
+            for (const auto& [time, pose] : video.poses)
+            {
+                const int64_t id = lab::JoinId(pose.reserved, pose.reserved2);
+                // No frame carries an id of the other connection.
+                const int64_t steps = (id - firstIds[client]) / 11'111'111;
+                CHECK((id == 0 || (steps > 0 && steps <= scene.latest &&
+                                   id == firstIds[client] + steps * 11'111'111)));
+                framesOfClient[client] += id != 0;
+            }
+            PumpTrackingFrame(scene.context.session);
+        }
+    }
+    CHECK(framesOfClient[0] >= 10);
+    CHECK(framesOfClient[1] >= 10);
+
+    lab::FileHeader header;
+    const std::vector<lab::MacFrame> frames = folder.Read<lab::MacFrame>("mac-frames.labrec", header);
+    for (size_t i = 0; i < frames.size(); ++i)
+    {
+        REQUIRE(frames[i].seq == i);
+        CHECK((frames[i].sample_id == 0 || frames[i].sample_id > 1'000'000'000));
+    }
+    std::vector<lab::EventType> types;
+    for (const lab::Event& event : folder.Read<lab::Event>("mac-events.labrec", header))
+    {
+        CHECK(event.seq == types.size());
+        types.push_back(event.type);
+    }
+    CHECK(types == std::vector<lab::EventType>{lab::EventType::Connected, lab::EventType::LocalOrigin,
+                                               lab::EventType::Connected, lab::EventType::LocalOrigin});
+}
+
+TEST_CASE("Without a lab folder the stream is as before", "[runtime][lab][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    const bool used = GENERATE(false, true);
+    CAPTURE(used);
+    LabFolder folder("off");
+    if (used)
+    {
+        std::ofstream(folder.path / "mac-events.labrec") << "old"; // refused, so the same as no folder
+    }
+    else
+    {
+        unsetenv("OXRSYS_LAB_DIR");
+    }
+    {
+        LabScene scene;
+        VideoChannel video;
+        LoopbackTrackingPeer peer(true);
+        scene.WarmUp(peer, video, kFirstSampleId);
+        video.Close();
+        CHECK_FALSE(video.poseSizeChanged);
+        CHECK(video.poses.size() >= 10);
+        for (const auto& [time, pose] : video.poses)
+        {
+            CHECK(pose.reserved == 0);
+            CHECK(pose.reserved2 == 0);
+        }
+    }
+    CHECK_FALSE(std::filesystem::exists(folder.path / "mac-frames.labrec"));
+    CHECK(std::filesystem::exists(folder.path / "mac-events.labrec") == used);
 }

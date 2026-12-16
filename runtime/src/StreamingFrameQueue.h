@@ -3,6 +3,7 @@
 #pragma once
 
 #include "GraphicsTypes.h"
+#include "LabRecorder.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -21,6 +22,9 @@ struct StreamingFrame
     float headPosition[3] = {};
     float headOrientation[4] = {0, 0, 0, 1};
     bool hasPose = false;
+
+    int64_t sampleId = 0;   // tracking sample the frame was drawn with, 0 = unknown
+    uint64_t labToken = 0;  // LabRecorder.h
 };
 
 class StreamingFrameQueue

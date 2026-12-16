@@ -159,7 +159,7 @@ bool LinkServer::SendHaptics(const oxr::protocol::HapticsCommand& command)
 }
 
 void LinkServer::SendFrame(FrameSource frameSource, const float* renderHeadOrientation,
-                           const float* renderHeadPosition)
+                           const float* renderHeadPosition, const lab::MacFrame* /*labFrame*/)
 {
     if (!connected_.load() || gameActive_.load() || !frameSource.IsStereoValid())
         return;

@@ -4,6 +4,7 @@
 
 #include <openxr/openxr.h>
 #include "GraphicsTypes.h"
+#include "LabRecorder.h"
 #include "PacingThreadPolicy.h"
 #include "RuntimePlatform.h"
 #include <memory>
@@ -77,6 +78,10 @@ public:
     void SendHaptics(uint8_t hand, float amplitude, float durationMs, float frequency);
 
     // Input manager access
+    bool IsRecordingPoses() const { return poseHistory_ != nullptr; }
+    // The app was given this right grip pose for displayTime. Only while IsRecordingPoses.
+    void RecordHand(XrTime displayTime, const XrPosef& pose, uint32_t poseVersion);
+
     InputManager& GetInputManager()
     {
         return *inputManager_;
@@ -296,6 +301,22 @@ private:
     mutable std::mutex renderPoseMutex_;
     XrPosef lastRenderHeadPose_ = {{0, 0, 0, 1}, {0, 0, 0}};
     bool lastRenderHasPose_ = false;
+
+    // What the app was given lately, kept only while lab records are written.
+    std::unique_ptr<oxrsys::lab_records::PoseHistory> poseHistory_;
+    struct LabCounts
+    {
+        uint32_t frames = 0; // submitted while a client was connected
+        uint32_t handUnknown = 0;
+        uint32_t locatedAgain = 0;
+        uint32_t tieBroken = 0;
+        uint32_t ambiguous = 0;
+        uint32_t unmatched = 0;
+    } labCounts_;
+    std::atomic<uint32_t> labHandsGiven_{0};
+    void StartLabRecords();
+    void FillLabFrame(const XrCompositionLayerProjection& layer, XrTime displayTime, lab::MacFrame& frame);
+    void LogLabCounts();
     std::vector<std::unique_ptr<Swapchain>> swapchains_;
     mutable std::mutex swapchainsMutex_;
     std::mutex shutdownMutex_;

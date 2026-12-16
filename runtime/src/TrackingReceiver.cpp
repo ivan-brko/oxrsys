@@ -356,7 +356,8 @@ bool TrackingReceiver::GetFreshPose(oxr::protocol::TrackingPacket& outPacket) co
     return true;
 }
 
-bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket) const
+bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
+                                        oxrsys::lab_records::SampleInfo* sample) const
 {
     if (!hasData_.load())
     {
@@ -370,6 +371,13 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
     }
 
     outPacket = history_.back().packet;
+    if (sample != nullptr)
+    {
+        sample->id = history_.back().packet.timestampNs;
+        sample->packetReceivedNs = history_.back().receiveTimeNs;
+        sample->poseReadNs = SteadyClockNowNs();
+        sample->horizonMs = 0.0f;
+    }
     if (history_.size() < 2)
     {
         return true;
@@ -379,6 +387,11 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
     if (horizonMs <= 0.01f)
     {
         return true;
+    }
+
+    if (sample != nullptr)
+    {
+        sample->horizonMs = horizonMs;
     }
 
     const HistorySample& previous = history_[history_.size() - 2];

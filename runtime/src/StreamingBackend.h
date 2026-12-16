@@ -9,6 +9,11 @@
 
 class TrackingReceiver;
 
+namespace lab
+{
+struct MacFrame;
+}
+
 // One backend owns the headset for the lifetime of a running XR session.
 class StreamingBackend
 {
@@ -22,6 +27,9 @@ public:
     virtual std::string GetClientName() const = 0;
     virtual TrackingReceiver* GetTrackingReceiver() = 0;
     virtual bool SendHaptics(const oxr::protocol::HapticsCommand& command) = 0;
+    // labFrame: what the session knows about this frame for the lab records. Null when nothing is
+    // recorded.
     virtual void SendFrame(FrameSource frameSource, const float* renderHeadOrientation = nullptr,
-                           const float* renderHeadPosition = nullptr) = 0;
+                           const float* renderHeadPosition = nullptr,
+                           const lab::MacFrame* labFrame = nullptr) = 0;
 };

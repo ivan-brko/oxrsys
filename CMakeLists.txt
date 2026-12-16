@@ -236,6 +236,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestLinkUsbTransport.cpp
     ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestNackRetransmitCache.cpp
+    tests/TestLabRecorder.cpp
     tests/TestTrackingReceiver.cpp
     tests/TestSpaceVelocity.cpp
     tests/TestRuntimePlatform.cpp
@@ -269,6 +270,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/RuntimePlatform.cpp
     runtime/src/RuntimeSockets.cpp
     runtime/src/StreamingFrameQueue.cpp
+    runtime/src/LabRecorder.cpp
     runtime/src/PacketPacer.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
@@ -392,6 +394,7 @@ list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_runtime_api_tests)
 # Tests supply their own recorded USB interface.
 add_library(oxrsys_link_media STATIC
     runtime/src/LinkHomeBridge.cpp
+    runtime/src/LabRecorder.cpp
     runtime/src/LinkServer.cpp
     runtime/src/RuntimeStatus.cpp
     runtime/src/StreamingFrameQueue.cpp
