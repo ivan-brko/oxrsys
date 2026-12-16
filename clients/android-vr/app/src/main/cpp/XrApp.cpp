@@ -3962,12 +3962,11 @@ void XrApp::RunFrame()
 #if OXRSYS_LAB
         labSample_.view_state_flags =
             XR_SUCCEEDED(labLocateResult) ? static_cast<uint32_t>(viewState.viewStateFlags) : 0;
-        constexpr XrViewStateFlags kLabTracked =
-            XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
-            XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+        static_assert(lab::kValid == (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT));
+        static_assert(lab::kFullyTracked ==
+                      (lab::kValid | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT));
         const lab::Pose labRealHead = ToLabPose(BuildCurrentHeadPose());
-        lab::TheRun().OnRefresh(frameState.predictedDisplayTime,
-                                (labSample_.view_state_flags & kLabTracked) == kLabTracked, labRealHead);
+        lab::TheRun().OnRefresh(frameState.predictedDisplayTime, labSample_.view_state_flags, labRealHead);
 #endif
 
         protocol::TrackingPacket trackingPacket =

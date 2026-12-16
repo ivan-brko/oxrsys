@@ -4,7 +4,8 @@
 // and the Mac's runtime at the other end of the three connections. connect() hands out socket pairs: no port is opened.
 //
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
-// Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame).
+// Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
+// calls.csv (when it made the calls that the records have time stamps for).
 
 #include <Protocol.h>
 #include <android/hardware_buffer.h>
@@ -50,10 +51,12 @@ using namespace oxr;
 struct Options
 {
     long refreshes = 500;       // then Android destroys the activity
+    long worn = 0;              // someone wears the headset: it moves by 30 cm and 40 degrees all the time
     long move_at = 0;           // the real headset moves 6 cm to the side
     long turn_at = 0;           // the real headset turns by 12 degrees
     long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
     long untracked_at = 0;      // one refresh without position tracking
+    long invalid_at = 0;        // one refresh without a valid position
     long locate_fails_at = 0;   // one refresh in which xrLocateViews fails
     long drop_at = 0;           // the Mac closes all connections
     long silent_at = 0;         // the Mac sends no more pictures
@@ -77,6 +80,7 @@ static std::string folder;
 static FILE* logFile;
 static FILE* packetFile;
 static FILE* endFile;
+static FILE* callFile;
 static std::mutex logMutex;
 
 static void Log(const char* format, ...)
@@ -94,9 +98,33 @@ static void FlushFiles()
 {
     fflush(packetFile);
     fflush(endFile);
+    fflush(callFile);
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+
+// One call of the client with the times of its start and end. Takes 20 us, so that a stamp on the wrong side is seen.
+class Call
+{
+public:
+    Call(const char* name, int64_t key) : name_(name), key_(key), start_(SteadyNs()) { Spin(); }
+    ~Call()
+    {
+        Spin();
+        std::lock_guard<std::mutex> lock(logMutex);
+        fprintf(callFile, "%s,%" PRId64 ",%" PRId64 ",%" PRId64 "\n", name_, key_, start_, SteadyNs());
+    }
+
+private:
+    static void Spin()
+    {
+        const int64_t until = SteadyNs() + 10000;
+        while (SteadyNs() < until) {}
+    }
+    const char* name_;
+    int64_t key_;
+    int64_t start_;
+};
 
 constexpr int64_t kPeriodNs = 11111111;
 constexpr int64_t kXrBase = 9000000000000;
@@ -247,6 +275,30 @@ extern "C" int bind(int, const struct sockaddr*, socklen_t)
     Log("FAKE bind refused");
     errno = EACCES;
     return -1;
+}
+
+// The tracking samples are the only records of their size that the client sends. A record goes out in two parts.
+extern "C" ssize_t send(int socket, const void* data, size_t size, int flags)
+{
+    static thread_local int64_t headerStart = 0;
+    protocol::TcpRecordHeader header;
+    if (size == sizeof(header))
+    {
+        memcpy(&header, data, sizeof(header));
+        headerStart = header.type == protocol::TcpRecordType::Tracking ? SteadyNs() : 0;
+    }
+    if (size == sizeof(protocol::TrackingPacket) && headerStart != 0)
+    {
+        int64_t id;
+        memcpy(&id, data, sizeof(id));
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            fprintf(callFile, "header,%" PRId64 ",%" PRId64 ",0\n", id, headerStart);
+        }
+        Call call("send", id);
+        return sendto(socket, data, size, flags, nullptr, 0);
+    }
+    return sendto(socket, data, size, flags, nullptr, 0);
 }
 
 static void CloseConnections()
@@ -437,6 +489,7 @@ ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec*, AMediaCodecBufferInfo* inf
 }
 media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool)
 {
+    Call call("release", outputUs);
     std::lock_guard<std::mutex> lock(decoderMutex);
     pictures.push_back(outputUs);
     decoderWake.notify_all();
@@ -543,6 +596,11 @@ static void RealHead(lab::Pose* head)
 {
     const double t = (double)refresh * 0.011;
     double yaw = 25 + 0.2 * std::sin(t), x = 0.3 + 0.001 * std::sin(1.3 * t), z = 0.2;
+    if (options.worn)
+    {
+        yaw += 40 * std::sin(t);
+        x += 0.3 * std::sin(0.7 * t);
+    }
     if (options.move_at != 0 && refresh >= options.move_at) x += 0.06;
     if (options.turn_at != 0 && refresh >= options.turn_at) yaw += 12;
     if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
@@ -703,6 +761,7 @@ XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
 XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
 {
     ++viewsLocated;
+    Call call("locate", info->displayTime);
     if (info->displayTime != DisplayTime() || (uintptr_t)info->space != XR_REFERENCE_SPACE_TYPE_STAGE + 10)
     {
         Log("FAKE xrLocateViews for another time or space");
@@ -719,7 +778,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
         views[eye].pose = realEyes[eye];
         views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
     }
-    state->viewStateFlags = refresh == options.untracked_at ? 7 : 15;
+    state->viewStateFlags = refresh == options.invalid_at ? 5 : refresh == options.untracked_at ? 7 : 15;
     *count = 2;
     return XR_SUCCESS;
 }
@@ -745,6 +804,7 @@ XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* loc
 
 XrResult xrEndFrame(XrSession, const XrFrameEndInfo* info)
 {
+    Call call("end", info->displayTime);
     fprintf(endFile, "%ld,%" PRId64 ",%u,%d,%d,%d", refresh, (int64_t)info->displayTime, info->layerCount, viewsLocated,
             spacesLocated, jointsLocated);
     const auto put = [](const XrPosef& pose) {
@@ -770,8 +830,8 @@ int main(int count, char** arguments)
     folder = arguments[1];
     std::map<std::string, long*> names = {
 #define OPTION(name) {#name, &options.name}
-        OPTION(refreshes), OPTION(move_at), OPTION(turn_at), OPTION(shift_at), OPTION(untracked_at),
-        OPTION(locate_fails_at), OPTION(drop_at), OPTION(silent_at), OPTION(stop_at), OPTION(pause_at),
+        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at), OPTION(shift_at), OPTION(untracked_at),
+        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(drop_at), OPTION(silent_at), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_pass)};
     for (int i = 2; i < count; ++i)
@@ -782,6 +842,7 @@ int main(int count, char** arguments)
     }
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
+    callFile = fopen((folder + "/calls.csv").c_str(), "w");
     endFile = fopen((folder + "/ends.csv").c_str(), "w");
 
     const std::string files = folder + "/files";
