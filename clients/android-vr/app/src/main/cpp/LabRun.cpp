@@ -25,6 +25,10 @@ namespace
 {
 
 constexpr int64_t kSteadyNs = 10000000000;
+#if OXRSYS_LAB_MOTION
+constexpr int64_t kPathStartLimitNs = 90000000000; // after the order
+constexpr int64_t kNoPictureNs = 10000000000;      // while the path moves
+#endif
 constexpr double kMovedMetres = 0.05;
 constexpr double kMovedRadians = 10.0 * 3.14159265358979323846 / 180.0;
 
@@ -85,6 +89,15 @@ void StartClock::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead
     }
 }
 
+void StartClock::OnConnectionLost()
+{
+    if (pathStartNs_ == 0)
+    {
+        pictureShown_ = false;
+        steady_ = false;
+    }
+}
+
 // --- Run ------------------------------------------------------------------------------------------------------------
 
 void Run::TakeOrder(const char* filesFolder)
@@ -136,6 +149,9 @@ void Run::TakeOrder(const char* filesFolder)
     CopyText(header_.path_sha256, order.pathSha256);
     endDeadlineNs_ = EndDeadlineNs(bootNowNs, wallNowS, order.endS);
     startClock_.SetWarmup(order.warmupS);
+#if OXRSYS_LAB_MOTION
+    pathStartLimitNs_ = bootNowNs + kPathStartLimitNs;
+#endif
     active_ = true;
     LOGI("LAB order accepted: %s", order.runId.c_str());
 }
@@ -151,12 +167,63 @@ void Run::Begin(RoomSpace roomSpace)
 
 bool Run::MustEnd()
 {
-    if (active_ && ClockNs(static_cast<clockid_t>(kEndClockId)) >= endDeadlineNs_)
+    if (active_)
     {
-        RequestEnd(ExitReason::EndTime);
+        const int64_t bootNowNs = ClockNs(static_cast<clockid_t>(kEndClockId));
+        if (bootNowNs >= endDeadlineNs_)
+        {
+            RequestEnd(ExitReason::EndTime);
+        }
+#if OXRSYS_LAB_MOTION
+        CheckPathTimes(bootNowNs);
+#endif
     }
     return endReason_.load() != ExitReason::Unknown;
 }
+
+#if OXRSYS_LAB_MOTION
+void Run::CheckPathTimes(int64_t bootNowNs)
+{
+    if (!pathOn_ || endReason_.load() != ExitReason::Unknown)
+    {
+        return;
+    }
+    if (!PathMoves() && bootNowNs >= pathStartLimitNs_)
+    {
+        LOGE("LAB path has not started 90 s after the order: no picture on a connection that lasts, or no steady "
+             "tracking");
+        RequestEnd(ExitReason::Other);
+    }
+    else if (PathMoves() && bootNowNs - lastPictureBootNs_ >= kNoPictureNs)
+    {
+        LOGE("LAB no new picture for 10 s while the path moves");
+        RequestEnd(ExitReason::StreamLost);
+    }
+}
+#endif
+
+void Run::OnPictureShown()
+{
+    startClock_.OnPictureShown();
+#if OXRSYS_LAB_MOTION
+    if (PathMoves())
+    {
+        lastPictureBootNs_ = ClockNs(static_cast<clockid_t>(kEndClockId));
+    }
+#endif
+}
+
+void Run::OnConnectionLost(int64_t timeNs)
+{
+    if (active_)
+    {
+        connectionLostNs_.store(timeNs);
+        startClock_.OnConnectionLost();
+        LOGI("LAB connection lost");
+    }
+}
+
+void Run::OnConnected(int64_t timeNs) { recorder_.Event(EventType::Connected, timeNs, connectionLostNs_.exchange(0)); }
 
 void Run::RequestEnd(ExitReason reason)
 {
@@ -183,6 +250,7 @@ void Run::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
     if (pathOn_ && !moving && startClock_.PathStartNs() != 0)
     {
         startHead_ = realHead;
+        lastPictureBootNs_ = ClockNs(static_cast<clockid_t>(kEndClockId));
         recorder_.Event(EventType::PathStart, displayNs);
         LOGI("LAB path starts");
     }
@@ -190,8 +258,14 @@ void Run::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
     {
         RequestEnd(ExitReason::TrackingLost);
     }
-    else if (pathOn_ && moving && HasMoved(startHead_, realHead))
+    else if (pathOn_ && tracked && !startHeadKnown_)
     {
+        startHeadKnown_ = true;
+        startHead_ = realHead;
+    }
+    else if (pathOn_ && tracked && HasMoved(startHead_, realHead))
+    {
+        // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
         RequestEnd(ExitReason::HeadsetMoved);
     }
 #endif

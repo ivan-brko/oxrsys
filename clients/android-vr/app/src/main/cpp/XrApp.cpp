@@ -2902,7 +2902,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     LOGI("Connection setup complete via %s — video receiver ready before ClientConnect sent",
          usbAdb ? "USB ADB" : "WiFi");
 #if OXRSYS_LAB
-    lab::Records().Event(lab::EventType::Connected, SteadyClockNowNs());
+    lab::TheRun().OnConnected(SteadyClockNowNs());
 #endif
 }
 
@@ -3794,12 +3794,18 @@ void XrApp::RunFrame()
         return;
     }
 
-#if OXRSYS_LAB_MOTION
-    // The path never outlives its connection: a person could have put the headset on in the meantime.
-    if (lab::TheRun().PathOn() && (needsReconnect_.load() || shellPendingNetworkReset_.load()))
+#if OXRSYS_LAB
+    if (needsReconnect_.load() || shellPendingNetworkReset_.load())
     {
-        lab::TheRun().RequestEnd(lab::ExitReason::StreamLost);
-        return;
+#if OXRSYS_LAB_MOTION
+        // A moving path never outlives its connection: a person could have put the headset on in the meantime.
+        if (lab::TheRun().PathMoves())
+        {
+            lab::TheRun().RequestEnd(lab::ExitReason::StreamLost);
+            return;
+        }
+#endif
+        lab::TheRun().OnConnectionLost(SteadyClockNowNs());
     }
 #endif
     // Check if we need to reconnect (server restarted)
@@ -4172,7 +4178,7 @@ void XrApp::RunFrame()
     labInterval.end_ns = SteadyClockNowNs();
     labInterval.end_result = endResult;
     lab::Records().Interval(labInterval);
-    if (labInterval.presentation_time_us != 0 && XR_SUCCEEDED(endResult))
+    if (labInterval.acquire_ns != 0 && XR_SUCCEEDED(endResult)) // a new picture, not a repeated one
     {
         lab::TheRun().OnPictureShown();
     }

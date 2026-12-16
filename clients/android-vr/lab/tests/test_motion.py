@@ -124,10 +124,14 @@ class Motion(ClientTest):
         self.assertEqual(self.exit_reason(out), "SessionStopped")
         self.assertEqual(len(out.ends), PATH_START + 601)
 
-    def test_before_the_start_movement_only_delays(self):
-        for options in ({"move_at": 500}, {"untracked_at": 499}, {"locate_fails_at": 499}, {"no_render_at": 499}):
+    def test_before_the_start_lost_tracking_only_delays(self):
+        for options in ({"untracked_at": 499}, {"locate_fails_at": 499}, {"no_render_at": 499},
+                        {"shift_at": 2}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=PATH_START + 600, **options)
+                if "shift_at" in options:  # less than 5 cm and 10 degrees is nothing
+                    self.assertIn("PathStart", [e[0] for e in out.events])
+                    continue
                 self.assertEqual(self.exit_reason(out), "SessionStopped")
                 self.assertEqual([e[1] for e in out.events if e[0] == "PathStart"],
                                  [DISPLAY_0 + (PATH_START + 499) * PERIOD])
@@ -136,9 +140,68 @@ class Motion(ClientTest):
                 for n in (498, 502, 505):
                     self.check_refresh(out, n, DISPLAY_0 + (PATH_START + 499) * PERIOD, 1e-3, 2e-6)
 
-    def test_stream_lost_before_the_start(self):
-        out = self.client(motion_order(), refreshes=3000, drop_at=300)
+    def test_lifted_before_the_start(self):
+        for options in ({"move_at": 500}, {"turn_at": 500}, {"move_at": 500, "untracked_at": 500}):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=PATH_START + 600, **options)
+                self.assertEqual(self.exit_reason(out), "HeadsetMoved")
+                last = 500 + ("untracked_at" in options)
+                self.assertEqual((out.ends[-1][0], out.ends[-1][2]), (last, 0))
+                self.assertNotIn("PathStart", [e[0] for e in out.events])
+
+    def path_start(self, out):
+        starts = [e[1] for e in out.events if e[0] == "PathStart"]
+        self.assertEqual(len(starts), 1)
+        return (starts[0] - DISPLAY_0) // PERIOD
+
+    def test_two_drops_before_the_start_and_then_a_good_run(self):
+        # As in the recorded session of 1.3.0: two connections end after 5 s, the third one stays.
+        out = self.client(motion_order(), refreshes=13500, drop_at=450, drop2_at=900, boot_follows=1)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(out.log.count("Reconnecting to server..."), 2)
+        connected = [e for e in out.events if e[0] == "Connected"]
+        self.assertEqual(len(connected), 3)
+        self.assertEqual(connected[0][2], 0)
+        for before, after in zip(connected, connected[1:]):  # the value is the time of the drop
+            self.assertTrue(before[1] < after[2] <= after[1])
+        n = self.path_start(out)
+        self.assertGreaterEqual(n, 900 + PATH_START - 1)
+        self.assertLess(n, 900 + PATH_START + 100)
+        self.assertIn("MeasureStart", [e[0] for e in out.events])
+        out.frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
+        for i in list(range(1300, 1310)) + list(range(n, 13500, 37)):
+            self.check_refresh(out, i, DISPLAY_0 + n * PERIOD, 0.05, 0.001)
+
+    def test_start_needs_a_picture_of_the_present_connection(self):
+        out = self.client(motion_order(), refreshes=2500, drop_at=300, silent_at=300, silent_until=1800)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertIn(self.path_start(out), range(1800, 1810))
+
+    def test_path_that_does_not_start_in_90_s(self):
+        limit = math.ceil(90e9 / PERIOD)
+        for options in ({"silent_at": 1}, {"session": 0, "boot_jump_pass": 50, "boot_jump_s": 91}):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=12000, boot_follows=1, **options)
+                self.assertEqual(self.exit_reason(out), "Other")
+                self.assertIn("LAB path has not started 90 s after the order", out.log)
+                if out.ends:  # the clock of the fake also counts the real time, some seconds here
+                    self.assertTrue(limit * 0.6 < out.ends[-1][0] <= limit, out.ends[-1][0])
+
+    def test_no_picture_while_the_path_moves(self):
+        at = PATH_START + 300
+        out = self.client(motion_order(), refreshes=at + 3000, boot_follows=1, silent_at=at)
         self.assertEqual(self.exit_reason(out), "StreamLost")
+        self.assertIn("LAB no new picture for 10 s", out.log)
+        self.assertNotIn("Connection lost", out.log)
+        ten_seconds = math.ceil(10e9 / PERIOD)
+        self.assertTrue(at + ten_seconds * 0.7 < out.ends[-1][0] <= at + ten_seconds, out.ends[-1][0] - at)
+
+    def test_client_notices_a_silent_stream_itself(self):
+        # 1.3.0 gives a connection up after 2 s without a picture. With the path on that ends the run too.
+        at = PATH_START + 300
+        out = self.client(motion_order(), refreshes=at + 30000, silent_at=at)
+        self.assertEqual(self.exit_reason(out), "StreamLost")
+        self.assertIn("Connection lost: no video frames for 2 seconds", out.log)
 
     def test_end_time_without_session(self):
         for resume in (0, 1):
@@ -146,7 +209,8 @@ class Motion(ClientTest):
             self.assertEqual((self.exit_reason(out), out.ends), ("EndTime", []))
 
     def test_silent_stream_ends_at_the_end_time(self):
-        out = self.client(motion_order(), refreshes=2000, silent_at=PATH_START + 50, boot_jump_at=PATH_START + 100)
+        out = self.client(motion_order(), refreshes=2000, silent_at=PATH_START + 50,
+                          boot_jump_at=PATH_START + 100)
         self.assertEqual(self.exit_reason(out), "EndTime")
 
     def test_no_path_without_a_good_order(self):

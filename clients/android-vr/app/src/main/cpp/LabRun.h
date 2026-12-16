@@ -26,6 +26,8 @@ public:
     // Once per refresh, with the real headset. Steady means: tracked in 6DOF and not moved, in every refresh for 10 s.
     void OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead);
     void OnPictureShown() { pictureShown_ = true; }
+    // Before PathStart: the 10 s start again, and the next connection has to show a picture of its own.
+    void OnConnectionLost();
 
     int64_t PathStartNs() const { return pathStartNs_; }       // 0: not yet
     int64_t MeasureStartNs() const { return measureStartNs_; } // 0: not yet
@@ -62,12 +64,18 @@ public:
     void OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead);
     // Render thread, in a refresh that OpenXR does not want drawn. Nothing is located there, so it is not steady.
     void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, false, {}); }
-    void OnPictureShown() { startClock_.OnPictureShown(); }
+    // Render thread, when a new picture was given to the compositor.
+    void OnPictureShown();
+    // Render thread, before the app connects again.
+    void OnConnectionLost(int64_t timeNs);
+    // Any thread. The event's value is the time when the connection before was lost, 0 for the first one.
+    void OnConnected(int64_t timeNs);
     int64_t MeasureStartNs() const { return startClock_.MeasureStartNs(); } // 0: not yet
 
 #if OXRSYS_LAB_MOTION
     // True from the accepted order to the end of the process: the poses are the path's. It stands still at first.
     bool PathOn() const { return pathOn_; }
+    bool PathMoves() const { return pathOn_ && startClock_.PathStartNs() != 0; }
     // Negative before PathStart.
     int64_t PathTimeNs(int64_t displayNs) const
     {
@@ -85,9 +93,16 @@ private:
     int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
     std::atomic<ExitReason> endReason_{ExitReason::Unknown};
     StartClock startClock_;
+    std::atomic<int64_t> connectionLostNs_{0}; // until the next connection
 #if OXRSYS_LAB_MOTION
+    // Safety stops that count time, with the same clock as the end time.
+    void CheckPathTimes(int64_t bootNowNs);
+
     bool pathOn_ = false;
-    Pose startHead_; // the real headset at PathStart
+    bool startHeadKnown_ = false;
+    Pose startHead_;                 // the real headset when it was first tracked, then at PathStart
+    int64_t pathStartLimitNs_ = 0;   // CLOCK_BOOTTIME
+    int64_t lastPictureBootNs_ = 0;  // CLOCK_BOOTTIME, of PathStart or of a newer picture
 #endif
     Recorder recorder_;
 };
