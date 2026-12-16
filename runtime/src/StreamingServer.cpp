@@ -25,6 +25,7 @@
 #include <limits>
 #include <bit>
 #include <numeric>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -621,6 +622,13 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     wifiEnabled_ = config.streamingTransport != "usb_adb";
     // usb_ncm runs the WiFi UDP path over the USB network link.
     usbAdbEnabled_ = config.streamingTransport != "wifi" && config.streamingTransport != "usb_ncm";
+    if (!oxrsys::streaming_transport::UsbOnlyAllowsTransport(config.usbOnly, config.streamingTransport))
+    {
+        spdlog::error("StreamingServer: usb_only needs transport = \"usb_adb\", but transport is \"{}\"; "
+                      "streaming did not start",
+                      config.streamingTransport);
+        return false;
+    }
     StreamLayout streamLayout = BuildStreamLayout(
         renderWidth, renderHeight, config.resolutionScale, config, graphicsContext_);
     {
@@ -681,55 +689,64 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
                   streamLayout.encodedHeight,
                   streamLayout.foveatedEncodingActive ? " with foveated encoding" : "");
 
-    broadcastSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
-    if (!oxrsys::runtime_socket::IsValid(broadcastSocket_))
+    const std::optional<in_addr_t> udpBindAddress =
+        oxrsys::streaming_transport::UdpBindAddress(config.usbOnly);
+    if (udpBindAddress)
     {
-        spdlog::error("StreamingServer: Failed to create broadcast socket: {}",
-                      oxrsys::runtime_socket::LastErrorText());
-        return false;
+        broadcastSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
+        if (!oxrsys::runtime_socket::IsValid(broadcastSocket_))
+        {
+            spdlog::error("StreamingServer: Failed to create broadcast socket: {}",
+                          oxrsys::runtime_socket::LastErrorText());
+            return false;
+        }
+
+        oxrsys::runtime_socket::SetBroadcast(broadcastSocket_);
+        oxrsys::runtime_socket::SetReuseAddress(broadcastSocket_);
+
+        controlSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
+        if (!oxrsys::runtime_socket::IsValid(controlSocket_))
+        {
+            spdlog::error("StreamingServer: Failed to create control socket: {}",
+                          oxrsys::runtime_socket::LastErrorText());
+            oxrsys::runtime_socket::Close(broadcastSocket_);
+            return false;
+        }
+
+        oxrsys::runtime_socket::SetReuseAddress(controlSocket_);
+
+        sockaddr_in controlAddr = {};
+        controlAddr.sin_family = AF_INET;
+        controlAddr.sin_port = htons(oxr::protocol::CONTROL_PORT);
+        controlAddr.sin_addr.s_addr = *udpBindAddress;
+        if (bind(controlSocket_, (sockaddr*)&controlAddr, sizeof(controlAddr)) < 0)
+        {
+            spdlog::error("StreamingServer: Failed to bind control socket on port {}",
+                           oxr::protocol::CONTROL_PORT);
+            oxrsys::runtime_socket::Close(broadcastSocket_);
+            oxrsys::runtime_socket::Close(controlSocket_);
+            return false;
+        }
+
+        videoSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
+        if (!oxrsys::runtime_socket::IsValid(videoSocket_))
+        {
+            spdlog::error("StreamingServer: Failed to create video socket: {}",
+                          oxrsys::runtime_socket::LastErrorText());
+            oxrsys::runtime_socket::Close(broadcastSocket_);
+            oxrsys::runtime_socket::Close(controlSocket_);
+            return false;
+        }
+
+        oxrsys::runtime_socket::SetSendBuffer(videoSocket_, 4 * 1024 * 1024);
+        // Video sends are best effort and carry MSG_DONTWAIT; the timeout bounds any send that still
+        // blocks in the kernel, so Stop's join of the video send thread cannot wait on one forever.
+        oxrsys::runtime_socket::SetSendTimeout(videoSocket_, 0, 100 * 1000);
     }
-
-    oxrsys::runtime_socket::SetBroadcast(broadcastSocket_);
-    oxrsys::runtime_socket::SetReuseAddress(broadcastSocket_);
-
-    controlSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
-    if (!oxrsys::runtime_socket::IsValid(controlSocket_))
+    else
     {
-        spdlog::error("StreamingServer: Failed to create control socket: {}",
-                      oxrsys::runtime_socket::LastErrorText());
-        oxrsys::runtime_socket::Close(broadcastSocket_);
-        return false;
+        spdlog::info("StreamingServer: usb_only is on: USB ADB listeners on 127.0.0.1 only, no UDP socket");
     }
-
-    oxrsys::runtime_socket::SetReuseAddress(controlSocket_);
-
-    sockaddr_in controlAddr = {};
-    controlAddr.sin_family = AF_INET;
-    controlAddr.sin_port = htons(oxr::protocol::CONTROL_PORT);
-    controlAddr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(controlSocket_, (sockaddr*)&controlAddr, sizeof(controlAddr)) < 0)
-    {
-        spdlog::error("StreamingServer: Failed to bind control socket on port {}",
-                       oxr::protocol::CONTROL_PORT);
-        oxrsys::runtime_socket::Close(broadcastSocket_);
-        oxrsys::runtime_socket::Close(controlSocket_);
-        return false;
-    }
-
-    videoSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
-    if (!oxrsys::runtime_socket::IsValid(videoSocket_))
-    {
-        spdlog::error("StreamingServer: Failed to create video socket: {}",
-                      oxrsys::runtime_socket::LastErrorText());
-        oxrsys::runtime_socket::Close(broadcastSocket_);
-        oxrsys::runtime_socket::Close(controlSocket_);
-        return false;
-    }
-
-    oxrsys::runtime_socket::SetSendBuffer(videoSocket_, 4 * 1024 * 1024);
-    // Video sends are best effort and carry MSG_DONTWAIT; the timeout bounds any send that still
-    // blocks in the kernel, so Stop's join of the video send thread cannot wait on one forever.
-    oxrsys::runtime_socket::SetSendTimeout(videoSocket_, 0, 100 * 1000);
     {
         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
         packetDispatchState_->videoSocket = videoSocket_;
@@ -737,7 +754,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     }
 
     trackingReceiver_ = std::make_unique<TrackingReceiver>();
-    if (!trackingReceiver_->Start())
+    if (!trackingReceiver_->Start(udpBindAddress))
     {
         spdlog::error("StreamingServer: Failed to start tracking receiver");
         oxrsys::runtime_socket::Close(broadcastSocket_);
@@ -805,6 +822,11 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         std::lock_guard<std::mutex> videoSendLock(videoSendMutex_);
     }
     videoSendCv_.notify_all();
+    {
+        // Same ordering for ControlThread's wait without a socket.
+        std::lock_guard<std::mutex> controlIdleLock(controlIdleMutex_);
+    }
+    controlIdleCv_.notify_all();
     RuntimeStatus::SetIdle();
     SendUsbDisconnectBestEffort();
     StopUsbTcpSockets();
@@ -994,9 +1016,17 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
 void StreamingServer::ControlThread()
 {
     uint8_t buffer[512];
+    const bool hasSocket = oxrsys::runtime_socket::IsValid(controlSocket_);
 
     while (running_.load())
     {
+        if (!hasSocket)
+        {
+            // As often as the receive timeout below; Stop ends the wait as closing the socket does.
+            std::unique_lock<std::mutex> lock(controlIdleMutex_);
+            controlIdleCv_.wait_for(lock, std::chrono::seconds(1), [this] { return !running_.load(); });
+            continue;
+        }
         oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 1, 0);
 
         sockaddr_in clientAddr = {};

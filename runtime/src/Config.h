@@ -51,6 +51,9 @@ struct ConfigValues
     std::string encoderHelperMode = "auto";
     std::string encoderHelperPath; // empty = sibling of the runtime dylib
     std::string streamingTransport = "auto"; // "auto", "wifi", "usb_adb", "usb_ncm"
+    // usb_only: with transport "usb_adb", open only the USB ADB listeners on 127.0.0.1 and no UDP
+    // socket. Streaming refuses to start with any other transport.
+    bool usbOnly = false;
     std::string foveatedEncodingPreset = "off"; // "off", "light", "medium", "medium_plus", "high"
     std::string clientFoveationPreset = "auto"; // "auto", "off", "light", "medium", "high"
     bool clientUpscaling = false;    // Enable Quest shader upscaling

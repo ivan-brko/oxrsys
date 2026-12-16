@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "RuntimeSockets.h"
@@ -30,7 +31,8 @@ public:
     TrackingReceiver(const TrackingReceiver&) = delete;
     TrackingReceiver& operator=(const TrackingReceiver&) = delete;
 
-    bool Start();
+    // Without an address no UDP socket is opened, and tracking arrives only through InjectPacket.
+    bool Start(std::optional<in_addr_t> udpBindAddress);
     void Stop();
     void Reset();
 

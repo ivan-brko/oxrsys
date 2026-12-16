@@ -96,6 +96,10 @@ encoder_helper_path = ""
 # USB network (CDC-NCM) link that OXRSys Home sets up, using the WiFi UDP path.
 transport = "auto"
 
+# With transport = "usb_adb", open only the USB ADB TCP listeners on 127.0.0.1 and no UDP socket.
+# With another transport, streaming refuses to start. Applies on the next session.
+usb_only = false
+
 # Server-side foveated video encoding preset: "off", "light", "medium", "medium_plus", or "high".
 # This compresses frame edges before video encoding and asks compatible clients
 # to re-expand the image after decode. "medium_plus" sits between medium and light

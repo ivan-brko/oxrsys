@@ -6,6 +6,9 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 
 ### Added
 
+- Added `streaming.usb_only` (default `false`): with `transport = "usb_adb"` the runtime opens only
+  its USB ADB TCP listeners on `127.0.0.1` and no UDP socket. Streaming refuses to start when another
+  transport is selected.
 - Added `render_device = "quest3_native"` (2064x2208 per eye), the Quest 3 panel resolution,
   also selectable in Home.
 - Added the USB network transport (`transport = "usb_ncm"`, USB Net in Home). Home switches the

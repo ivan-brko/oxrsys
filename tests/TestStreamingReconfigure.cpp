@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "Config.h"
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingReconfigure.h"
 #include "StreamingTransportPolicy.h"
@@ -59,6 +60,30 @@ TEST_CASE("Pending stream reconfiguration accepts only the matching ack", "[stre
     CHECK(pending.state() == State::Acked);
     pending.CompleteAcked();
     CHECK(pending.state() == State::Idle);
+}
+
+// Tests the decision and not a socket, so that no test opens one on all interfaces.
+TEST_CASE("UDP sockets keep their address unless usb_only removes them", "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::UdpBindAddress;
+
+    REQUIRE(UdpBindAddress(ConfigValues{}.usbOnly).has_value());
+    CHECK(*UdpBindAddress(ConfigValues{}.usbOnly) == INADDR_ANY);
+    CHECK_FALSE(UdpBindAddress(true).has_value());
+}
+
+TEST_CASE("usb_only rules out every transport but usb_adb", "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::UsbOnlyAllowsTransport;
+
+    CHECK(UsbOnlyAllowsTransport(true, "usb_adb"));
+    for (const char* other : {"auto", "wifi", "usb_ncm", "unknown", ""})
+    {
+        CAPTURE(other);
+        CHECK_FALSE(UsbOnlyAllowsTransport(true, other));
+        CHECK(UsbOnlyAllowsTransport(false, other));
+    }
+    CHECK(UsbOnlyAllowsTransport(false, "usb_adb"));
 }
 
 TEST_CASE("Reserved spatial TCP listener is optional without a spatial backend", "[streaming][transport]")

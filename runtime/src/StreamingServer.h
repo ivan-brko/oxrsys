@@ -279,6 +279,8 @@ private:
     std::mutex disconnectMutex_;
     std::mutex stopMutex_;
     std::mutex broadcastThreadMutex_;
+    std::mutex controlIdleMutex_;
+    std::condition_variable controlIdleCv_;
     std::mutex callbackAccessMutex_;
     std::shared_ptr<CallbackAccess> callbackAccess_;
     bool wifiEnabled_ = true;

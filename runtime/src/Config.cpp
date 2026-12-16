@@ -296,6 +296,15 @@ static bool ParseBool(const std::string& value)
     return lower == "true" || lower == "1" || lower == "yes";
 }
 
+// For a setting that closes the network: anything but a clear "false" turns it on, so a typo or a
+// trailing comment cannot leave a network socket open.
+static bool ParseBoolUnlessFalse(const std::string& value)
+{
+    std::string lower = Trim(value.substr(0, value.find('#')));
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    return lower != "false" && lower != "0" && lower != "no";
+}
+
 static bool ParseInteger(const std::string& value, int& val)
 {
     const std::string number = Trim(value.substr(0, value.find('#')));
@@ -514,6 +523,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
             {
                 values.streamingTransport = value;
             }
+        }
+        else if (key == "usb_only")
+        {
+            values.usbOnly = ParseBoolUnlessFalse(value);
         }
         else if (key == "foveated_encoding_preset")
         {

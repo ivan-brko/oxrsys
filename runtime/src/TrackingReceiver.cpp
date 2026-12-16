@@ -161,35 +161,41 @@ TrackingReceiver::~TrackingReceiver()
     Stop();
 }
 
-bool TrackingReceiver::Start()
+bool TrackingReceiver::Start(std::optional<in_addr_t> udpBindAddress)
 {
-    socket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
-    if (!oxrsys::runtime_socket::IsValid(socket_))
+    if (udpBindAddress)
     {
-        spdlog::error("TrackingReceiver: Failed to create socket: {}",
-                      oxrsys::runtime_socket::LastErrorText());
-        return false;
-    }
+        socket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
+        if (!oxrsys::runtime_socket::IsValid(socket_))
+        {
+            spdlog::error("TrackingReceiver: Failed to create socket: {}",
+                          oxrsys::runtime_socket::LastErrorText());
+            return false;
+        }
 
-    oxrsys::runtime_socket::SetReuseAddress(socket_);
+        oxrsys::runtime_socket::SetReuseAddress(socket_);
 
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(oxr::protocol::TRACKING_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(oxr::protocol::TRACKING_PORT);
+        addr.sin_addr.s_addr = *udpBindAddress;
 
-    if (bind(socket_, (sockaddr*)&addr, sizeof(addr)) < 0)
-    {
-        spdlog::error("TrackingReceiver: Failed to bind on port {}",
-                       oxr::protocol::TRACKING_PORT);
-        oxrsys::runtime_socket::Close(socket_);
-        return false;
+        if (bind(socket_, (sockaddr*)&addr, sizeof(addr)) < 0)
+        {
+            spdlog::error("TrackingReceiver: Failed to bind on port {}",
+                           oxr::protocol::TRACKING_PORT);
+            oxrsys::runtime_socket::Close(socket_);
+            return false;
+        }
     }
 
     running_.store(true);
     receiveThread_ = std::thread(&TrackingReceiver::ReceiveThread, this);
 
-    spdlog::info("TrackingReceiver: Listening on port {}", oxr::protocol::TRACKING_PORT);
+    if (udpBindAddress)
+    {
+        spdlog::info("TrackingReceiver: Listening on port {}", oxr::protocol::TRACKING_PORT);
+    }
     return true;
 }
 
@@ -239,9 +245,16 @@ static void ClearFieldsBeyond(oxr::protocol::TrackingPacket& packet, size_t rece
 void TrackingReceiver::ReceiveThread()
 {
     uint8_t buffer[sizeof(oxr::protocol::TrackingPacket)];
+    const bool hasSocket = oxrsys::runtime_socket::IsValid(socket_);
 
     while (running_.load())
     {
+        if (!hasSocket)
+        {
+            // As often as the receive timeout below.
+            std::this_thread::sleep_for(std::chrono::microseconds(5000));
+            continue;
+        }
         oxrsys::runtime_socket::SetReceiveTimeout(socket_, 0, 5000);
 
         sockaddr_in source = {};

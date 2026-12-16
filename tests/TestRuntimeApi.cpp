@@ -13,6 +13,7 @@
 #include <set>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <poll.h>
@@ -149,6 +151,21 @@ void WriteRuntimeConfig(bool passthroughEnabled, bool appAlphaBlendPassthrough =
          << "app_alpha_blend_passthrough = "
          << (appAlphaBlendPassthrough ? "true" : "false")
          << "\n"
+         << "[logging]\n"
+         << "file_logging = false\n";
+    file.close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
+void WriteRuntimeTransportConfig(const char* transport, const char* extra = "")
+{
+    const std::filesystem::path path = RuntimeConfigPath();
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path);
+    REQUIRE(file.is_open());
+    file << "[streaming]\n"
+         << "transport = \"" << transport << "\"\n"
+         << extra
          << "[logging]\n"
          << "file_logging = false\n";
     file.close();
@@ -1271,11 +1288,8 @@ TEST_CASE("Spaces of one reference space type have a known zero relative velocit
     XR_CHECK(xrDestroySpace(viewSpaces[0]));
 }
 
-TEST_CASE("Loopback tracking reaches OpenXR velocities and STAGE bounds", "[runtime][tracking][loopback]")
+static void CheckLoopbackTracking(bool tcp)
 {
-    const bool tcp = GENERATE(false, true);
-    CAPTURE(tcp);
-
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrReferenceSpaceCreateInfo createInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     createInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
@@ -1451,6 +1465,22 @@ TEST_CASE("Loopback tracking reaches OpenXR velocities and STAGE bounds", "[runt
 
     XR_CHECK(xrDestroySpace(stageSpace));
     XR_CHECK(xrDestroySpace(viewSpace));
+}
+
+TEST_CASE("Loopback tracking reaches OpenXR velocities and STAGE bounds", "[runtime][tracking][loopback]")
+{
+    const bool tcp = GENERATE(false, true);
+    CAPTURE(tcp);
+
+    CheckLoopbackTracking(tcp);
+}
+
+TEST_CASE("Loopback tracking reaches OpenXR velocities and STAGE bounds with usb_only",
+          "[runtime][tracking][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    CheckLoopbackTracking(true);
 }
 
 TEST_CASE("Runtime stringifies OpenXR result and structure enums", "[runtime][loader]")
@@ -4089,12 +4119,8 @@ TEST_CASE("Distinct swapchains can be created and destroyed concurrently",
 // session state, so without one lock around both transition paths an exit request landing in that
 // window could emit STOPPING and then be overwritten back to SYNCHRONIZED, leaving xrEndSession to
 // fail with XR_ERROR_SESSION_NOT_STOPPING. Every interleaving must still reach STOPPING and end.
-TEST_CASE("EndSession waits for a haptics call still using the streaming server",
-          "[runtime][actions][haptics][loopback]")
+static void CheckEndSessionWaitsForHaptics(bool tcp)
 {
-    const bool tcp = GENERATE(false, true);
-    CAPTURE(tcp);
-
     // Hold every haptics send on the live server for 300 ms, and end the session inside that window,
     // so the call is always still using the server when xrEndSession stops it.
     setenv("OXRSYS_TEST_SEND_HAPTICS_DELAY_US", "300000", 1);
@@ -4219,6 +4245,23 @@ TEST_CASE("EndSession waits for a haptics call still using the streaming server"
     CHECK_THAT(command.amplitude, WithinAbs(0.75f, 0.0001f));
 }
 
+TEST_CASE("EndSession waits for a haptics call still using the streaming server",
+          "[runtime][actions][haptics][loopback]")
+{
+    const bool tcp = GENERATE(false, true);
+    CAPTURE(tcp);
+
+    CheckEndSessionWaitsForHaptics(tcp);
+}
+
+TEST_CASE("EndSession waits for a haptics call still using the streaming server with usb_only",
+          "[runtime][actions][haptics][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    CheckEndSessionWaitsForHaptics(true);
+}
+
 TEST_CASE("RequestExitSession racing the first frame submission still reaches STOPPING", "[runtime][loader]")
 {
     // Hold the frame-driven READY -> SYNCHRONIZED step for 2 ms after its branch is chosen, and send the
@@ -4296,7 +4339,7 @@ TEST_CASE("RequestExitSession racing the first frame submission still reaches ST
 
 // Haptics are sent from the application's threads while the runtime also writes stream config records,
 // so every USB control record must reach the client whole.
-TEST_CASE("Concurrent haptic feedback keeps USB control records whole", "[runtime][actions][haptics][loopback]")
+static void CheckConcurrentHaptics()
 {
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
@@ -4391,11 +4434,21 @@ TEST_CASE("Concurrent haptic feedback keeps USB control records whole", "[runtim
     CHECK(commands >= 2 * kAppliesPerHand);
 }
 
-TEST_CASE("Haptic feedback reaches the connected headset client", "[runtime][actions][haptics][loopback]")
+TEST_CASE("Concurrent haptic feedback keeps USB control records whole", "[runtime][actions][haptics][loopback]")
 {
-    const bool tcp = GENERATE(false, true);
-    CAPTURE(tcp);
+    CheckConcurrentHaptics();
+}
 
+TEST_CASE("Concurrent haptic feedback keeps USB control records whole with usb_only",
+          "[runtime][actions][haptics][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    CheckConcurrentHaptics();
+}
+
+static void CheckHapticsReachClient(bool tcp)
+{
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
 
@@ -4478,13 +4531,26 @@ TEST_CASE("Haptic feedback reaches the connected headset client", "[runtime][act
     CHECK(stoppedHands == std::set<uint8_t>{0, 1});
 }
 
-// Unreal Engine and OpenComposite create one vibration action per hand without subaction paths and pass
-// XR_NULL_PATH, so each call must reach the hand its action is bound to and no other.
-TEST_CASE("Haptic feedback reaches only the hands its action is bound to", "[runtime][actions][haptics][loopback]")
+TEST_CASE("Haptic feedback reaches the connected headset client", "[runtime][actions][haptics][loopback]")
 {
     const bool tcp = GENERATE(false, true);
     CAPTURE(tcp);
 
+    CheckHapticsReachClient(tcp);
+}
+
+TEST_CASE("Haptic feedback reaches the connected headset client with usb_only",
+          "[runtime][actions][haptics][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    CheckHapticsReachClient(true);
+}
+
+// Unreal Engine and OpenComposite create one vibration action per hand without subaction paths and pass
+// XR_NULL_PATH, so each call must reach the hand its action is bound to and no other.
+static void CheckHapticsReachBoundHands(bool tcp)
+{
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
 
@@ -4591,4 +4657,281 @@ TEST_CASE("Haptic feedback reaches only the hands its action is bound to", "[run
     XR_CHECK(xrApplyHapticFeedback(context.session, &hapticActionInfo,
                                    reinterpret_cast<XrHapticBaseHeader*>(&vibration)));
     CHECK(readHands().empty());
+}
+
+TEST_CASE("Haptic feedback reaches only the hands its action is bound to", "[runtime][actions][haptics][loopback]")
+{
+    const bool tcp = GENERATE(false, true);
+    CAPTURE(tcp);
+
+    CheckHapticsReachBoundHands(tcp);
+}
+
+TEST_CASE("Haptic feedback reaches only the hands its action is bound to with usb_only",
+          "[runtime][actions][haptics][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    CheckHapticsReachBoundHands(true);
+}
+
+namespace
+{
+
+struct NetworkSocket
+{
+    int fd = -1;
+    std::string address;
+    uint16_t port = 0;
+    int type = 0;
+};
+
+// Every IPv4 and IPv6 socket this process holds, with its local address. The runtime runs in here.
+// Leaves out the descriptors in heldBefore, which an earlier test that failed may have left open.
+std::vector<NetworkSocket> NetworkSockets(const std::set<int>& heldBefore = {})
+{
+    std::array<proc_fdinfo, 1024> descriptors;
+    const int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, descriptors.data(), sizeof(descriptors));
+    REQUIRE(bytes > 0);
+    REQUIRE(static_cast<size_t>(bytes) < sizeof(descriptors));
+    std::vector<NetworkSocket> sockets;
+    for (size_t i = 0; i < bytes / sizeof(proc_fdinfo); ++i)
+    {
+        if (descriptors[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        const int fd = descriptors[i].proc_fd;
+        if (heldBefore.contains(fd)) continue;
+        sockaddr_storage address = {};
+        socklen_t size = sizeof(address);
+        NetworkSocket entry;
+        entry.fd = fd;
+        socklen_t typeSize = sizeof(entry.type);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) != 0 ||
+            (address.ss_family != AF_INET && address.ss_family != AF_INET6) ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &entry.type, &typeSize) != 0)
+        {
+            continue;
+        }
+        char text[INET6_ADDRSTRLEN] = {};
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&address);
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&address);
+        const bool isV4 = address.ss_family == AF_INET;
+        inet_ntop(address.ss_family, isV4 ? static_cast<const void*>(&v4->sin_addr) : &v6->sin6_addr,
+                  text, sizeof(text));
+        entry.address = text;
+        entry.port = ntohs(isV4 ? v4->sin_port : v6->sin6_port);
+        sockets.push_back(entry);
+    }
+    return sockets;
+}
+
+std::set<int> NetworkDescriptors()
+{
+    std::set<int> descriptors;
+    for (const NetworkSocket& socket : NetworkSockets())
+    {
+        descriptors.insert(socket.fd);
+    }
+    return descriptors;
+}
+
+void CheckOnlyLoopbackTcp(const char* when, const std::set<int>& heldBefore)
+{
+    for (const NetworkSocket& socket : NetworkSockets(heldBefore))
+    {
+        // Printed so that the test output shows the list.
+        std::printf("%s: %s %s:%u\n", when, socket.type == SOCK_STREAM ? "TCP" : "UDP",
+                    socket.address.c_str(), socket.port);
+        CAPTURE(when, socket.address, socket.port, socket.type);
+        CHECK(socket.address == "127.0.0.1");
+        CHECK(socket.type == SOCK_STREAM);
+    }
+}
+
+int ConnectLoopbackTcp(uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    timeval timeout = {2, 0};
+    REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    sockaddr_in address = {};
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    return fd;
+}
+
+void SubmitProjectionFrame(const RuntimeSessionContext& context, XrSwapchain swapchain)
+{
+    uint32_t imageIndex = 0;
+    XR_CHECK(xrAcquireSwapchainImage(swapchain, nullptr, &imageIndex));
+    XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    XR_CHECK(xrWaitSwapchainImage(swapchain, &waitInfo));
+    XR_CHECK(xrReleaseSwapchainImage(swapchain, nullptr));
+
+    XrCompositionLayerProjectionView views[2] = {};
+    for (auto& view : views)
+    {
+        view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        view.pose.orientation.w = 1.0f;
+        view.fov = {-0.5f, 0.5f, 0.5f, -0.5f};
+        view.subImage.swapchain = swapchain;
+        view.subImage.imageRect.extent = {16, 16};
+    }
+    XrCompositionLayerProjection projection = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    projection.space = context.localSpace;
+    projection.viewCount = 2;
+    projection.views = views;
+    const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+    XrFrameState frameState = {XR_TYPE_FRAME_STATE};
+    XR_CHECK(xrWaitFrame(context.session, nullptr, &frameState));
+    XR_BEGIN_FRAME_CHECK(xrBeginFrame(context.session, nullptr));
+    XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
+    endInfo.displayTime = frameState.predictedDisplayTime;
+    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.layerCount = 1;
+    endInfo.layers = &layer;
+    XR_CHECK(xrEndFrame(context.session, &endInfo));
+}
+
+// Reads whole records without blocking for longer than the socket's receive timeout.
+bool ReadVideoRecord(int fd, oxr::protocol::TcpRecordHeader& header, std::vector<uint8_t>& payload)
+{
+    if (recv(fd, &header, sizeof(header), MSG_WAITALL) != static_cast<ssize_t>(sizeof(header)) ||
+        header.magic != oxr::protocol::TCP_RECORD_MAGIC ||
+        header.payloadSize > oxr::protocol::TCP_MAX_RECORD_PAYLOAD)
+    {
+        return false;
+    }
+    payload.resize(header.payloadSize);
+    return payload.empty() || recv(fd, payload.data(), payload.size(), MSG_WAITALL) ==
+                                  static_cast<ssize_t>(payload.size());
+}
+
+// Collects stderr, where the runtime always logs, until Text is called.
+class StderrCapture
+{
+public:
+    StderrCapture() : file_(std::tmpfile()), saved_(dup(STDERR_FILENO))
+    {
+        REQUIRE(file_ != nullptr);
+        REQUIRE(saved_ >= 0);
+        REQUIRE(dup2(fileno(file_), STDERR_FILENO) == STDERR_FILENO);
+    }
+    ~StderrCapture()
+    {
+        Restore();
+        std::fclose(file_);
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Text()
+    {
+        Restore();
+        std::string text;
+        std::rewind(file_);
+        for (int c = std::fgetc(file_); c != EOF; c = std::fgetc(file_))
+        {
+            text += static_cast<char>(c);
+        }
+        return text;
+    }
+
+private:
+    void Restore()
+    {
+        if (saved_ >= 0)
+        {
+            std::fflush(stderr);
+            dup2(saved_, STDERR_FILENO);
+            close(saved_);
+            saved_ = -1;
+        }
+    }
+
+    FILE* file_ = nullptr;
+    int saved_ = -1;
+};
+
+} // namespace
+
+TEST_CASE("usb_only streams to a USB ADB client with only loopback TCP sockets",
+          "[runtime][transport][loopback][usb-only]")
+{
+    const std::set<int> heldBefore = NetworkDescriptors();
+    // The list must be able to show a socket that is not on 127.0.0.1. This one is never bound.
+    const int unbound = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(unbound >= 0);
+    const std::vector<NetworkSocket> listed = NetworkSockets(heldBefore);
+    close(unbound);
+    REQUIRE(listed.size() == 1);
+    REQUIRE(listed[0].address == "0.0.0.0");
+    REQUIRE(listed[0].type == SOCK_DGRAM);
+
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    {
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CheckOnlyLoopbackTcp("server started", heldBefore);
+        std::set<uint16_t> ports;
+        for (const NetworkSocket& socket : NetworkSockets(heldBefore))
+        {
+            ports.insert(socket.port);
+        }
+        CHECK(ports == std::set<uint16_t>{oxr::protocol::VIDEO_PORT, oxr::protocol::TRACKING_PORT,
+                                          oxr::protocol::CONTROL_PORT, oxr::protocol::SPATIAL_PORT});
+
+        // As on the headset: the video channel first, then control, tracking and ClientConnect.
+        const int video = ConnectLoopbackTcp(oxr::protocol::VIDEO_PORT);
+        LoopbackTrackingPeer peer(true);
+        oxr::protocol::TrackingPacket tracking = {};
+        tracking.headOrientation[3] = 1.0f;
+        const XrSwapchain swapchain =
+            CreateColorSwapchain(context.session, SelectColorSwapchainFormat(context.session));
+        bool videoStarted = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!videoStarted && std::chrono::steady_clock::now() < deadline)
+        {
+            peer.SendTracking(tracking, sizeof(tracking));
+            SubmitProjectionFrame(context, swapchain);
+            pollfd descriptor = {video, POLLIN, 0};
+            if (poll(&descriptor, 1, 0) > 0)
+            {
+                oxr::protocol::TcpRecordHeader header = {};
+                std::vector<uint8_t> payload;
+                REQUIRE(ReadVideoRecord(video, header, payload));
+                videoStarted = header.type == oxr::protocol::TcpRecordType::VideoNal &&
+                               payload.size() > sizeof(oxr::protocol::TcpVideoNalHeader);
+            }
+        }
+        CHECK(videoStarted);
+        CheckOnlyLoopbackTcp("client streaming", heldBefore);
+
+        peer.Disconnect();
+        CHECK(peer.WaitForDisconnect());
+        close(video);
+        XR_CHECK(xrDestroySwapchain(swapchain));
+        CheckOnlyLoopbackTcp("client gone", heldBefore);
+    }
+    CHECK(NetworkSockets(heldBefore).empty());
+}
+
+TEST_CASE("usb_only refuses to stream over any other transport", "[runtime][transport][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    for (const char* transport : {"auto", "wifi", "usb_ncm"})
+    {
+        CAPTURE(transport);
+        WriteRuntimeTransportConfig(transport, "usb_only = true\n");
+        const std::set<int> heldBefore = NetworkDescriptors();
+        StderrCapture log;
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CHECK(NetworkSockets(heldBefore).empty());
+        CHECK(log.Text().find(std::string("usb_only needs transport = \"usb_adb\", but transport is \"") +
+                              transport + "\"") != std::string::npos);
+        PumpTrackingFrame(context.session);
+    }
 }

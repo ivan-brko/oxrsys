@@ -4,10 +4,30 @@
 
 #include <arpa/inet.h>
 #include <cstdint>
+#include <netinet/in.h>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace oxrsys::streaming_transport
 {
+
+// The IPv4 address, in network byte order, that the runtime's UDP sockets bind to, or no value when
+// it must not open any. usb_only leaves the USB ADB TCP listeners, which bind to 127.0.0.1.
+inline std::optional<in_addr_t> UdpBindAddress(bool usbOnly)
+{
+    if (usbOnly)
+    {
+        return std::nullopt;
+    }
+    return htonl(INADDR_ANY);
+}
+
+// Every transport but usb_adb needs the network, which usb_only rules out.
+inline bool UsbOnlyAllowsTransport(bool usbOnly, std::string_view transport)
+{
+    return !usbOnly || transport == "usb_adb";
+}
 
 inline bool UsbAdbTcpListenersReady(bool controlReady,
                                     bool videoReady,

@@ -366,6 +366,26 @@ transport = "usb_ncm"
     CHECK(values.streamingTransport == "usb_ncm");
 }
 
+TEST_CASE("Config parser leaves usb_only off only for a clear false", "[config]")
+{
+    const auto parse = [](const std::string& text) {
+        std::istringstream input("[streaming]\n" + text + "\n");
+        return ParseConfigToml(input).usbOnly;
+    };
+    CHECK_FALSE(ConfigValues{}.usbOnly);
+    CHECK_FALSE(parse("transport = \"usb_adb\""));
+    for (const char* off : {"false", "False", "0", "no", "false # UDP sockets stay"})
+    {
+        CAPTURE(off);
+        CHECK_FALSE(parse(std::string("usb_only = ") + off));
+    }
+    for (const char* on : {"true", "TRUE", "1", "yes", "true # no UDP", "\"true\"", "ture", ""})
+    {
+        CAPTURE(on);
+        CHECK(parse(std::string("usb_only = ") + on));
+    }
+}
+
 TEST_CASE("Config parser enables Quest logcat capture from TOML", "[config]")
 {
     std::istringstream input(R"TOML(
