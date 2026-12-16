@@ -120,14 +120,19 @@ public:
     }
     ~RuntimeConfigRestore()
     {
-        std::error_code ignored;
-        if (!existed_)
+        if (existed_)
         {
-            std::filesystem::remove(path_, ignored);
-            return;
+            std::ofstream file(path_, std::ios::binary | std::ios::trunc);
+            file << saved_;
         }
-        std::ofstream file(path_, std::ios::binary | std::ios::trunc);
-        file << saved_;
+        else
+        {
+            std::error_code ignored;
+            std::filesystem::remove(path_, ignored);
+        }
+        // The runtime looks at the file at most every 250 ms. Without this the next test in the same
+        // process would start with this test's settings.
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     RuntimeConfigRestore(const RuntimeConfigRestore&) = delete;
     RuntimeConfigRestore& operator=(const RuntimeConfigRestore&) = delete;
@@ -4810,6 +4815,12 @@ bool ReadVideoRecord(int fd, oxr::protocol::TcpRecordHeader& header, std::vector
                                   static_cast<ssize_t>(payload.size());
 }
 
+std::string RuntimeStatusText()
+{
+    std::ifstream status(RuntimeConfigPath().parent_path() / "runtime_status.json");
+    return {std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
+}
+
 // Collects stderr, where the runtime always logs, until Text is called.
 class StderrCapture
 {
@@ -4932,6 +4943,13 @@ TEST_CASE("usb_only refuses to stream over any other transport", "[runtime][tran
         CHECK(NetworkSockets(heldBefore).empty());
         CHECK(log.Text().find(std::string("usb_only needs transport = \"usb_adb\", but transport is \"") +
                               transport + "\"") != std::string::npos);
+        CHECK(RuntimeStatusText().find(std::string("\"last_error\": \"usb_only needs transport = \\\"usb_adb\\\", "
+                                                   "but transport is \\\"") +
+                                       transport) != std::string::npos);
         PumpTrackingFrame(context.session);
     }
+    // A start that is allowed clears the error.
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\n");
+    RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+    CHECK(RuntimeStatusText().find("\"last_error\": \"\"") != std::string::npos);
 }

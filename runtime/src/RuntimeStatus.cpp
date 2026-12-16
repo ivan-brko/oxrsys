@@ -51,6 +51,12 @@ RuntimeStatus::StreamingStats& CurrentStreamingStats()
     return *stats;
 }
 
+std::string& LastError()
+{
+    static auto* error = new std::string();
+    return *error;
+}
+
 bool& HasStreamingStats()
 {
     static auto* hasStats = new bool(false);
@@ -243,6 +249,7 @@ void WriteStatusLocked(const std::string& state,
     file << "  \"application_name\": \"" << JsonEscape(ApplicationName()) << "\",\n";
     file << "  \"process_id\": "
          << static_cast<long long>(oxrsys::runtime_platform::ProcessId()) << ",\n";
+    file << "  \"last_error\": \"" << JsonEscape(LastError()) << "\",\n";
     file << "  \"updated_at_unix_ms\": " << UnixTimeMilliseconds();
     if (state == "streaming" && HasStreamingStats())
     {
@@ -328,4 +335,15 @@ void RuntimeStatus::SetStreamingStats(const StreamingStats& stats)
     }
     HasStreamingStats() = true;
     WriteStatusLocked("streaming", CurrentTransport(), CurrentClientName());
+}
+
+void RuntimeStatus::SetLastError(const std::string& error)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (LastError() == error)
+    {
+        return;
+    }
+    LastError() = error;
+    WriteStatusLocked(CurrentState(), CurrentTransport(), CurrentClientName());
 }

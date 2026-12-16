@@ -23,7 +23,8 @@ inline std::optional<in_addr_t> UdpBindAddress(bool usbOnly)
     return htonl(INADDR_ANY);
 }
 
-// Every transport but usb_adb needs the network, which usb_only rules out.
+// usb_adb is the only transport that can do without the network: "auto" opens the USB ADB listeners
+// too, but also offers Wi-Fi, and "wifi" and "usb_ncm" need UDP.
 inline bool UsbOnlyAllowsTransport(bool usbOnly, std::string_view transport)
 {
     return !usbOnly || transport == "usb_adb";

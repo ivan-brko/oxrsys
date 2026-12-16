@@ -624,11 +624,13 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     usbAdbEnabled_ = config.streamingTransport != "wifi" && config.streamingTransport != "usb_ncm";
     if (!oxrsys::streaming_transport::UsbOnlyAllowsTransport(config.usbOnly, config.streamingTransport))
     {
-        spdlog::error("StreamingServer: usb_only needs transport = \"usb_adb\", but transport is \"{}\"; "
-                      "streaming did not start",
-                      config.streamingTransport);
+        const std::string error = "usb_only needs transport = \"usb_adb\", but transport is \"" +
+                                  config.streamingTransport + "\"; streaming did not start";
+        spdlog::error("StreamingServer: {}", error);
+        RuntimeStatus::SetLastError(error);
         return false;
     }
+    RuntimeStatus::SetLastError("");
     StreamLayout streamLayout = BuildStreamLayout(
         renderWidth, renderHeight, config.resolutionScale, config, graphicsContext_);
     {

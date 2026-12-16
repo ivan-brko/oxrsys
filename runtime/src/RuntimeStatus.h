@@ -80,4 +80,6 @@ public:
     static void SetIdle();
     static void SetStreaming(const std::string& transport, const std::string& clientName);
     static void SetStreamingStats(const StreamingStats& stats);
+    // Why streaming could not start, or empty.
+    static void SetLastError(const std::string& error);
 };
