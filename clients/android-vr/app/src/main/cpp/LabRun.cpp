@@ -28,6 +28,7 @@ constexpr int64_t kSteadyNs = 10000000000;
 #if OXRSYS_LAB_MOTION
 constexpr int64_t kPathStartLimitNs = 90000000000; // after the order
 constexpr int64_t kNoPictureNs = 10000000000;      // while the path moves
+constexpr int64_t kTrackingLostNs = 500000000;     // while the path moves
 #endif
 constexpr double kMovedMetres = 0.05;
 constexpr double kMovedRadians = 10.0 * 3.14159265358979323846 / 180.0;
@@ -79,7 +80,14 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
         steadySinceNs_ = displayNs;
         steadyHead_ = realHead;
     }
-    if (pathStartNs_ == 0 && pictureShown_ && steady_ && displayNs - steadySinceNs_ >= kSteadyNs)
+    if (connectionLost_)
+    {
+        connectionLost_ = false;
+        connectedSinceNs_ = displayNs;
+    }
+    const bool steadyNow = steady_ && displayNs - steadySinceNs_ >= kSteadyNs;
+    wasSteady_ = wasSteady_ || steadyNow;
+    if (pathStartNs_ == 0 && pictureShown_ && steadyNow && displayNs - connectedSinceNs_ >= kSteadyNs)
     {
         pathStartNs_ = displayNs;
     }
@@ -95,7 +103,7 @@ void StartClock::OnConnectionLost()
     if (pathStartNs_ == 0)
     {
         pictureShown_ = false;
-        steady_ = false;
+        connectionLost_ = true;
     }
 }
 
@@ -252,24 +260,32 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
 #if OXRSYS_LAB_MOTION
     if (pathOn_ && !moving && startClock_.PathStartNs() != 0)
     {
-        startHead_ = realHead;
         lastPictureBootNs_ = ClockNs(static_cast<clockid_t>(kEndClockId));
         recorder_.Event(EventType::PathStart, displayNs);
         LOGI("LAB path starts");
     }
-    else if (pathOn_ && moving && !tracked)
+    if (pathOn_ && !stopOnMovement_)
     {
-        RequestEnd(ExitReason::TrackingLost);
-    }
-    else if (pathOn_ && tracked && !startHeadKnown_)
-    {
-        startHeadKnown_ = true;
+        // Not before the headset was steady: its tracking may correct itself after the app has started.
+        stopOnMovement_ = startClock_.WasSteady();
         startHead_ = realHead;
     }
     else if (pathOn_ && tracked && HasMoved(startHead_, realHead))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
         RequestEnd(ExitReason::HeadsetMoved);
+    }
+    if (tracked || !moving)
+    {
+        notTrackedSinceNs_ = 0;
+    }
+    else if (notTrackedSinceNs_ == 0)
+    {
+        notTrackedSinceNs_ = displayNs;
+    }
+    else if (pathOn_ && displayNs - notTrackedSinceNs_ >= kTrackingLostNs)
+    {
+        RequestEnd(ExitReason::TrackingLost);
     }
 #endif
 }

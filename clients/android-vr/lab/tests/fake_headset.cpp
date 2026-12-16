@@ -56,6 +56,7 @@ struct Options
     long turn_at = 0;           // the real headset turns by 12 degrees
     long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
     long untracked_at = 0;      // one refresh without position tracking
+    long untracked_for = 1;     // or more
     long invalid_at = 0;        // one refresh without a valid position
     long locate_fails_at = 0;   // one refresh in which xrLocateViews fails
     long drop_at = 0;           // the Mac closes all connections
@@ -72,6 +73,8 @@ struct Options
     long no_id_every = 0;       // every n-th RenderPose message has id 0
     long lose_every = 0;        // the decoder has no input buffer for every n-th piece
     long hold_at = 0;           // one picture comes a refresh late, so that the one before is repeated
+    long point_at = 0;          // the real controllers point at the button "Reset" of the local shell, which stands
+                                // in front of 1 the real head, 2 the resting path
     long hands = 0;             // real hands and real controllers are active, all buttons pressed
     long session = 1;           // 0: the session never starts
     long resume = 1;            // 0: Android never brings the app to the front
@@ -363,6 +366,8 @@ static bool ReadTracking(protocol::TrackingPacket* newest)
         put(p.rightControllerLinearVelocity, 3), put(p.rightControllerAngularVelocity, 3);
         put(p.rightControllerAimPos, 3), put(p.rightControllerAimRot, 4);
         put(p.rightControllerAimLinearVelocity, 3), put(p.rightControllerAimAngularVelocity, 3);
+        put(p.leftControllerAimPos, 3), put(p.leftControllerAimRot, 4);
+        put(p.leftControllerAimLinearVelocity, 3), put(p.leftControllerAimAngularVelocity, 3);
         fputc('\n', packetFile);
     }
     return any;
@@ -798,6 +803,12 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
 
+static bool IsUntracked()
+{
+    return options.untracked_at != 0 && refresh >= options.untracked_at &&
+           refresh < options.untracked_at + options.untracked_for;
+}
+
 XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
 {
     ++viewsLocated;
@@ -818,7 +829,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
         views[eye].pose = realEyes[eye];
         views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
     }
-    state->viewStateFlags = refresh == options.invalid_at ? 5 : refresh == options.untracked_at ? 7 : 15;
+    state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
     *count = 2;
     return XR_SUCCESS;
 }
@@ -833,6 +844,17 @@ XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* loc
     const bool view = (uintptr_t)space == XR_REFERENCE_SPACE_TYPE_VIEW + 10;
     location->locationFlags = view || options.hands ? 15 : 0;
     location->pose = {{0, 0, 0, 1}, {9, 9, 9}};
+    if (options.point_at != 0 && !view)
+    {
+        // The panel stands 1 m in front of the head, the button is 19 cm to the left and 15.5 cm down.
+        lab::Pose head = {{0, 1.6, 0}, {}};
+        if (options.point_at == 1)
+        {
+            RealHead(&head);
+            head.q = lab::Normalize({0, head.q.y, 0, head.q.w});
+        }
+        location->pose = ToXr(lab::Compose(head, {{-0.19, -0.155, -0.5}, {}}));
+    }
     if (auto* velocity = (XrSpaceVelocity*)location->next)
     {
         velocity->velocityFlags = 3;
@@ -871,7 +893,8 @@ int main(int count, char** arguments)
     std::map<std::string, long*> names = {
 #define OPTION(name) {#name, &options.name}
         OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at), OPTION(shift_at), OPTION(untracked_at),
-        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
+        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
+        OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};

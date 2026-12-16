@@ -36,6 +36,8 @@ public:
     // Before PathStart: the 10 s start again, and the next connection has to show a picture of its own.
     void OnConnectionLost();
 
+    // True from the first time that tracking was steady for 10 s, with or without a connection.
+    bool WasSteady() const { return wasSteady_; }
     int64_t PathStartNs() const { return pathStartNs_; }       // 0: not yet
     int64_t MeasureStartNs() const { return measureStartNs_; } // 0: not yet
 
@@ -46,6 +48,9 @@ private:
     bool steady_ = false;
     int64_t steadySinceNs_ = 0;
     Pose steadyHead_;
+    bool wasSteady_ = false;
+    bool connectionLost_ = false;  // since the last refresh
+    int64_t connectedSinceNs_ = 0; // the refresh after the last lost connection
     int64_t pathStartNs_ = 0;
     int64_t measureStartNs_ = 0;
 };
@@ -108,8 +113,9 @@ private:
     void CheckPathTimes(int64_t bootNowNs);
 
     bool pathOn_ = false;
-    bool startHeadKnown_ = false;
-    Pose startHead_;                 // the real headset when it was first tracked, then at PathStart
+    bool stopOnMovement_ = false;
+    Pose startHead_;                 // the real headset when it had been steady for the first time
+    int64_t notTrackedSinceNs_ = 0;  // display time, while the path moves. 0: fully tracked
     int64_t pathStartLimitNs_ = 0;   // CLOCK_BOOTTIME
     int64_t lastPictureBootNs_ = 0;  // CLOCK_BOOTTIME, of PathStart or of a newer picture
 #endif

@@ -64,9 +64,11 @@ class Motion(ClientTest):
             linear, angular = ref.speeds(body, t) if moving else ([0] * 3, [0] * 3)
             for got, want in zip(packet[at + 7:at + 13], linear + angular):
                 self.assertAlmostEqual(got, want, delta=2e-3, msg=f"speed {body} at {t}")
-        # The aim pose sits on the grip pose, 45 degrees down, and moves with it.
-        self.near(ref.pose(packet[48:]), (ref.product(ref.path(2, t)[0], AIM), ref.path(2, t)[1]), 1e-3, 2e-6, "aim")
-        self.assertEqual(packet[55:61], packet[42:48])
+        # The aim poses sit on the grip poses, 45 degrees down, and move with them.
+        for body, aim, speed in ((1, 61, 29), (2, 48, 42)):
+            grip = ref.path(body, t)
+            self.near(ref.pose(packet[aim:]), (ref.product(grip[0], AIM), grip[1]), 1e-3, 2e-6, f"aim {body}")
+            self.assertEqual(packet[aim + 7:aim + 13], packet[speed:speed + 6])
 
     def test_whole_path(self):
         # Real hands and controllers are there with every button pressed, and a few pictures come late.
@@ -104,7 +106,7 @@ class Motion(ClientTest):
     def test_safety_stops(self):
         at = PATH_START + 300
         for options, reason in (({"move_at": at}, "HeadsetMoved"), ({"turn_at": at}, "HeadsetMoved"),
-                                ({"untracked_at": at}, "TrackingLost"), ({"locate_fails_at": at}, "TrackingLost"),
+                                ({"untracked_at": at - 46, "untracked_for": 100}, "TrackingLost"),
                                 ({"drop_at": at}, "StreamLost"), ({"stop_at": at}, "SessionStopped"),
                                 ({"pause_at": at}, "SessionStopped"), ({"boot_jump_at": at}, "EndTime")):
             with self.subTest(options):
@@ -119,6 +121,27 @@ class Motion(ClientTest):
                 self.assertNotIn("Reconnecting", out.log)
                 self.assertEqual([e[0] for e in out.events].count("Connected"), 1)
 
+    def test_short_loss_of_tracking_does_not_end_the_run(self):
+        # 46 refreshes last 0.5 s. Two losses do not add up, and one failed call counts like a loss.
+        at = PATH_START + 100
+        for options in ({"untracked_for": 46}, {"untracked_for": 1, "locate_fails_at": at + 200},
+                        {"untracked_for": 40, "invalid_at": at + 60}):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 600, untracked_at=at, **options)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                flags = [s["view_state_flags"] for s in out.records["samples"]]
+                self.assertEqual(flags.count(7), options["untracked_for"])
+                self.assertEqual(len(flags) - flags.count(15) - flags.count(7), len(options) - 1)
+                out.frames = {}
+                for n in range(at - 1, at + 47):  # the picture stays right meanwhile
+                    self.check_refresh(out, n, DISPLAY_0 + PATH_START * PERIOD, 0.05, 0.001)
+
+    def test_movement_during_a_loss_of_tracking(self):
+        at = PATH_START + 100
+        out = self.client(motion_order(), refreshes=at + 600, untracked_at=at, untracked_for=20, move_at=at + 5)
+        self.assertEqual(self.exit_reason(out), "HeadsetMoved")
+        self.assertEqual(out.ends[-1][0], at + 20)  # as soon as it is tracked again
+
     def test_allowed_movement(self):
         out = self.client(motion_order(), refreshes=PATH_START + 600, shift_at=PATH_START + 300)
         self.assertEqual(self.exit_reason(out), "SessionStopped")
@@ -126,7 +149,7 @@ class Motion(ClientTest):
 
     def test_before_the_start_lost_tracking_only_delays(self):
         for options in ({"untracked_at": 499}, {"locate_fails_at": 499}, {"no_render_at": 499},
-                        {"shift_at": 2}):
+                        {"move_at": 500}, {"turn_at": 500}, {"drop_at": 200, "move_at": 500}, {"shift_at": 2}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=PATH_START + 600, **options)
                 if "shift_at" in options:  # less than 5 cm and 10 degrees is nothing
@@ -135,17 +158,22 @@ class Motion(ClientTest):
                 self.assertEqual(self.exit_reason(out), "SessionStopped")
                 self.assertEqual([e[1] for e in out.events if e[0] == "PathStart"],
                                  [DISPLAY_0 + (PATH_START + 499) * PERIOD])
+                if "drop_at" in options:
+                    continue
                 # Without a valid pose the last one counts, never the path's own pose taken for a real one.
                 out.frames = {}
                 for n in (498, 502, 505):
                     self.check_refresh(out, n, DISPLAY_0 + (PATH_START + 499) * PERIOD, 1e-3, 2e-6)
 
     def test_lifted_before_the_start(self):
-        for options in ({"move_at": 500}, {"turn_at": 500}, {"move_at": 500, "untracked_at": 500}):
+        # It was steady for 10 s, but the connection was lost meanwhile, so the path does not move yet.
+        at = PATH_START + 100
+        for options in ({"move_at": at}, {"turn_at": at}, {"move_at": at, "untracked_at": at},
+                        {"move_at": PATH_START + 1}):
             with self.subTest(options):
-                out = self.client(motion_order(), refreshes=PATH_START + 600, **options)
+                out = self.client(motion_order(), refreshes=PATH_START + 600, drop_at=500, **options)
                 self.assertEqual(self.exit_reason(out), "HeadsetMoved")
-                last = 500 + ("untracked_at" in options)
+                last = options.get("move_at", at) + ("untracked_at" in options)
                 self.assertEqual((out.ends[-1][0], out.ends[-1][2]), (last, 0))
                 self.assertNotIn("PathStart", [e[0] for e in out.events])
 
@@ -179,13 +207,23 @@ class Motion(ClientTest):
 
     def test_path_that_does_not_start_in_90_s(self):
         limit = math.ceil(90e9 / PERIOD)
-        for options in ({"silent_at": 1}, {"session": 0, "boot_jump_pass": 50, "boot_jump_s": 91}):
+        for options in ({"silent_at": 1}, {"worn": 1}, {"session": 0, "boot_jump_pass": 50, "boot_jump_s": 91}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=12000, boot_follows=1, **options)
                 self.assertEqual(self.exit_reason(out), "Other")
                 self.assertIn("LAB path has not started 90 s after the order", out.log)
                 if out.ends:  # the clock of the fake also counts the real time, some seconds here
                     self.assertTrue(limit * 0.6 < out.ends[-1][0] <= limit, out.ends[-1][0])
+
+    def test_real_controllers_do_not_press_the_buttons_of_the_local_shell(self):
+        # Without a picture the client shows its own panel. A press on "Reset" starts the network again.
+        options = {"refreshes": 300, "hands": 1, "silent_at": 1}
+        out = self.client(order_text(), point_at=1, **options)
+        self.assertEqual(out.log.count("Resetting connection: local shell reset"), 1, "the press works as such")
+        for panel in (1, 2):
+            out = self.client(motion_order(), point_at=panel, **options)
+            self.assertNotIn("local shell reset", out.log)
+            self.assertEqual(len(out.ends), 301)
 
     def test_no_picture_while_the_path_moves(self):
         at = PATH_START + 300
