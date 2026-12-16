@@ -178,12 +178,13 @@ private:
     std::unique_ptr<oxrsys::lab_records::PoseHistory> poseHistory_;
     struct LabCounts
     {
-        uint32_t frames = 0; // submitted while a client was connected
+        uint32_t frames = 0; // submitted while a client was connected and records were written
         uint32_t handUnknown = 0;
         uint32_t locatedAgain = 0;
         uint32_t tieBroken = 0;
         uint32_t ambiguous = 0;
         uint32_t unmatched = 0;
+        uint32_t unknown = 0;
     } labCounts_;
     std::atomic<uint32_t> labHandsGiven_{0};
     void StartLabRecords();

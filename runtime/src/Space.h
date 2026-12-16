@@ -59,7 +59,8 @@ public:
         return action_;
     }
 
-    XrResult LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* location);
+    // forApp: the app gets the result. The runtime also asks, to place a layer that is fixed to a space.
+    XrResult LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* location, bool forApp = true);
     XrSpaceLocation LocateWorldPose(const XrPosef& pose) const;
     // The other way: a pose given in this space, in room space. False for a space that moves.
     bool ToWorldPose(const XrPosef& pose, XrPosef& worldPose) const;

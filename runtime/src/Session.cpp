@@ -826,7 +826,9 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
     if (streamingServer_ && streamingServer_->IsClientConnected())
     {
         lab::MacFrame labFrame;
-        const bool recordFrame = poseHistory_ != nullptr && hasProjectionLayer;
+        // Also not after a write error, so that the frames that nobody records carry no id.
+        const bool recordFrame = poseHistory_ != nullptr && hasProjectionLayer &&
+                                 oxrsys::lab_records::Recorder::Get().Recording();
         if (recordFrame)
         {
             FillLabFrame(*reinterpret_cast<const XrCompositionLayerProjection*>(
@@ -926,6 +928,7 @@ void Session::FillLabFrame(const XrCompositionLayerProjection& layer, XrTime dis
     labCounts_.tieBroken += drawn.match == lab::SampleMatch::TieBroken ? 1 : 0;
     labCounts_.ambiguous += drawn.match == lab::SampleMatch::Ambiguous ? 1 : 0;
     labCounts_.unmatched += drawn.match == lab::SampleMatch::Unmatched ? 1 : 0;
+    labCounts_.unknown += drawn.match == lab::SampleMatch::Unknown ? 1 : 0;
 }
 
 void Session::LogLabCounts()
@@ -938,9 +941,9 @@ void Session::LogLabCounts()
     }
     spdlog::info("LabRecorder: session end: {} frames submitted to a client, {} without a right hand for their "
                  "displayTime (the app asked for the hand {} times in all), {} with more than one xrLocateViews, "
-                 "samples: {} tie_broken {} ambiguous {} unmatched",
+                 "samples: {} tie_broken {} ambiguous {} unmatched {} unknown",
                  counts.frames, counts.handUnknown, handsGiven, counts.locatedAgain, counts.tieBroken,
-                 counts.ambiguous, counts.unmatched);
+                 counts.ambiguous, counts.unmatched, counts.unknown);
 }
 
 void Session::RecordHand(XrTime displayTime, const XrPosef& pose, uint32_t poseVersion)
@@ -1182,7 +1185,7 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
             continue;
         }
         XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
-        if (layerSpace->LocateSpace(projectionSpace, frameEndInfo.displayTime, &location) != XR_SUCCESS ||
+        if (layerSpace->LocateSpace(projectionSpace, frameEndInfo.displayTime, &location, false) != XR_SUCCESS ||
             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0 ||
             (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0)
         {

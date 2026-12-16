@@ -19,7 +19,8 @@
 
 // Records for measuring the stream from outside: which tracking sample each submitted frame was drawn with, and when
 // the frame passed each stage. Written only when OXRSYS_LAB_DIR names a folder. Layouts: common/lab/lab_records.h.
-// Nothing here takes a lock, allocates or logs on the threads that make, encode and send frames.
+// The functions here that a frame passes through take no lock, allocate nothing and do not log; Start, Stop and AddEvent
+// do. Outside them, the session looks up the layer's space once per frame, which takes the lock of the handle table.
 namespace oxrsys::lab_records
 {
 
