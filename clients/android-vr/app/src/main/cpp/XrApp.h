@@ -17,6 +17,13 @@
 #include <vector>
 
 #include <openxr/openxr.h>
+#if OXRSYS_LAB
+#include <ctime>
+#include <jni.h>
+#include <openxr/openxr_platform.h>
+
+#include "LabRun.h"
+#endif
 
 #include "NetworkReceiver.h"
 #include "QuestPassthroughAlphaPolicy.h"
@@ -54,6 +61,10 @@ public:
 
     bool IsRunning() const { return running_; }
     bool IsSessionActive() const { return sessionRunning_; }
+#if OXRSYS_LAB
+    // The end of a lab run: last clock comparison, Exit event, then no more network.
+    void StopForLab();
+#endif
 
 private:
     enum class TransportMode
@@ -438,6 +449,17 @@ private:
     bool appSpaceIsStage_ = false;
     float shellFloorY_ = 0.0f;
     quest_shell::ButtonId shellHoveredButton_ = quest_shell::ButtonId::None;
+
+#if OXRSYS_LAB
+    // OpenXR time against CLOCK_MONOTONIC, for the records.
+    bool RecordClockOffset();
+    PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
+    bool labClockOffsetRecorded_ = false;        // at least once
+    int64_t labClockOffsetDueNs_ = 0;            // display time of the next comparison
+    lab::QuestSample labSample_;                 // of this refresh
+    bool labRenderPoseFallback_ = false;         // of the picture being shown
+    int64_t labShownPresentationTimeUs_ = 0;     // last picture shown
+#endif
 };
 
 } // namespace oxr

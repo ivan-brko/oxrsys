@@ -3,6 +3,9 @@
 #include "NetworkReceiver.h"
 #include "UsbNetworkLink.h"
 #include <FecCodec.h>
+#if OXRSYS_LAB
+#include "LabRun.h"
+#endif
 
 #include <android/log.h>
 #include <array>
@@ -373,6 +376,10 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
             if (payload.size() >= sizeof(protocol::TcpRenderPose))
             {
                 StoreRenderPose(*reinterpret_cast<const protocol::TcpRenderPose*>(payload.data()));
+#if OXRSYS_LAB
+                const auto& pose = *reinterpret_cast<const protocol::TcpRenderPose*>(payload.data());
+                lab::Records().RenderPose(pose.presentationTimeNs / 1000, lab::JoinId(pose.reserved, pose.reserved2));
+#endif
             }
             continue;
         }
@@ -401,6 +408,11 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
                  packetCount, nalHeader->frameIndex, nalSize, nalHeader->flags,
                  nalHeader->codec, delivered);
         }
+#if OXRSYS_LAB
+        lab::Records().Piece(nalHeader->presentationTimeNs / 1000, nalHeader->frameIndex, receiveTimeNs,
+                             lab::ClassifyPiece(nalData, nalSize, static_cast<protocol::VideoCodec>(nalHeader->codec) ==
+                                                                      protocol::VideoCodec::H264));
+#endif
 
         if (callback)
         {

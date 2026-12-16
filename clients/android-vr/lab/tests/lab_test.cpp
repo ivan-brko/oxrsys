@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MPL-2.0
+// Tests of the lab code that needs no headset and no other file of the Quest client.
+
+#include "LabOrder.h"
+#include "LabRecorder.h"
+#include "LabRun.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace lab;
+
+static int failures = 0;
+#define CHECK(...) \
+    ((__VA_ARGS__) ? (void)0 : (void)(++failures, std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #__VA_ARGS__)))
+
+extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
+
+static std::string folder;
+
+static bool Exists(const std::string& path) { return access(path.c_str(), F_OK) == 0; }
+
+// --- Order file -----------------------------------------------------------------------------------------------------
+
+static const std::string kHash(64, 'a');
+static const BuiltInPath kBuiltIn = {"test-path", kHash.c_str()};
+constexpr int64_t kNow = 1800000000;
+
+static std::string Good()
+{
+    return "format=1\nrun_id=20261216T120000Z-a.b_c\npath=test-path\npath_sha256=" + kHash +
+           "\ncreated_s=1799999990\nwarmup_s=120\nend_s=1800000300\n";
+}
+
+static std::string Replace(std::string text, const std::string& from, const std::string& to)
+{
+    const size_t at = text.find(from);
+    CHECK(at != std::string::npos);
+    return text.replace(at, from.size(), to);
+}
+
+static OrderResult Take(const std::string& text, const BuiltInPath& builtIn = kBuiltIn, Order* order = nullptr)
+{
+    const std::string file = folder + "/lab-order.txt";
+    std::ofstream(file, std::ios::binary) << text;
+    Order unused;
+    std::string reason;
+    const OrderResult result = TakeOrder(file.c_str(), kNow, builtIn, order ? order : &unused, &reason);
+    CHECK(!Exists(file));
+    CHECK((result == OrderResult::Refused) == !reason.empty());
+    return result;
+}
+
+static void TestOrder()
+{
+    Order order;
+    CHECK(Take(Good(), kBuiltIn, &order) == OrderResult::Accepted);
+    CHECK(order.runId == "20261216T120000Z-a.b_c" && order.path == "test-path" && order.pathSha256 == kHash);
+    CHECK(order.createdS == 1799999990 && order.warmupS == 120 && order.endS == 1800000300);
+
+    const std::string none = Replace(Replace(Good(), "path=test-path", "path=none"), kHash, "none");
+    CHECK(Take(none) == OrderResult::Accepted);
+    CHECK(Take(none, {}) == OrderResult::Accepted);
+    CHECK(Take(Good(), {}) == OrderResult::Refused); // a build without path code
+
+    const auto refused = [](const std::string& from, const std::string& to) {
+        const bool ok = Take(Replace(Good(), from, to)) == OrderResult::Refused;
+        if (!ok)
+        {
+            std::printf("accepted: %s -> %s\n", from.c_str(), to.c_str());
+        }
+        CHECK(ok);
+    };
+    refused("format=1", "format=2");
+    refused("format=1\n", "");
+    refused("format=1\n", "format=1\nformat=1\n");
+    refused("format=1\n", "format=1\r\n");
+    refused("format=1", " format=1");
+    refused("run_id=2", "run_id=.");
+    refused("run_id=20261216", "run_id=../16");
+    refused("run_id=20261216T120000Z-a.b_c", "run_id=");
+    refused("run_id=20261216T120000Z-a.b_c", "run_id=" + std::string(48, 'x'));
+    refused("path=test-path", "path=other");
+    refused("path=test-path", "path=none");
+    refused(kHash, "none");
+    refused(kHash, std::string(63, 'a') + "b");
+    refused("created_s=1799999990", "created_s=1800000001"); // the future
+    refused("created_s=1799999990", "created_s=1799999879"); // 121 s old
+    refused("created_s=1799999990", "created_s=-5");
+    refused("warmup_s=120", "warmup_s=601");
+    refused("warmup_s=120", "warmup_s=1e2");
+    refused("warmup_s=120", "warmup_s=0120");
+    refused("warmup_s=120", "warmup_s=");
+    refused("end_s=1800000300", "end_s=1800000000"); // now
+    refused("end_s=1800000300", "end_s=1799999995");
+    refused("end_s=1800000300", "end_s=1800001491"); // 1501 s long
+    refused("end_s=1800000300", "end_s=99999999999999999999");
+    refused("end_s=1800000300\n", "end_s=1800000300");
+    refused("end_s=1800000300\n", "end_s=1800000300\n\n");
+    CHECK(Take("") == OrderResult::Refused);
+    CHECK(Take(std::string(2000, 'x')) == OrderResult::Refused);
+    CHECK(Take(Replace(Good(), "created_s=1799999990", "created_s=1799999880")) == OrderResult::Accepted);
+    CHECK(Take(Replace(Good(), "end_s=1800000300", "end_s=1800001490")) == OrderResult::Accepted);
+
+    std::string reason;
+    CHECK(TakeOrder((folder + "/no-such-file").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::None);
+
+    // An order that cannot be deleted must not count, although it is a good one.
+    const std::string locked = folder + "/locked";
+    mkdir(locked.c_str(), 0700);
+    std::ofstream(locked + "/lab-order.txt", std::ios::binary) << Good();
+    chmod(locked.c_str(), 0500);
+    CHECK(TakeOrder((locked + "/lab-order.txt").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::Refused);
+    CHECK(reason == "cannot be deleted");
+    CHECK(Exists(locked + "/lab-order.txt"));
+    chmod(locked.c_str(), 0700);
+
+    // A link is deleted and never followed.
+    std::ofstream(folder + "/target", std::ios::binary) << Good();
+    CHECK(symlink((folder + "/target").c_str(), (folder + "/link").c_str()) == 0);
+    CHECK(TakeOrder((folder + "/link").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::Refused);
+    CHECK(Exists(folder + "/target"));
+}
+
+// --- Records --------------------------------------------------------------------------------------------------------
+
+static void TestPieces()
+{
+    const auto piece = [](int type, bool h264) {
+        const uint8_t data[] = {0, 0, 0, 1, static_cast<uint8_t>(h264 ? type | 0x60 : type << 1), 1};
+        return ClassifyPiece(data, sizeof(data), h264);
+    };
+    CHECK(piece(32, false) == kPieceParameters && piece(33, false) == kPieceParameters && piece(34, false) == kPieceParameters);
+    CHECK(piece(19, false) == kPieceKeyPicture && piece(20, false) == kPieceKeyPicture);
+    CHECK(piece(1, false) == kPiecePicture && piece(0, false) == kPiecePicture && piece(21, false) == kPiecePicture);
+    CHECK(piece(35, false) == kPieceOther && piece(39, false) == kPieceOther);
+    CHECK(piece(7, true) == kPieceParameters && piece(8, true) == kPieceParameters);
+    CHECK(piece(5, true) == kPieceKeyPicture && piece(1, true) == kPiecePicture && piece(6, true) == kPieceOther);
+    const uint8_t shortStart[] = {0, 0, 1, 19 << 1};
+    CHECK(ClassifyPiece(shortStart, 4, false) == kPieceKeyPicture);
+    CHECK(ClassifyPiece(shortStart, 3, false) == kPieceOther);
+    CHECK(ClassifyPiece(nullptr, 0, false) == kPieceOther);
+}
+
+static void TestRing()
+{
+    RecordRing<Event, 4> ring;
+    Event event;
+    CHECK(!ring.Pop(&event));
+    for (int i = 0; i < 6; ++i)
+    {
+        ring.Push({i, 0, {}, EventType::Exit, 0, 0});
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        CHECK(ring.Pop(&event) && event.time_ns == i && event.seq == static_cast<uint32_t>(i));
+    }
+    CHECK(!ring.Pop(&event));
+    ring.Push({6, 0, {}, EventType::Exit, 0, 0});
+    CHECK(ring.Pop(&event) && event.time_ns == 6 && event.seq == 6); // 4 and 5 were lost, and one can see it
+}
+
+static void TestFrames()
+{
+    constexpr int64_t s = 1000000000;
+    static FrameRing ring;
+    QuestFrame frame;
+    ring.RenderPose(100, 7);
+    ring.RenderPose(101, 8); // a pose for another picture does not count
+    ring.Piece(100, 1, 10, kPieceParameters);
+    ring.PieceFailed(SubmitFailure::NoInputBuffer);
+    ring.PieceFailed(SubmitFailure::QueueRefused); // only the first failure counts
+    ring.Piece(100, 1, 20, kPieceKeyPicture);
+    ring.PieceSubmitted(21);
+    ring.Piece(100, 1, 30, kPieceOther);
+    ring.PieceSubmitted(31); // not a picture
+    ring.DecoderOutput(100, 40);
+    ring.DecoderOutput(100, 50);
+    ring.DecoderOutput(999, 60); // unknown picture
+    CHECK(!ring.Pop(5 * s, false, &frame)); // more pieces may follow
+    ring.Piece(102, 2, 70, kPiecePicture);
+    ring.PieceFailed(SubmitFailure::BufferTooSmall);
+    CHECK(ring.Pop(5 * s, false, &frame));
+    CHECK(frame.presentation_time_us == 100 && frame.sample_id == 7 && frame.first_receive_ns == 10);
+    CHECK(frame.last_receive_ns == 30 && frame.last_submit_ns == 21 && frame.decoder_output_ns == 40);
+    CHECK(frame.frame_index == 1 && frame.seq == 0);
+    CHECK(frame.pieces == (kPieceParameters | kPieceKeyPicture | kPieceOther));
+    CHECK(frame.fail_parameters == SubmitFailure::NoInputBuffer && frame.fail_picture == SubmitFailure::None);
+
+    ring.Piece(103, 3, 80, kPiecePicture);
+    CHECK(!ring.Pop(70 + s - 1, false, &frame)); // the decoder may still give 102
+    CHECK(ring.Pop(70 + s, false, &frame));
+    CHECK(frame.presentation_time_us == 102 && frame.sample_id == 0 && frame.decoder_output_ns == 0);
+    CHECK(frame.last_submit_ns == 0 && frame.fail_picture == SubmitFailure::BufferTooSmall && frame.seq == 1);
+    CHECK(!ring.Pop(70 + s, false, &frame));
+    CHECK(ring.Pop(80, true, &frame) && frame.presentation_time_us == 103);
+
+    // A full ring drops whole pictures, and the numbers show it.
+    for (uint32_t i = 0; i < FrameRing::kCapacity + 3; ++i)
+    {
+        ring.Piece(1000 + i, i, 1, kPieceParameters);
+        ring.Piece(1000 + i, i, 1, kPiecePicture);
+    }
+    uint32_t stored = 0, last = 0;
+    while (ring.Pop(0, true, &frame))
+    {
+        ++stored;
+        last = frame.seq;
+    }
+    CHECK(stored == FrameRing::kCapacity && last == 2 + FrameRing::kCapacity);
+    ring.Piece(5000, 0, 1, kPiecePicture);
+    CHECK(ring.Pop(0, true, &frame) && frame.seq == last + 4);
+}
+
+// All threads at once, for the thread sanitizer.
+static void TestRecorder()
+{
+    // The recorder compares receive times with the real clock, so the test's times start now.
+    const int64_t base = std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::string reason;
+    const std::string run = folder + "/lab/run";
+    {
+        static Recorder recorder;
+        recorder.Sample({});
+        CHECK(recorder.Create(run, &reason));
+        recorder.Start({});
+        std::atomic<int64_t> received{0};
+        std::atomic<int64_t> output{0};
+        std::atomic<bool> done{false};
+        std::thread receive([&] {
+            for (int64_t i = 1; i <= 3000; ++i)
+            {
+                while (i - output > 100) // the recorder looks for an output among the newest 128 pictures
+                {
+                    std::this_thread::yield();
+                }
+                recorder.RenderPose(i, i * 10);
+                recorder.Piece(i, static_cast<uint32_t>(i), base + i, kPieceKeyPicture);
+                recorder.PieceSubmitted(base + i);
+                received = i;
+                recorder.Piece(i, static_cast<uint32_t>(i), base + i, kPiecePicture);
+                usleep(20);
+            }
+            done = true;
+        });
+        std::thread decode([&] {
+            for (int64_t i = 1; i <= 3000; ++i)
+            {
+                while (received < i)
+                {
+                    std::this_thread::yield();
+                }
+                recorder.DecoderOutput(i, base + i + 1);
+                output = i;
+            }
+        });
+        while (!done)
+        {
+            recorder.Sample({});
+            recorder.Interval({});
+            usleep(50);
+        }
+        receive.join();
+        decode.join();
+        recorder.Event(EventType::Exit, 1, 2);
+        recorder.Finish();
+        recorder.Sample({});
+    }
+    struct stat info = {};
+    CHECK(stat((run + "/quest-frames.labrec").c_str(), &info) == 0 &&
+          info.st_size == static_cast<off_t>(sizeof(QuestFileHeader) + 3000 * sizeof(QuestFrame)));
+    std::ifstream file(run + "/quest-frames.labrec", std::ios::binary);
+    file.seekg(sizeof(QuestFileHeader));
+    QuestFrame frame;
+    for (int64_t i = 1; i <= 3000 && file.read(reinterpret_cast<char*>(&frame), sizeof(frame)); ++i)
+    {
+        if (frame.seq != i - 1 || frame.sample_id != i * 10 || frame.decoder_output_ns != base + i + 1)
+        {
+            std::printf("picture %lld: seq %u id %lld output %lld\n", static_cast<long long>(i), frame.seq,
+                        static_cast<long long>(frame.sample_id), static_cast<long long>(frame.decoder_output_ns));
+            CHECK(!"frames in order, with id and decoder output");
+            break;
+        }
+    }
+    CHECK(stat((run + "/quest-events.labrec").c_str(), &info) == 0 &&
+          info.st_size == static_cast<off_t>(sizeof(QuestFileHeader) + sizeof(Event)));
+
+    // Never over an older run, and nothing is left of the try.
+    const std::string half = folder + "/lab/half";
+    mkdir(half.c_str(), 0700);
+    std::ofstream(half + "/quest-intervals.labrec") << "older";
+    static Recorder second;
+    CHECK(!second.Create(half, &reason) && !Exists(half + "/quest-samples.labrec"));
+    CHECK(stat((half + "/quest-intervals.labrec").c_str(), &info) == 0 && info.st_size == 5);
+}
+
+// --- Start of path and measuring ------------------------------------------------------------------------------------
+
+constexpr int64_t kFrame = 11111111;
+
+static Pose At(double x, double yawDegrees)
+{
+    const double half = yawDegrees * M_PI / 360;
+    return {{x, 1, 0}, {0, std::sin(half), 0, std::cos(half)}};
+}
+
+static void TestMoved()
+{
+    CHECK(!HasMoved(At(0, 0), At(0.0499, 0)) && HasMoved(At(0, 0), At(0.0501, 0)));
+    CHECK(!HasMoved(At(0, 0), At(0, 9.9)) && HasMoved(At(0, 0), At(0, 10.1)) && HasMoved(At(0, 0), At(0, -10.1)));
+    CHECK(!HasMoved(At(0, 0), At(0, 360)));
+    CHECK(HasMoved(At(0, 0), At(std::nan(""), 0)));
+}
+
+static void TestStartClock()
+{
+    const auto run = [](int64_t warmupS, int64_t pictureAt, int64_t lostAt, int64_t movedAt) {
+        StartClock clock;
+        clock.SetWarmup(warmupS);
+        for (int64_t n = 1; n < 70000; ++n)
+        {
+            clock.OnRefresh(n * kFrame, n != lostAt, At(movedAt != 0 && n >= movedAt ? 0.06 : 0, 0));
+            if (n >= pictureAt)
+            {
+                clock.OnPictureShown();
+            }
+        }
+        return std::pair<int64_t, int64_t>{clock.PathStartNs() / kFrame, clock.MeasureStartNs() / kFrame};
+    };
+    const auto steps = [](int64_t seconds) { return (seconds * 1000000000 + kFrame - 1) / kFrame; };
+    CHECK(run(0, 1, 0, 0) == std::pair(1 + steps(10), 1 + steps(10) + steps(120)));
+    CHECK(run(120, 1, 0, 0) == std::pair(1 + steps(10), 1 + steps(10) + steps(120)));
+    CHECK(run(121, 1, 0, 0) == std::pair(1 + steps(10), 1 + steps(10) + steps(240)));
+    CHECK(run(0, 3000, 0, 0) == std::pair<int64_t, int64_t>(3001, 3001 + steps(120))); // the picture comes last
+    CHECK(run(0, 1, 500, 0) == std::pair(501 + steps(10), 501 + steps(10) + steps(120)));
+    CHECK(run(0, 1, 0, 500) == std::pair(500 + steps(10), 500 + steps(10) + steps(120)));
+    CHECK(run(0, 100000, 0, 0) == std::pair<int64_t, int64_t>(0, 0));
+}
+
+int main()
+{
+    char name[] = "/tmp/lab_test.XXXXXX";
+    folder = mkdtemp(name);
+    TestOrder();
+    TestPieces();
+    TestRing();
+    TestFrames();
+    TestRecorder();
+    TestMoved();
+    TestStartClock();
+    std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
+    return failures == 0 ? 0 : 1;
+}

@@ -405,6 +405,14 @@ std::string MissingCriticalHandJoints(const XrHandJointLocationEXT* joints)
     return missing.empty() ? "none" : missing;
 }
 
+#if OXRSYS_LAB
+lab::Pose ToLabPose(const XrPosef& pose)
+{
+    return {{pose.position.x, pose.position.y, pose.position.z},
+            {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w}};
+}
+#endif
+
 } // namespace
 
 static int64_t SteadyClockNowNs()
@@ -1097,6 +1105,16 @@ bool XrApp::Initialize(struct android_app* app)
         return false;
     }
 
+#if OXRSYS_LAB
+    lab::TheRun().Begin(appSpaceIsStage_ ? lab::RoomSpace::Stage : lab::RoomSpace::Local);
+    labClockOffsetRecorded_ = RecordClockOffset();
+    if (lab::TheRun().IsActive() && !labClockOffsetRecorded_)
+    {
+        LOGE("LAB clock offset cannot be measured: %s",
+             xrConvertTimespecTimeToTimeKHR_ == nullptr ? "the runtime lacks " XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME
+                                                        : "the conversion failed");
+    }
+#endif
     // Don't create swapchains yet — wait for SESSION_READY
     running_ = true;
     LOGI("XrApp initialized successfully");
@@ -1185,6 +1203,13 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
     }
+#if OXRSYS_LAB
+    const bool labTimespecAvailable = hasExtension(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    if (labTimespecAvailable)
+    {
+        extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    }
+#endif
     LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
 
     XrInstanceCreateInfo createInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
@@ -1199,6 +1224,13 @@ bool XrApp::CreateInstance(struct android_app* app)
     createInfo.applicationInfo.engineVersion = 1;
 
     XR_CHECK(xrCreateInstance(&createInfo, &instance_), "xrCreateInstance");
+#if OXRSYS_LAB
+    if (labTimespecAvailable)
+    {
+        xrGetInstanceProcAddr(instance_, "xrConvertTimespecTimeToTimeKHR",
+                              reinterpret_cast<PFN_xrVoidFunction*>(&xrConvertTimespecTimeToTimeKHR_));
+    }
+#endif
 
     // Get the system (headset)
     XrSystemGetInfo systemGetInfo = {XR_TYPE_SYSTEM_GET_INFO};
@@ -2860,6 +2892,9 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
 
     LOGI("Connection setup complete via %s — video receiver ready before ClientConnect sent",
          usbAdb ? "USB ADB" : "WiFi");
+#if OXRSYS_LAB
+    lab::Records().Event(lab::EventType::Connected, SteadyClockNowNs());
+#endif
 }
 
 void XrApp::SendClientConnect(const char* serverIp)
@@ -3649,6 +3684,9 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
             LOGW("Dropping NAL unit with unsupported codec=%u (%s)",
                  codec, VideoCodecName(videoCodec));
         }
+#if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::NoDecoder);
+#endif
         return;
     }
 
@@ -3703,6 +3741,9 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         {
             LOGE("Failed to initialize decoder for codec=%u (%s)",
                  codec, VideoCodecName(videoCodec));
+#if OXRSYS_LAB
+            lab::Records().PieceFailed(lab::SubmitFailure::NoDecoder);
+#endif
             return;
         }
         activeVideoCodec_.store(videoCodec);
@@ -3727,6 +3768,12 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     {
         LOGW("NAL unit received but decoder is unavailable");
     }
+#if OXRSYS_LAB
+    if (!videoDecoder_ || !videoDecoder_->IsInitialized())
+    {
+        lab::Records().PieceFailed(lab::SubmitFailure::NoDecoder);
+    }
+#endif
 }
 
 // ─── Frame loop ──────────────────────────────────────────────────────────────
@@ -3790,6 +3837,9 @@ void XrApp::RunFrame()
             break;
         }
         case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
+#if OXRSYS_LAB
+            lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);
+#endif
             running_ = false;
             break;
         default:
@@ -3854,6 +3904,16 @@ void XrApp::RunFrame()
     const XrCompositionLayerBaseHeader* layers[2] = {};
     uint32_t layerCount = 0;
 
+#if OXRSYS_LAB
+    lab::QuestInterval labInterval;
+    labInterval.display_ns = frameState.predictedDisplayTime;
+    labInterval.display_period_ns = static_cast<uint32_t>(frameState.predictedDisplayPeriod);
+    labInterval.should_render = frameState.shouldRender == XR_TRUE ? 1 : 0;
+    if (frameState.shouldRender != XR_TRUE)
+    {
+        lab::TheRun().OnRefreshNotDrawn(frameState.predictedDisplayTime);
+    }
+#endif
     if (frameState.shouldRender == XR_TRUE)
     {
         // Sync actions (controller input)
@@ -3893,7 +3953,22 @@ void XrApp::RunFrame()
 
         XrViewState viewState = {XR_TYPE_VIEW_STATE};
         uint32_t viewCount = 2;
+#if OXRSYS_LAB
+        labSample_ = {};
+        labSample_.sample_ns = SteadyClockNowNs();
+        const XrResult labLocateResult =
+#endif
         xrLocateViews(session_, &viewLocateInfo, &viewState, 2, &viewCount, views_);
+#if OXRSYS_LAB
+        labSample_.view_state_flags =
+            XR_SUCCEEDED(labLocateResult) ? static_cast<uint32_t>(viewState.viewStateFlags) : 0;
+        constexpr XrViewStateFlags kLabTracked =
+            XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
+            XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+        const lab::Pose labRealHead = ToLabPose(BuildCurrentHeadPose());
+        lab::TheRun().OnRefresh(frameState.predictedDisplayTime,
+                                (labSample_.view_state_flags & kLabTracked) == kLabTracked, labRealHead);
+#endif
 
         protocol::TrackingPacket trackingPacket =
             BuildTrackingPacket(frameState.predictedDisplayTime);
@@ -3973,6 +4048,35 @@ void XrApp::RunFrame()
             projectionViews[eye].subImage.imageArrayIndex = 0;
         }
 
+#if OXRSYS_LAB
+        XrPosef labDrawnHead = BuildCurrentHeadPose();
+        if (useRenderPose)
+        {
+            const float* q = currentRenderPose_.orientation;
+            const float* p = currentRenderPose_.position;
+            labDrawnHead = {NormalizeQuaternion({q[0], q[1], q[2], q[3]}), {p[0], p[1], p[2]}};
+        }
+        labInterval.drawn_head = lab::Record(ToLabPose(labDrawnHead));
+        constexpr uint32_t kLabValid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+        if ((labSample_.view_state_flags & kLabValid) == kLabValid)
+        {
+            labInterval.real_head = lab::Record(labRealHead);
+        }
+        labInterval.submitted_head = labInterval.drawn_head;
+        labInterval.pose_source = !useRenderPose         ? lab::PoseSource::None
+                                : labRenderPoseFallback_ ? lab::PoseSource::Fallback
+                                                         : lab::PoseSource::Exact;
+        if (renderedVideo)
+        {
+            labInterval.presentation_time_us = presentedVideoFrame_.presentationTimeUs;
+            if (labInterval.presentation_time_us != labShownPresentationTimeUs_)
+            {
+                labShownPresentationTimeUs_ = labInterval.presentation_time_us;
+                labInterval.acquire_ns = presentedVideoFrame_.localAcquireTimeNs;
+            }
+        }
+#endif
+
         projectionLayer.space = appSpace_;
         if (submitPassthroughLayer)
         {
@@ -4000,6 +4104,23 @@ void XrApp::RunFrame()
     endInfo.layers = (layerCount > 0) ? layers : nullptr;
 
     XrResult endResult = xrEndFrame(session_, &endInfo);
+#if OXRSYS_LAB
+    labInterval.end_ns = SteadyClockNowNs();
+    labInterval.end_result = endResult;
+    lab::Records().Interval(labInterval);
+    if (labInterval.presentation_time_us != 0 && XR_SUCCEEDED(endResult))
+    {
+        lab::TheRun().OnPictureShown();
+    }
+    // The clocks are compared again when measuring starts and every minute, so that a jump can be seen. After the frame,
+    // where it delays nothing that is measured.
+    const bool labMeasuringStarts = lab::TheRun().MeasureStartNs() == labInterval.display_ns;
+    if (!labClockOffsetRecorded_ || labMeasuringStarts || labInterval.display_ns >= labClockOffsetDueNs_)
+    {
+        labClockOffsetDueNs_ = labInterval.display_ns + 60000000000;
+        labClockOffsetRecorded_ = RecordClockOffset() || labClockOffsetRecorded_;
+    }
+#endif
     if (XR_FAILED(endResult))
     {
         LOGE("xrEndFrame failed: %d", endResult);
@@ -4225,7 +4346,11 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
                             hasObservedProtocolAlphaFrame_ || frame.alphaBlend;
                         presentedVideoFrame_.headsetPoseAtPresentation = BuildCurrentHeadPose();
                         presentedVideoFrame_.consecutiveReuses = 0;
+#if OXRSYS_LAB
+                        labRenderPoseFallback_ = usedRenderPoseFallback;
+#else
                         (void)usedRenderPoseFallback;
+#endif
 
                         if (decodedFrameCount_ <= 5 || decodedFrameCount_ % 300 == 0)
                         {
@@ -5513,7 +5638,24 @@ void XrApp::SendTracking(const protocol::TrackingPacket& packet)
         return;
     }
 
+#if OXRSYS_LAB
+    labSample_.sent_ns = SteadyClockNowNs();
+    const bool labSent =
+#endif
     trackingSender_->Send(packet);
+#if OXRSYS_LAB
+    labSample_.id = packet.timestampNs;
+    labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;
+    std::copy(std::begin(packet.headPosition), std::end(packet.headPosition), labSample_.head.position);
+    std::copy(std::begin(packet.headOrientation), std::end(packet.headOrientation), labSample_.head.orientation);
+    if ((packet.trackingFlags & protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE) != 0)
+    {
+        std::copy(std::begin(packet.rightControllerPos), std::end(packet.rightControllerPos), labSample_.hand.position);
+        std::copy(std::begin(packet.rightControllerRot), std::end(packet.rightControllerRot),
+                  labSample_.hand.orientation);
+    }
+    lab::Records().Sample(labSample_);
+#endif
 }
 
 // ─── Session state ───────────────────────────────────────────────────────────
@@ -5570,6 +5712,9 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         break;
     }
     case XR_SESSION_STATE_STOPPING:
+#if OXRSYS_LAB
+        lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);
+#endif
         StopNetworking();
         SetShellPassthroughActive(false);
         ShutdownHandTracking();
@@ -5581,6 +5726,9 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         break;
     case XR_SESSION_STATE_EXITING:
     case XR_SESSION_STATE_LOSS_PENDING:
+#if OXRSYS_LAB
+        lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);
+#endif
         running_ = false;
         break;
     default:
@@ -5588,6 +5736,38 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
     }
 }
 
+#if OXRSYS_LAB
+// ─── Lab records ─────────────────────────────────────────────────────────────
+
+bool XrApp::RecordClockOffset()
+{
+    if (xrConvertTimespecTimeToTimeKHR_ == nullptr || !lab::TheRun().IsActive())
+    {
+        return false;
+    }
+    timespec monotonic = {};
+    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    XrTime xrTime = 0;
+    if (XR_FAILED(xrConvertTimespecTimeToTimeKHR_(instance_, &monotonic, &xrTime)))
+    {
+        return false;
+    }
+    const int64_t monotonicNs = static_cast<int64_t>(monotonic.tv_sec) * 1000000000 + monotonic.tv_nsec;
+    lab::Records().Event(lab::EventType::ClockOffset, monotonicNs, xrTime - monotonicNs);
+    return true;
+}
+
+void XrApp::StopForLab()
+{
+    if (!RecordClockOffset() || !labClockOffsetRecorded_)
+    {
+        LOGE("LAB clock offset missing at start or end: this run cannot be used");
+    }
+    lab::TheRun().RecordExit(lab::ExitReason::SessionStopped);
+    StopNetworking();
+}
+
+#endif
 // ─── Shutdown ────────────────────────────────────────────────────────────────
 
 void XrApp::Shutdown()
