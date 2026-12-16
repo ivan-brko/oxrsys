@@ -277,7 +277,7 @@ for clients that explicitly advertise H.264 support.
 The `encoder_10bit` control requests HEVC Main10 and takes effect only for an H.265 stream to a
 client that advertises 10-bit decode support. H.264 remains 8-bit.
 
-Three advanced keys are edited in `oxrsys-runtime.toml` directly (not exposed as Home UI controls;
+Four advanced keys are edited in `oxrsys-runtime.toml` directly (not exposed as Home UI controls;
 Home preserves them when saving edits):
 
 - `streaming.encoder_helper` (default `"auto"`) chooses where VideoToolbox encodes. `auto` uses the
@@ -287,6 +287,10 @@ Home preserves them when saving edits):
 - `streaming.encoder_helper_path` (default empty) overrides where the helper binary is found. Empty
   means `oxrsys-encoder-helper` next to the runtime dylib. The `OXRSYS_ENCODER_HELPER_PATH`
   environment variable takes precedence over both.
+- `streaming.usb_only` (default `false`) keeps the runtime off the network: with
+  `streaming.transport = "usb_adb"` it listens only on `127.0.0.1` for ADB reverse, without WiFi
+  failover or discovery. With any other transport, including one Home selects, streaming refuses to
+  start. See [Protocol](../protocol.md).
 - `streaming.wifi_peer_to_peer` (default `false`) enables the opt-in WiFi peer-to-peer (AWDL)
   Bonjour `_oxrsys-p2p._udp` relay when `streaming.transport = "wifi"`. Runtime status publishes its
   state in `peer_to_peer_link` (`"off"`, `"advertising"`, or `"connected:<interface>"`).

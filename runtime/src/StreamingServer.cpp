@@ -640,9 +640,17 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     refreshRateHz_ = config.refreshRateHz;
     targetRefreshRateHz_.store(refreshRateHz_);
     const oxrsys::streaming_transport::TransportListenerPolicy listenerPolicy =
-        oxrsys::streaming_transport::ResolveTransportListeners(config.streamingTransport);
+        oxrsys::streaming_transport::ResolveTransportListeners(config.streamingTransport, config.usbOnly);
     wifiEnabled_ = listenerPolicy.wifiEnabled;
     usbAdbEnabled_ = listenerPolicy.usbAdbEnabled;
+    if (!wifiEnabled_ && !usbAdbEnabled_)
+    {
+        const std::string error = "usb_only needs transport = \"usb_adb\", but transport is \"" +
+                                  config.streamingTransport + "\"; streaming did not start";
+        spdlog::error("StreamingServer: {}", error);
+        RuntimeStatus::SetLastError(error);
+        return false;
+    }
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&
@@ -727,6 +735,94 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
                   streamLayout.encodedHeight,
                   streamLayout.foveatedEncodingActive ? " with foveated encoding" : "");
 
+    // Without Wi-Fi no UDP socket is opened at all; the USB ADB listeners carry every channel.
+    if (wifiEnabled_ && !OpenUdpSockets())
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->videoSocket = videoSocket_;
+        packetDispatchState_->acceptingPackets = true;
+    }
+
+    trackingReceiver_ = std::make_unique<TrackingReceiver>();
+    // USB ADB tracking is injected from its TCP listener and needs no UDP socket.
+    if (wifiEnabled_ && !trackingReceiver_->Start())
+    {
+        spdlog::error("StreamingServer: Failed to start tracking receiver");
+        oxrsys::runtime_socket::Close(broadcastSocket_);
+        oxrsys::runtime_socket::Close(controlSocket_);
+        oxrsys::runtime_socket::Close(videoSocket_);
+        trackingReceiver_.reset();
+        return false;
+    }
+
+    frameQueue_.Start();
+    running_.store(true);
+    state_.store(State::Broadcasting);
+    RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(true);
+
+    if (usbAdbEnabled_ && !StartUsbTcpListeners())
+    {
+        if (!wifiEnabled_)
+        {
+            spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
+            RuntimeStatus::SetWaitingForClient(false);
+            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
+            running_.store(false);
+            frameQueue_.Stop();
+            oxrsys::runtime_socket::Close(broadcastSocket_);
+            oxrsys::runtime_socket::Close(controlSocket_);
+            oxrsys::runtime_socket::Close(videoSocket_);
+            trackingReceiver_->Stop();
+            trackingReceiver_.reset();
+            return false;
+        }
+        spdlog::warn("StreamingServer: USB ADB TCP listeners unavailable; continuing with WiFi");
+        usbAdbEnabled_ = false;
+    }
+
+    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
+    peerToPeerLinkReady_.store(false);
+    wifiDiscoveryHoldUntilNs_.store(0);
+    if (wifiEnabled_ && config.wifiPeerToPeer &&
+        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
+    {
+        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
+        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
+        {
+            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
+        }
+        else
+        {
+            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
+            peerToPeerBridge_.reset();
+        }
+    }
+
+    if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
+    {
+        std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
+        if (!broadcastThread_.joinable() && state_.load() == State::Broadcasting)
+        {
+            broadcastThread_ = std::thread(&StreamingServer::BroadcastThread, this);
+        }
+    }
+    controlThread_ = std::thread(&StreamingServer::ControlThread, this);
+    videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
+    encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
+
+    const std::string ip = wifiEnabled_ ? GetLocalIpAddress() : "127.0.0.1";
+    spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
+                  config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
+                  ip, renderWidth_, renderHeight_, refreshRateHz_);
+    return true;
+}
+
+bool StreamingServer::OpenUdpSockets()
+{
     broadcastSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
     if (!oxrsys::runtime_socket::IsValid(broadcastSocket_))
     {
@@ -776,83 +872,6 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     // Video sends are best effort and carry MSG_DONTWAIT; the timeout bounds any send that still
     // blocks in the kernel, so Stop's join of the video send thread cannot wait on one forever.
     oxrsys::runtime_socket::SetSendTimeout(videoSocket_, 0, 100 * 1000);
-    {
-        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
-        packetDispatchState_->videoSocket = videoSocket_;
-        packetDispatchState_->acceptingPackets = true;
-    }
-
-    trackingReceiver_ = std::make_unique<TrackingReceiver>();
-    if (!trackingReceiver_->Start())
-    {
-        spdlog::error("StreamingServer: Failed to start tracking receiver");
-        oxrsys::runtime_socket::Close(broadcastSocket_);
-        oxrsys::runtime_socket::Close(controlSocket_);
-        oxrsys::runtime_socket::Close(videoSocket_);
-        trackingReceiver_.reset();
-        return false;
-    }
-
-    frameQueue_.Start();
-    running_.store(true);
-    state_.store(State::Broadcasting);
-    RuntimeStatus::SetIdle();
-    RuntimeStatus::SetWaitingForClient(true);
-
-    if (usbAdbEnabled_ && !StartUsbTcpListeners())
-    {
-        if (!wifiEnabled_)
-        {
-            spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
-            RuntimeStatus::SetWaitingForClient(false);
-            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
-            running_.store(false);
-            frameQueue_.Stop();
-            oxrsys::runtime_socket::Close(broadcastSocket_);
-            oxrsys::runtime_socket::Close(controlSocket_);
-            oxrsys::runtime_socket::Close(videoSocket_);
-            trackingReceiver_->Stop();
-            trackingReceiver_.reset();
-            return false;
-        }
-        spdlog::warn("StreamingServer: USB ADB TCP listeners unavailable; continuing with WiFi");
-        usbAdbEnabled_ = false;
-    }
-
-    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
-    peerToPeerLinkReady_.store(false);
-    wifiDiscoveryHoldUntilNs_.store(0);
-    if (config.wifiPeerToPeer &&
-        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
-    {
-        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
-        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
-        {
-            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
-        }
-        else
-        {
-            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
-            peerToPeerBridge_.reset();
-        }
-    }
-
-    if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
-    {
-        std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
-        if (!broadcastThread_.joinable() && state_.load() == State::Broadcasting)
-        {
-            broadcastThread_ = std::thread(&StreamingServer::BroadcastThread, this);
-        }
-    }
-    controlThread_ = std::thread(&StreamingServer::ControlThread, this);
-    videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
-    encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
-
-    std::string ip = GetLocalIpAddress();
-    spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
-                  config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
-                  ip, renderWidth_, renderHeight_, refreshRateHz_);
     return true;
 }
 
@@ -1203,6 +1222,12 @@ void StreamingServer::ControlThread()
         const int64_t nowNs = SteadyClockNowNs();
         CheckClientLiveness(nowNs);
         SendStreamIdleIfDue(nowNs);
+        if (!wifiEnabled_)
+        {
+            // TcpControlThread reads USB control records; this thread only keeps time.
+            std::this_thread::sleep_for(std::chrono::microseconds(kControlReceiveTimeoutUs));
+            continue;
+        }
         oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 0, kControlReceiveTimeoutUs);
 
         sockaddr_in clientAddr = {};
