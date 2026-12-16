@@ -58,12 +58,22 @@ public:
     // After the network has stopped: writes what is left and closes the files.
     void Finish() { recorder_.Finish(); }
 
-    // Render thread, after xrLocateViews.
+    // Render thread, after xrLocateViews. With the path on, also the safety stops.
     void OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead);
     // Render thread, in a refresh that OpenXR does not want drawn. Nothing is located there, so it is not steady.
     void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, false, {}); }
     void OnPictureShown() { startClock_.OnPictureShown(); }
     int64_t MeasureStartNs() const { return startClock_.MeasureStartNs(); } // 0: not yet
+
+#if OXRSYS_LAB_MOTION
+    // True from the accepted order to the end of the process: the poses are the path's. It stands still at first.
+    bool PathOn() const { return pathOn_; }
+    // Negative before PathStart.
+    int64_t PathTimeNs(int64_t displayNs) const
+    {
+        return startClock_.PathStartNs() == 0 ? -1 : displayNs - startClock_.PathStartNs();
+    }
+#endif
 
     Recorder& Records() { return recorder_; }
 
@@ -75,6 +85,10 @@ private:
     int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
     std::atomic<ExitReason> endReason_{ExitReason::Unknown};
     StartClock startClock_;
+#if OXRSYS_LAB_MOTION
+    bool pathOn_ = false;
+    Pose startHead_; // the real headset at PathStart
+#endif
     Recorder recorder_;
 };
 

@@ -2,6 +2,9 @@
 
 #include "LabRun.h"
 #include "LabCommit.h" // written by the build
+#if OXRSYS_LAB_MOTION
+#include "LabMotion.h"
+#endif
 #include "LabOrder.h"
 
 #include <android/log.h>
@@ -91,7 +94,11 @@ void Run::TakeOrder(const char* filesFolder)
         return;
     }
     const std::string folder = filesFolder;
+#if OXRSYS_LAB_MOTION
+    const BuiltInPath builtIn = PlayablePath();
+#else
     const BuiltInPath builtIn = {};
+#endif
     Order order;
     std::string reason;
     const int64_t wallNowS = ClockNs(CLOCK_REALTIME) / 1000000000;
@@ -101,6 +108,14 @@ void Run::TakeOrder(const char* filesFolder)
     {
         return;
     }
+#if OXRSYS_LAB_MOTION
+    pathOn_ = result == OrderResult::Accepted && order.path != "none";
+    if (pathOn_ && !PathIsExact())
+    {
+        result = OrderResult::Refused;
+        reason = "this device computes the path differently";
+    }
+#endif
     if (result == OrderResult::Accepted && !recorder_.Create(folder + "/lab/" + order.runId, &reason))
     {
         result = OrderResult::Refused;
@@ -108,6 +123,9 @@ void Run::TakeOrder(const char* filesFolder)
     if (result == OrderResult::Refused)
     {
         LOGE("LAB order refused: %s", reason.c_str());
+#if OXRSYS_LAB_MOTION
+        pathOn_ = false;
+#endif
         return;
     }
 
@@ -157,7 +175,26 @@ void Run::RecordExit(ExitReason reasonIfNone)
 
 void Run::OnRefresh(int64_t displayNs, bool tracked, const Pose& realHead)
 {
+#if OXRSYS_LAB_MOTION
+    const bool moving = startClock_.PathStartNs() != 0;
+#endif
     AdvanceStartClock(displayNs, tracked, realHead);
+#if OXRSYS_LAB_MOTION
+    if (pathOn_ && !moving && startClock_.PathStartNs() != 0)
+    {
+        startHead_ = realHead;
+        recorder_.Event(EventType::PathStart, displayNs);
+        LOGI("LAB path starts");
+    }
+    else if (pathOn_ && moving && !tracked)
+    {
+        RequestEnd(ExitReason::TrackingLost);
+    }
+    else if (pathOn_ && moving && HasMoved(startHead_, realHead))
+    {
+        RequestEnd(ExitReason::HeadsetMoved);
+    }
+#endif
 }
 
 void Run::AdvanceStartClock(int64_t displayNs, bool tracked, const Pose& realHead)

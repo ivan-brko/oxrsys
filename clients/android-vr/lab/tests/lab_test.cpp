@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Tests of the lab code that needs no headset and no other file of the Quest client.
 
+#include "LabMotion.h"
 #include "LabOrder.h"
 #include "LabRecorder.h"
 #include "LabRun.h"
@@ -346,6 +347,63 @@ static void TestStartClock()
     CHECK(run(0, 100000, 0, 0) == std::pair<int64_t, int64_t>(0, 0));
 }
 
+// --- The injector with a path that stands still somewhere else ------------------------------------------------------
+
+static Pose Turned(double yawDegrees, double pitchDegrees, const Vec3& p)
+{
+    const double y = yawDegrees * M_PI / 360, x = pitchDegrees * M_PI / 360;
+    return {p, Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(x), 0, 0, std::cos(x)})};
+}
+
+static bool Near(const Pose& a, const Pose& b)
+{
+    const double sign = a.q.w * b.q.w < 0 ? -1 : 1;
+    double largest = 0;
+    for (const double d : {a.p.x - b.p.x, a.p.y - b.p.y, a.p.z - b.p.z, a.q.x - sign * b.q.x, a.q.y - sign * b.q.y,
+                           a.q.z - sign * b.q.z, a.q.w - sign * b.q.w})
+    {
+        largest = std::isfinite(d) ? std::fmax(largest, std::fabs(d)) : 1;
+    }
+    return largest < 1e-9;
+}
+
+static void TestConstantPath()
+{
+    CHECK(PathIsExact());
+    const auto eyesOf = [](const Pose& head, Pose eyes[2]) {
+        eyes[0] = Compose(head, {{-0.032, 0, 0}, {}});
+        eyes[1] = Compose(head, {{0.032, 0, 0}, {}});
+    };
+    standard_v1::State path;
+    for (const Pose& head : {Turned(70, 0, {}), Turned(-30, 25, {1, 1.7, -2}), Turned(0, 0, {0, 1.6, 0})})
+    {
+        for (const Pose& real : {Turned(0, 0, {0.3, 1.1, 0.2}), Turned(110, -12, {-0.5, 0.8, 0.1})})
+        {
+            path.head.pose = head;
+            Pose eyes[2], realEyes[2], pathEyes[2];
+            eyesOf(real, realEyes);
+            eyesOf(head, pathEyes);
+            Injector injector;
+            injector.OnRefresh(path, true, (eyes[0] = realEyes[0], eyes[1] = realEyes[1], eyes));
+            CHECK(Near(eyes[0], pathEyes[0]) && Near(eyes[1], pathEyes[1]));
+            // Drawn for where the path stands: the compositor gets the real headset's pose and corrects nothing.
+            CHECK(Near(injector.Submitted(head), real));
+            CHECK(Near(injector.Submitted(eyes[0]), realEyes[0]) && Near(injector.Submitted(eyes[1]), realEyes[1]));
+
+            // Nothing valid: the last real eyes count, and never the path's own.
+            eyes[0] = eyes[1] = {{9, 9, 9}, {0, 0, 0, 0}};
+            injector.OnRefresh(path, true, eyes);
+            CHECK(Near(eyes[0], pathEyes[0]) && Near(injector.Submitted(head), real));
+            injector.OnRefresh(path, false, eyes);
+            CHECK(Near(eyes[1], pathEyes[1]) && Near(injector.Submitted(head), real));
+        }
+    }
+    Injector fresh;
+    Pose none[2] = {{{}, {0, 0, 0, 0}}, {{}, {0, 0, 0, 0}}};
+    fresh.OnRefresh(path, false, none);
+    CHECK(Near(none[0], path.head.pose) && Near(none[1], path.head.pose));
+}
+
 int main()
 {
     char name[] = "/tmp/lab_test.XXXXXX";
@@ -357,6 +415,7 @@ int main()
     TestRecorder();
     TestMoved();
     TestStartClock();
+    TestConstantPath();
     std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

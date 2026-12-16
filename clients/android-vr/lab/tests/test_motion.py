@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: MPL-2.0
+"""The replayed path at both ends and its safety stops, checked with the separate code of path_reference.py."""
+import math
+import unittest
+
+import path_reference as ref
+from client import DISPLAY_0, PERIOD, ClientTest, order_text
+
+SHA = "3bd6fa6e570edeace162a5bdc76299500659ca95bacf5daa8614efdc899aa29c"
+AIM = ref.about("x", -45)
+LEVEL = [0.0, 0.0, 0.0, 1.0]
+PATH_START = 1 + math.ceil(10e9 / PERIOD)  # the refresh after 10 s of steady tracking
+FIRST_EYE, DRAWN = 6, 13                   # columns of ends.csv: real eye, submitted eye, then the other eye
+
+
+def motion_order(**changes):
+    return order_text("standard-v1", SHA, **changes)
+
+
+class Motion(ClientTest):
+    def near(self, got, want, degrees, metres, text=""):
+        turned, moved = ref.difference(got, want)
+        for axis, value in zip("xyz", turned):
+            self.assertLess(abs(value), degrees, f"{text}: {value} degrees about {axis}")
+        for axis, value in zip("xyz", moved):
+            self.assertLess(abs(value), metres, f"{text}: {value} m along {axis}")
+
+    def check_refresh(self, out, n, start, degrees, metres):
+        """Both ends of refresh n (from 1). Returns head pose of the path and the correction."""
+        end, interval = out.ends[n - 1], out.records["intervals"][n - 1]
+        self.assertEqual((end[0], end[1], interval["display_ns"]), (n, DISPLAY_0 + n * PERIOD, DISPLAY_0 + n * PERIOD))
+        head = ref.path(0, (interval["display_ns"] - start) / 1e9)
+        eyes = [ref.pose(end[FIRST_EYE:]), ref.pose(end[FIRST_EYE + 14:])]
+        real = eyes[0][0], [(a + b) / 2 for a, b in zip(eyes[0][1], eyes[1][1])]
+        drawn = ref.pose(interval["drawn_head"])
+        self.near(ref.pose(interval["real_head"]), real, degrees, metres, "R")
+        self.near(ref.pose(interval["path_head"]), head, degrees, metres, "H")
+        # P is the path in the refresh for which the sample was taken.
+        frame = out.frames.get(interval["presentation_time_us"])
+        if frame is not None and interval["pose_source"] == 1:
+            self.near(drawn, ref.path(0, (frame["sample_id"] - start) / 1e9), degrees, metres, "P")
+        self.near(ref.pose(interval["submitted_head"]), ref.submitted(real, head, drawn), degrees, metres, "S")
+        for eye, side in ((0, -0.5), (1, 0.5)):
+            ipd = math.dist(eyes[0][1], eyes[1][1])
+            offset = [side * ipd, 0, 0]
+            drawn_eye = drawn[0], [a + b for a, b in zip(drawn[1], ref.turn(drawn[0], offset))]
+            got = ref.pose(end[DRAWN + 14 * eye:])
+            self.near(got, ref.submitted(real, head, drawn_eye), degrees, metres, f"S of eye {eye}")
+            # What the compositor does with it: the correction that a head on the path would need.
+            want = ref.submitted((ref.about("x", 0), [0, 0, 0]), head, drawn_eye)
+            self.near(ref.seen_by_compositor(real, got), want, degrees, metres, f"correction of eye {eye}")
+        return head, ref.difference(drawn, head)
+
+    def check_packet(self, packet, start):
+        t = (packet[0] - start) / 1e9
+        flags, buttons = int(packet[1]), packet[2]
+        self.assertEqual(flags & 0x3, 0, "hand flags")
+        self.assertEqual(flags & 0x7FBC, 0x7FBC, "controllers and speeds valid")
+        self.assertEqual([buttons] + packet[3:8], [0] * 6)
+        self.assertAlmostEqual(packet[8], 0.064, places=5)
+        moving = t > 0.001
+        for body, at in ((0, 9), (1, 22), (2, 35)):
+            self.near(ref.pose(packet[at:]), ref.path(body, t), 1e-3, 2e-6, f"pose {body}")
+            linear, angular = ref.speeds(body, t) if moving else ([0] * 3, [0] * 3)
+            for got, want in zip(packet[at + 7:at + 13], linear + angular):
+                self.assertAlmostEqual(got, want, delta=2e-3, msg=f"speed {body} at {t}")
+        # The aim pose sits on the grip pose, 45 degrees down, and moves with it.
+        self.near(ref.pose(packet[48:]), (ref.product(ref.path(2, t)[0], AIM), ref.path(2, t)[1]), 1e-3, 2e-6, "aim")
+        self.assertEqual(packet[55:61], packet[42:48])
+
+    def test_whole_path(self):
+        # Real hands and controllers are there with every button pressed, and a few pictures come late.
+        out = self.client(motion_order(), refreshes=PATH_START + 10900, hands=1, hold_at=PATH_START + 4700)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual((out.header["path"], out.header["path_sha256"]), ("standard-v1", SHA))
+        events = {e[0]: e[1] for e in out.events}
+        start = DISPLAY_0 + PATH_START * PERIOD
+        self.assertEqual(events["PathStart"], start)
+        self.assertEqual(events["MeasureStart"], start + math.ceil(120e9 / PERIOD) * PERIOD)
+        out.frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
+        biggest = 0
+        for n in list(range(1, 4)) + list(range(PATH_START - 3, PATH_START + 10900, 7)):
+            _, (turned, _) = self.check_refresh(out, n, start, 0.05, 0.001)
+            biggest = max(biggest, abs(turned[1]))
+        # One refresh in fast_turn is 2.2 degrees, and one picture there was shown twice.
+        for n in range(PATH_START + 4680, PATH_START + 4720):
+            _, (turned, _) = self.check_refresh(out, n, start, 0.05, 0.001)
+            biggest = max(biggest, abs(turned[1]))
+        self.assertGreater(biggest, 2.0)
+        for packet in out.packets[:3] + out.packets[PATH_START - 2::7]:
+            self.check_packet(packet, start)
+        # All original calls stay: views once, head, two grips and two aims, both hands.
+        self.assertEqual({tuple(e[3:6]) for e in out.ends}, {(1, 5, 2)})
+
+    def test_standing_path(self):
+        # Before PathStart H = P, so the submitted pose is the real one although the two heads are far apart.
+        out = self.client(motion_order(), refreshes=600)
+        for end in out.ends[3:]:
+            for eye in (0, 14):
+                self.near(ref.pose(end[DRAWN + eye:]), ref.pose(end[FIRST_EYE + eye:]), 1e-3, 1e-6)
+        self.near(ref.pose(out.packets[0][9:]), (ref.about("x", 0), [0, 1.6, 0]), 1e-6, 1e-6)
+        self.assertNotIn("PathStart", [e[0] for e in out.events])
+
+    def test_safety_stops(self):
+        at = PATH_START + 300
+        for options, reason in (({"move_at": at}, "HeadsetMoved"), ({"turn_at": at}, "HeadsetMoved"),
+                                ({"untracked_at": at}, "TrackingLost"), ({"locate_fails_at": at}, "TrackingLost"),
+                                ({"drop_at": at}, "StreamLost"), ({"stop_at": at}, "SessionStopped"),
+                                ({"pause_at": at}, "SessionStopped"), ({"boot_jump_at": at}, "EndTime")):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 3000, **options)
+                self.assertEqual(self.exit_reason(out), reason)
+                last = out.ends[-1]
+                self.assertLessEqual(last[0], at + (300 if reason == "StreamLost" else 1))
+                if reason in ("HeadsetMoved", "TrackingLost", "EndTime"):
+                    self.assertEqual((last[0], last[2]), (at, 0), "nothing is shown in the refresh of the stop")
+                    self.assertEqual(out.records["intervals"][-1]["presentation_time_us"], 0)
+                self.assertEqual(out.log.count("FAKE connect loopback port 9944"), 1)
+                self.assertNotIn("Reconnecting", out.log)
+                self.assertEqual([e[0] for e in out.events].count("Connected"), 1)
+
+    def test_allowed_movement(self):
+        out = self.client(motion_order(), refreshes=PATH_START + 600, shift_at=PATH_START + 300)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(len(out.ends), PATH_START + 601)
+
+    def test_before_the_start_movement_only_delays(self):
+        for options in ({"move_at": 500}, {"untracked_at": 499}, {"locate_fails_at": 499}, {"no_render_at": 499}):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=PATH_START + 600, **options)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertEqual([e[1] for e in out.events if e[0] == "PathStart"],
+                                 [DISPLAY_0 + (PATH_START + 499) * PERIOD])
+                # Without a valid pose the last one counts, never the path's own pose taken for a real one.
+                out.frames = {}
+                for n in (498, 502, 505):
+                    self.check_refresh(out, n, DISPLAY_0 + (PATH_START + 499) * PERIOD, 1e-3, 2e-6)
+
+    def test_stream_lost_before_the_start(self):
+        out = self.client(motion_order(), refreshes=3000, drop_at=300)
+        self.assertEqual(self.exit_reason(out), "StreamLost")
+
+    def test_end_time_without_session(self):
+        for resume in (0, 1):
+            out = self.client(motion_order(), session=0, resume=resume, boot_jump_pass=50)
+            self.assertEqual((self.exit_reason(out), out.ends), ("EndTime", []))
+
+    def test_silent_stream_ends_at_the_end_time(self):
+        out = self.client(motion_order(), refreshes=2000, silent_at=PATH_START + 50, boot_jump_at=PATH_START + 100)
+        self.assertEqual(self.exit_reason(out), "EndTime")
+
+    def test_no_path_without_a_good_order(self):
+        cases = ((None, {}), (motion_order(created=-121), {}), (motion_order(end=0), {}),
+                 (order_text("standard-v1", "0" * 64), {}), (order_text("standard-v2", SHA), {}), (order_text(), {}))
+        for order, options in cases:
+            with self.subTest(order):
+                out = self.client(order, refreshes=1500, move_at=1200, **options)
+                self.assertEqual(len(out.ends), 1501)  # no safety stop either
+                self.assertFalse(out.order_left)
+                self.assertNotIn("LAB path starts", out.log)
+                for packet, end in zip(out.packets[5:], out.ends[5:]):
+                    middle = [(a + b) / 2 for a, b in zip(end[FIRST_EYE:], end[FIRST_EYE + 14:])]
+                    self.near(ref.pose(packet[9:]), ref.pose(middle[:3] + end[FIRST_EYE + 3:]), 1e-3, 1e-6)
+                if out.records:
+                    self.assertEqual({v["path_head"] for v in out.records["intervals"]}, {(0.0,) * 7})
+
+    def test_order_that_cannot_be_deleted(self):
+        folders = []
+
+        def lock(files):
+            files.chmod(0o500)
+            folders.append(files)
+            self.addCleanup(files.chmod, 0o700)
+        out = self.client(motion_order(), lock, refreshes=1500)
+        folders[0].chmod(0o700)
+        self.assertTrue(out.order_left)
+        self.assertIn("LAB order refused: cannot be deleted", out.log)
+        self.assertNotIn("LAB path starts", out.log)
+
+
+class Reference(unittest.TestCase):
+    """The separate code itself, against the fixed numbers of the contracts."""
+
+    def test_fixed_numbers(self):
+        lines = (ref.Path(__file__).parent / "contract/correction.reference.csv").read_text().splitlines()[1:]
+        right = wrong = 0
+        for line in lines:
+            _, variant, *numbers = line.split(",")
+            values = [float(v) for v in numbers]
+            r, h, p, s = (ref.pose(values[i:i + 7]) for i in (0, 7, 14, 21))
+            turned, moved = ref.difference(ref.submitted(r, h, p), s)
+            same = max(map(abs, turned)) < 1e-9 and max(map(abs, moved)) < 1e-9
+            self.assertEqual(same, variant == "right", line)
+            right, wrong = right + same, wrong + (not same)
+        self.assertTrue(right > 3 and wrong > 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

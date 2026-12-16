@@ -23,6 +23,9 @@
 #include <openxr/openxr_platform.h>
 
 #include "LabRun.h"
+#if OXRSYS_LAB_MOTION
+#include "LabMotion.h"
+#endif
 #endif
 
 #include "NetworkReceiver.h"
@@ -459,6 +462,9 @@ private:
     lab::QuestSample labSample_;                 // of this refresh
     bool labRenderPoseFallback_ = false;         // of the picture being shown
     int64_t labShownPresentationTimeUs_ = 0;     // last picture shown
+#if OXRSYS_LAB_MOTION
+    lab::Injector labInjector_;
+#endif
 #endif
 };
 

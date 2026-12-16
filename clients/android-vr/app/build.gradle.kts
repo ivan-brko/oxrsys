@@ -44,9 +44,16 @@ fun labSwitch(name: String): Boolean {
 }
 
 val oxrsysLab = labSwitch("oxrsysLab")
+// Also lets an order file replace the headset's poses by a path (-PoxrsysLabMotion=true). Own id and name again.
+val oxrsysLabMotion = labSwitch("oxrsysLabMotion")
+require(oxrsysLab || !oxrsysLabMotion) {
+    "oxrsysLabMotion needs oxrsysLab=true: the normal app must not contain the path"
+}
 val clientApplicationId = providers.gradleProperty("oxrsysApplicationId")
-    .orElse(if (oxrsysLab) "$stockApplicationId.lab130" else stockApplicationId).get()
-val clientLabel = if (oxrsysLab) "OXRSys Lab $oxrsysVersion" else "@string/app_name"
+    .orElse(if (oxrsysLabMotion) "$stockApplicationId.lab130"
+            else if (oxrsysLab) "$stockApplicationId.lab130plain" else stockApplicationId).get()
+val clientLabel = if (oxrsysLabMotion) "OXRSys LAB MOTION"
+    else if (oxrsysLab) "OXRSys Lab $oxrsysVersion" else "@string/app_name"
 require(!oxrsysLab || clientApplicationId.startsWith("$stockApplicationId.lab")) {
     "A lab build must not use the application id '$clientApplicationId': it could replace the normal app. " +
         "Use $stockApplicationId.lab..."
@@ -80,8 +87,13 @@ android {
                     "-DOXRSYS_BUILD=$oxrsysBuild",
                     "-DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=${preferredDisplayRefreshRateHz.get()}",
                     "-DOXRSYS_LAB=${if (oxrsysLab) "ON" else "OFF"}",
+                    "-DOXRSYS_LAB_MOTION=${if (oxrsysLabMotion) "ON" else "OFF"}",
                     "-DOXRSYS_ANDROID_APP_ID=$clientApplicationId"
                 )
+                // A local checkout of the OpenXR SDK instead of a download (-PoxrsysOpenXrSource=/path).
+                providers.gradleProperty("oxrsysOpenXrSource").orNull?.let {
+                    arguments += listOf("-DFETCHCONTENT_SOURCE_DIR_OPENXR=$it", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
+                }
             }
         }
     }
