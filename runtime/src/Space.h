@@ -61,6 +61,8 @@ public:
 
     XrResult LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* location);
     XrSpaceLocation LocateWorldPose(const XrPosef& pose) const;
+    // The other way: a pose given in this space, in room space. False for a space that moves.
+    bool ToWorldPose(const XrPosef& pose, XrPosef& worldPose) const;
 
 private:
     uint64_t handle_ = 0;

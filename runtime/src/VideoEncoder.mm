@@ -38,6 +38,11 @@ double ToMilliseconds(Clock::duration duration)
     return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(duration).count();
 }
 
+int64_t ToNanoseconds(Clock::time_point time)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+}
+
 struct EncodeFrameContext
 {
     VideoEncoder::OnNalUnitCallback nalCallback;
@@ -318,6 +323,8 @@ void FinalizeEncodeFrame(EncodeFrameContext* context, bool frameDropped)
     context->metrics.frameDropped = frameDropped;
     context->metrics.callbackLatencyMs = ToMilliseconds(now - context->encodeSubmitFinished);
     context->metrics.totalLatencyMs = ToMilliseconds(now - context->encodeStart);
+    context->metrics.encodeStartNs = ToNanoseconds(context->encodeStart);
+    context->metrics.encodeDoneNs = ToNanoseconds(now);
 
     if (context->frameCallback)
     {
@@ -2394,13 +2401,15 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
 
     [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> commandBuffer)
     {
+        const auto copyDone = Clock::now();
+        context->metrics.copyDoneNs = ToNanoseconds(copyDone);
         if (commandBuffer.status != MTLCommandBufferStatusCompleted || this->shuttingDown_.load())
         {
             FinalizeEncodeFrame(context, true);
             return;
         }
 
-        context->metrics.gpuCopyMs = ToMilliseconds(Clock::now() - context->encodeStart);
+        context->metrics.gpuCopyMs = ToMilliseconds(copyDone - context->encodeStart);
         this->RecordOverlayGpuTime(overlaysDrawn,
                                    (commandBuffer.GPUEndTime - commandBuffer.GPUStartTime) * 1000.0);
 

@@ -46,6 +46,7 @@ bool StreamingFrameQueue::PushLatest(StreamingFrame frame)
         pendingFrame_ = std::move(frame);
     }
 
+    oxrsys::lab_records::Recorder::Get().Finish(replacedFrame.labToken, lab::FrameOutcome::Replaced);
     ReleaseFrame(replacedFrame);
     readyCv_.notify_one();
     return replaced;
@@ -100,6 +101,7 @@ void StreamingFrameQueue::Clear()
         frame = std::move(pendingFrame_);
         pendingFrame_ = {};
     }
+    oxrsys::lab_records::Recorder::Get().Finish(frame.labToken, lab::FrameOutcome::Unknown);
     ReleaseFrame(frame);
 }
 

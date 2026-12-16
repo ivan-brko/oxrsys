@@ -11,6 +11,7 @@ add_library(oxrsys_runtime SHARED
     src/RuntimeStatus.cpp
     src/RuntimePlatform.cpp
     src/RuntimeSockets.cpp
+    src/LabRecorder.cpp
     src/StreamingFrameQueue.cpp
     src/VideoCodecSelection.cpp
     src/Instance.cpp
@@ -32,8 +33,17 @@ add_library(oxrsys_runtime SHARED
     src/EncoderPathPolicy.cpp
 )
 
+add_custom_target(oxrsys_lab_commit
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+        -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/lab/LabCommit.h -P ${CMAKE_SOURCE_DIR}/cmake/LabCommit.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/lab/LabCommit.h
+    VERBATIM
+)
+add_dependencies(oxrsys_runtime oxrsys_lab_commit)
+
 target_include_directories(oxrsys_runtime PRIVATE
     src
+    ${CMAKE_CURRENT_BINARY_DIR}/lab
     encoder_helper
     ${CMAKE_SOURCE_DIR}/common
     ${openxr_SOURCE_DIR}/include

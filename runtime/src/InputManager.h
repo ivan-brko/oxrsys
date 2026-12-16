@@ -6,9 +6,12 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <array>
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "LabRecorder.h"
 
 #include <Protocol.h>
 
@@ -59,6 +62,17 @@ public:
 
     // Re-anchor the LOCAL reference to the current head pose (recenter).
     void RecenterLocalReference();
+
+    // For the lab records: the samples behind the head pose and the right grip pose, and a number that changes
+    // whenever those poses change. It is odd while they are being changed.
+    struct LabSamples
+    {
+        oxrsys::lab_records::SampleInfo head;
+        int64_t rightHandId = 0;
+    };
+    uint32_t GetPoseVersion() const { return poseVersion_.load(std::memory_order_acquire); }
+    // All unknown when the poses have changed since GetPoseVersion gave poseVersion.
+    LabSamples GetLabSamples(uint32_t poseVersion) const;
 
     // Controller poses (world space)
     XrPosef GetControllerPose(Hand hand) const;
@@ -127,6 +141,8 @@ private:
 
     glm::quat GetHeadRotation() const;
     void UpdateFromStreaming();
+    void RecordLocalOrigin() const;
+    void StoreLabSamples(const LabSamples& samples);
     const AutomationHandState& GetAutomationState(Hand hand) const;
     AutomationHandState& GetAutomationState(Hand hand);
     void GenerateHandJoints(Hand hand, const glm::vec3& palmPos, const glm::quat& palmRot,
@@ -136,6 +152,10 @@ private:
     float GetTrackedGraspValue(Hand hand) const;
 
     TrackingReceiver* trackingReceiver_ = nullptr;
+
+    LabSamples latestLabSamples_; // only for the thread that updates the poses
+    oxrsys::lab_records::SharedSlot<LabSamples> labSamples_;
+    std::atomic<uint32_t> poseVersion_{0};
 
     // Head state (quaternion from streaming client)
     // LOCAL reference space anchor, captured from the first streamed head pose

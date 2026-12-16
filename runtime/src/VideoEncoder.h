@@ -48,6 +48,10 @@ public:
         double totalLatencyMs = 0.0;
         bool frameDropped = false;
         bool keyframe = false;
+        // Steady clock. 0 when the frame did not get that far.
+        int64_t encodeStartNs = 0;
+        int64_t copyDoneNs = 0;
+        int64_t encodeDoneNs = 0;
     };
 
     struct FoveationSettings

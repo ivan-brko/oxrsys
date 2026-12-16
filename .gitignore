@@ -24,6 +24,7 @@ CMakeUserPresets.json
 install_manifest.txt
 !cmake/Dependencies.cmake
 !cmake/GenerateStrings.cmake
+!cmake/LabCommit.cmake
 !cmake/RunOpenXRCTS.cmake
 !cmake/SyncCompileCommands.cmake
 

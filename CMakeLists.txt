@@ -176,6 +176,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
     tests/TestInputManager.cpp
+    tests/TestLabRecorder.cpp
     tests/TestTrackingReceiver.cpp
     tests/TestSpaceVelocity.cpp
     tests/TestRuntimePlatform.cpp
@@ -205,6 +206,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/RuntimePlatform.cpp
     runtime/src/RuntimeSockets.cpp
     runtime/src/StreamingFrameQueue.cpp
+    runtime/src/LabRecorder.cpp
     runtime/src/PacketPacer.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp

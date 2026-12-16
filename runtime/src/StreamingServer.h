@@ -24,6 +24,7 @@
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingFrameQueue.h"
 #include "StreamingReconfigure.h"
+#include "VideoEncoder.h"
 
 // Shared protocol definitions
 #include <Protocol.h>
@@ -73,9 +74,12 @@ public:
     // application rendered this frame for (from xrLocateViews). When provided, the frame is tagged
     // with it so the headset client reprojects against the pose the pixels were drawn with, instead
     // of a later re-prediction. Pass nullptr to fall back to the latest predicted pose.
+    //
+    // labFrame: what the session knows about this frame for the lab records. Null when nothing is recorded.
     void SendFrame(FrameSource frameSource,
                    const float* renderHeadOrientation = nullptr,
-                   const float* renderHeadPosition = nullptr);
+                   const float* renderHeadPosition = nullptr,
+                   const lab::MacFrame* labFrame = nullptr);
 
     // Set the platform graphics device for VideoEncoder initialization.
     void SetGraphicsContext(const GraphicsContext& graphicsContext) { graphicsContext_ = graphicsContext; }
@@ -130,6 +134,8 @@ private:
         bool hasPose = false;
         float headPosition[3] = {};
         float headOrientation[4] = {0, 0, 0, 1};
+        int64_t sampleId = 0;
+        uint64_t labToken = 0;
         std::vector<EncodedNalUnit> nals;
     };
 
@@ -212,6 +218,7 @@ private:
     void ClearVideoSendQueue();
     void SendEncodedVideoFrame(const EncodedVideoFrame& frame);
     void SendRenderPosePacket(const EncodedVideoFrame& frame);
+    static void RecordEncodedFrame(const EncodedVideoFrame& frame, const VideoEncoder::FrameMetrics& metrics);
     bool StartUsbTcpListeners();
     void SendUsbDisconnectBestEffort();
     void StopUsbTcpSockets();
@@ -331,7 +338,8 @@ private:
     static constexpr size_t MaxVideoSendQueueFrames = 2;
     std::mutex encoderMutex_;
 
-    void SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
+    // False when the piece was not sent: no client, or the TCP socket refused it. UDP losses are not reported here.
+    bool SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
                      uint32_t frameIndex, const uint8_t* data, size_t size,
                      bool isKeyframe, bool alphaBlend, bool packedAlpha, int64_t timestampNs,
                      oxr::protocol::VideoCodec codec,

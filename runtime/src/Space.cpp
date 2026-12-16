@@ -8,6 +8,7 @@
 #include "ActionSet.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <cstring>
 
 Space::Space(Session* session, Type type, XrReferenceSpaceType refType, const XrPosef& poseInSpace)
     : session_(session), type_(type), referenceSpaceType_(refType), poseInSpace_(poseInSpace)
@@ -93,6 +94,8 @@ struct LocatedWorldPose
 {
     XrPosef pose{};
     bool active = true;
+    bool rightGrip = false; // the streamed grip pose of the right controller
+    XrPosef gripPose{};
     XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
 };
 
@@ -159,6 +162,13 @@ static LocatedWorldPose GetWorldPose(const Space* space, const InputManager& inp
             InputManager::Hand hand = HandFromBindingPath(poseBindingPath);
             result.pose = inputManager.GetPoseComponentForProfile(
                 hand, ComponentFromBindingPath(poseBindingPath), poseProfilePath);
+            if (space->GetSession()->IsRecordingPoses() && hand == InputManager::Hand::Right &&
+                ComponentFromBindingPath(poseBindingPath) == "grip/pose")
+            {
+                // Not a tracked hand or an automated pose, which take the place of the controller's.
+                result.gripPose = inputManager.GetControllerPose(hand);
+                result.rightGrip = std::memcmp(&result.gripPose, &result.pose, sizeof(result.pose)) == 0;
+            }
             if (space->GetSession()->HasTrackingConnection())
             {
                 result.velocity = inputManager.GetPoseVelocityForProfile(
@@ -239,7 +249,12 @@ XrResult Space::LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* loca
 
     const InputManager& inputManager = session_->GetInputManager();
 
+    const uint32_t poseVersion = inputManager.GetPoseVersion();
     LocatedWorldPose thisPose = GetWorldPose(this, inputManager);
+    if (thisPose.rightGrip)
+    {
+        session_->RecordHand(time, thisPose.gripPose, poseVersion);
+    }
     LocatedWorldPose basePose = baseSpace == this ? thisPose : GetWorldPose(baseSpace, inputManager);
     if (type_ == Type::Reference && baseSpace->GetType() == Type::Reference &&
         referenceSpaceType_ == baseSpace->GetReferenceSpaceType())
@@ -264,4 +279,17 @@ XrSpaceLocation Space::LocateWorldPose(const XrPosef& pose) const
     XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
     LocateRelativePose(thisPose, basePose, &location);
     return location;
+}
+
+bool Space::ToWorldPose(const XrPosef& pose, XrPosef& worldPose) const
+{
+    if (type_ != Type::Reference || referenceSpaceType_ == XR_REFERENCE_SPACE_TYPE_VIEW)
+    {
+        return false;
+    }
+    const XrPosef base = GetWorldPose(this, session_->GetInputManager()).pose;
+    const glm::quat baseRot = ToGlm(base.orientation);
+    worldPose.orientation = ToXr(baseRot * ToGlm(pose.orientation));
+    worldPose.position = ToXr(ToGlm(base.position) + baseRot * ToGlm(pose.position));
+    return true;
 }
