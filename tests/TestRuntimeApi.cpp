@@ -28,6 +28,9 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/usb/IOUSBLib.h>
@@ -163,7 +166,7 @@ void WriteRuntimeConfig(bool passthroughEnabled, bool appAlphaBlendPassthrough =
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 }
 
-void WriteRuntimeTransportConfig(const char* transport)
+void WriteRuntimeTransportConfig(const char* transport, const char* extra = "")
 {
     const std::filesystem::path path = RuntimeConfigPath();
     std::filesystem::create_directories(path.parent_path());
@@ -171,6 +174,7 @@ void WriteRuntimeTransportConfig(const char* transport)
     REQUIRE(file.is_open());
     file << "[streaming]\n"
          << "transport = \"" << transport << "\"\n"
+         << extra
          << "[logging]\n"
          << "file_logging = false\n";
     file.close();
@@ -5308,6 +5312,353 @@ TEST_CASE("Streaming transport modes expose expected Wi-Fi and USB ADB failover 
         LoopbackTrackingPeer tcpPeer(true);
         tcpPeer.Disconnect();
         CHECK(tcpPeer.WaitForDisconnect());
+    }
+}
+
+namespace
+{
+
+struct NetworkSocket
+{
+    std::string address;
+    uint16_t port = 0;
+    int type = 0;
+};
+
+// Every IPv4 and IPv6 socket this process holds, with its local address. The runtime runs in here.
+std::vector<NetworkSocket> NetworkSockets()
+{
+    std::array<proc_fdinfo, 1024> descriptors;
+    const int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, descriptors.data(), sizeof(descriptors));
+    REQUIRE(bytes > 0);
+    REQUIRE(static_cast<size_t>(bytes) < sizeof(descriptors));
+    std::vector<NetworkSocket> sockets;
+    for (size_t i = 0; i < bytes / sizeof(proc_fdinfo); ++i)
+    {
+        if (descriptors[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        const int fd = descriptors[i].proc_fd;
+        sockaddr_storage address = {};
+        socklen_t size = sizeof(address);
+        NetworkSocket entry;
+        socklen_t typeSize = sizeof(entry.type);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) != 0 ||
+            (address.ss_family != AF_INET && address.ss_family != AF_INET6) ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &entry.type, &typeSize) != 0)
+        {
+            continue;
+        }
+        char text[INET6_ADDRSTRLEN] = {};
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&address);
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&address);
+        const bool isV4 = address.ss_family == AF_INET;
+        inet_ntop(address.ss_family, isV4 ? static_cast<const void*>(&v4->sin_addr) : &v6->sin6_addr,
+                  text, sizeof(text));
+        entry.address = text;
+        entry.port = ntohs(isV4 ? v4->sin_port : v6->sin6_port);
+        sockets.push_back(entry);
+    }
+    return sockets;
+}
+
+void CheckOnlyLoopbackTcp()
+{
+    for (const NetworkSocket& socket : NetworkSockets())
+    {
+        CAPTURE(socket.address, socket.port, socket.type);
+        CHECK(socket.address == "127.0.0.1");
+        CHECK(socket.type == SOCK_STREAM);
+    }
+}
+
+// Counts discovery beacons, which the runtime also sends to 127.0.0.1.
+class BeaconListener
+{
+public:
+    BeaconListener() : socket_(::socket(AF_INET, SOCK_DGRAM, 0))
+    {
+        REQUIRE(socket_ >= 0);
+        sockaddr_in address = {};
+        address.sin_len = sizeof(address);
+        address.sin_family = AF_INET;
+        address.sin_port = htons(oxr::protocol::DISCOVERY_PORT);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(bind(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    }
+    ~BeaconListener() { close(socket_); }
+    BeaconListener(const BeaconListener&) = delete;
+    BeaconListener& operator=(const BeaconListener&) = delete;
+
+    // The server sends a beacon about once a second while it waits for a headset.
+    bool Receives(std::chrono::milliseconds timeout)
+    {
+        pollfd descriptor = {socket_, POLLIN, 0};
+        return poll(&descriptor, 1, static_cast<int>(timeout.count())) > 0;
+    }
+
+private:
+    int socket_ = -1;
+};
+
+std::vector<in_addr> LanAddresses()
+{
+    std::vector<in_addr> addresses;
+    ifaddrs* interfaces = nullptr;
+    REQUIRE(getifaddrs(&interfaces) == 0);
+    for (const ifaddrs* entry = interfaces; entry != nullptr; entry = entry->ifa_next)
+    {
+        if (entry->ifa_addr != nullptr && entry->ifa_addr->sa_family == AF_INET &&
+            (entry->ifa_flags & IFF_UP) != 0 && (entry->ifa_flags & IFF_LOOPBACK) == 0)
+        {
+            addresses.push_back(reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr);
+        }
+    }
+    freeifaddrs(interfaces);
+    return addresses;
+}
+
+// True when a TCP connection to the address opens. A firewall in stealth mode drops a refused
+// attempt instead of answering it, so silence counts as refused.
+bool AcceptsTcp(in_addr target, uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    REQUIRE(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+    sockaddr_in address = {};
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr = target;
+    (void)connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    pollfd descriptor = {fd, POLLOUT, 0};
+    (void)poll(&descriptor, 1, 300);
+    sockaddr_in peer = {};
+    socklen_t size = sizeof(peer);
+    const bool connected = getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) == 0;
+    close(fd);
+    return connected;
+}
+
+// This Mac's addresses on other interfaces where a listener on all interfaces can be reached, so a
+// failed connection to them means that the runtime is not listening there.
+std::vector<in_addr> ReachableLanAddresses()
+{
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(listener >= 0);
+    int enabled = 1;
+    REQUIRE(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0);
+    sockaddr_in any = {};
+    any.sin_len = sizeof(any);
+    any.sin_family = AF_INET;
+    any.sin_port = htons(oxr::protocol::CONTROL_PORT);
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    REQUIRE(bind(listener, reinterpret_cast<const sockaddr*>(&any), sizeof(any)) == 0);
+    REQUIRE(listen(listener, 8) == 0);
+    std::vector<in_addr> addresses = LanAddresses();
+    std::erase_if(addresses, [](in_addr address) {
+        return !AcceptsTcp(address, oxr::protocol::CONTROL_PORT);
+    });
+    close(listener);
+    return addresses;
+}
+
+bool LoopbackUdpRefused(uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(fd >= 0);
+    timeval timeout = {2, 0};
+    REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    sockaddr_in address = {};
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    const auto request = oxr::protocol::MessageType::DiscoveryRequest;
+    REQUIRE(send(fd, &request, sizeof(request), 0) == static_cast<ssize_t>(sizeof(request)));
+    uint8_t reply = 0;
+    const bool refused = recv(fd, &reply, sizeof(reply), 0) < 0 && errno == ECONNREFUSED;
+    close(fd);
+    return refused;
+}
+
+int ConnectLoopbackTcp(uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    timeval timeout = {2, 0};
+    REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    sockaddr_in address = {};
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    return fd;
+}
+
+void SubmitProjectionFrame(const RuntimeSessionContext& context, XrSwapchain swapchain)
+{
+    uint32_t imageIndex = 0;
+    XR_CHECK(xrAcquireSwapchainImage(swapchain, nullptr, &imageIndex));
+    XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    XR_CHECK(xrWaitSwapchainImage(swapchain, &waitInfo));
+    XR_CHECK(xrReleaseSwapchainImage(swapchain, nullptr));
+
+    XrCompositionLayerProjectionView views[2] = {};
+    for (auto& view : views)
+    {
+        view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        view.pose.orientation.w = 1.0f;
+        view.fov = {-0.5f, 0.5f, 0.5f, -0.5f};
+        view.subImage.swapchain = swapchain;
+        view.subImage.imageRect.extent = {16, 16};
+    }
+    XrCompositionLayerProjection projection = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    projection.space = context.localSpace;
+    projection.viewCount = 2;
+    projection.views = views;
+    const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+    XrFrameState frameState = {XR_TYPE_FRAME_STATE};
+    XR_CHECK(xrWaitFrame(context.session, nullptr, &frameState));
+    XR_BEGIN_FRAME_CHECK(xrBeginFrame(context.session, nullptr));
+    XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
+    endInfo.displayTime = frameState.predictedDisplayTime;
+    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.layerCount = 1;
+    endInfo.layers = &layer;
+    XR_CHECK(xrEndFrame(context.session, &endInfo));
+}
+
+// Reads whole records without blocking for longer than the socket's receive timeout.
+bool ReadVideoRecord(int fd, oxr::protocol::TcpRecordHeader& header, std::vector<uint8_t>& payload)
+{
+    if (recv(fd, &header, sizeof(header), MSG_WAITALL) != static_cast<ssize_t>(sizeof(header)) ||
+        header.magic != oxr::protocol::TCP_RECORD_MAGIC ||
+        header.payloadSize > oxr::protocol::TCP_MAX_RECORD_PAYLOAD)
+    {
+        return false;
+    }
+    payload.resize(header.payloadSize);
+    return payload.empty() || recv(fd, payload.data(), payload.size(), MSG_WAITALL) ==
+                                  static_cast<ssize_t>(payload.size());
+}
+
+std::string RuntimeStatusText()
+{
+    std::ifstream status(RuntimeConfigPath().parent_path() / "runtime_status.json");
+    return {std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
+}
+
+} // namespace
+
+TEST_CASE("usb_only streams to a USB ADB client without any network socket",
+          "[runtime][transport][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb", "usb_only = true\nwifi_peer_to_peer = true\n");
+    const std::vector<in_addr> lanAddresses = ReachableLanAddresses();
+    if (lanAddresses.empty())
+    {
+        WARN("No reachable LAN address; only the bind addresses are checked");
+    }
+    {
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CheckOnlyLoopbackTcp();
+        std::set<uint16_t> ports;
+        for (const NetworkSocket& socket : NetworkSockets())
+        {
+            ports.insert(socket.port);
+        }
+        CHECK(ports == std::set<uint16_t>{oxr::protocol::VIDEO_PORT, oxr::protocol::TRACKING_PORT,
+                                          oxr::protocol::CONTROL_PORT, oxr::protocol::SPATIAL_PORT});
+
+        for (uint16_t port = oxr::protocol::DISCOVERY_PORT; port <= oxr::protocol::SPATIAL_PORT; ++port)
+        {
+            CAPTURE(port);
+            CHECK(LoopbackUdpRefused(port));
+            for (const in_addr& address : lanAddresses)
+            {
+                CHECK_FALSE(AcceptsTcp(address, port));
+            }
+        }
+
+        {
+            BeaconListener beacon;
+            CHECK_FALSE(beacon.Receives(std::chrono::milliseconds(2500)));
+        }
+
+        // As on the headset: the video channel first, then control, tracking and ClientConnect.
+        const int video = ConnectLoopbackTcp(oxr::protocol::VIDEO_PORT);
+        LoopbackTrackingPeer peer(true);
+        oxr::protocol::TrackingPacket tracking = {};
+        tracking.headOrientation[3] = 1.0f;
+        const XrSwapchain swapchain =
+            CreateColorSwapchain(context.session, SelectColorSwapchainFormat(context.session));
+        bool videoStarted = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!videoStarted && std::chrono::steady_clock::now() < deadline)
+        {
+            peer.SendTracking(tracking, sizeof(tracking));
+            SubmitProjectionFrame(context, swapchain);
+            pollfd descriptor = {video, POLLIN, 0};
+            if (poll(&descriptor, 1, 0) > 0)
+            {
+                oxr::protocol::TcpRecordHeader header = {};
+                std::vector<uint8_t> payload;
+                REQUIRE(ReadVideoRecord(video, header, payload));
+                videoStarted = header.type == oxr::protocol::TcpRecordType::VideoNal &&
+                               payload.size() > sizeof(oxr::protocol::TcpVideoNalHeader);
+            }
+        }
+        CHECK(videoStarted);
+        CheckOnlyLoopbackTcp();
+
+        peer.Disconnect();
+        CHECK(peer.WaitForDisconnect());
+        close(video);
+        XR_CHECK(xrDestroySwapchain(swapchain));
+        // Losing the client restarts discovery when Wi-Fi is on.
+        BeaconListener beacon;
+        CHECK_FALSE(beacon.Receives(std::chrono::milliseconds(2500)));
+    }
+}
+
+TEST_CASE("usb_only refuses to stream over any other transport", "[runtime][transport][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    for (const char* transport : {"wifi", "usb_ncm", "auto"})
+    {
+        CAPTURE(transport);
+        WriteRuntimeTransportConfig(transport, "usb_only = true\nwifi_peer_to_peer = true\n");
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CHECK(NetworkSockets().empty());
+        CHECK(RuntimeStatusText().find("usb_only needs transport") != std::string::npos);
+        PumpTrackingFrame(context.session);
+    }
+}
+
+TEST_CASE("usb_adb keeps Wi-Fi failover and discovery while usb_only is off",
+          "[runtime][transport][loopback][usb-only]")
+{
+    RuntimeConfigRestore restoreConfig;
+    for (const char* setting : {"", "usb_only = false\n"})
+    {
+        CAPTURE(setting);
+        WriteRuntimeTransportConfig("usb_adb", setting);
+        BeaconListener beacon;
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CHECK(beacon.Receives(std::chrono::milliseconds(2500)));
+        std::set<uint16_t> openUdpPorts;
+        for (const NetworkSocket& socket : NetworkSockets())
+        {
+            if (socket.type == SOCK_DGRAM && socket.address == "0.0.0.0")
+            {
+                openUdpPorts.insert(socket.port);
+            }
+        }
+        CHECK(openUdpPorts.count(oxr::protocol::CONTROL_PORT) == 1);
+        CHECK(openUdpPorts.count(oxr::protocol::TRACKING_PORT) == 1);
     }
 }
 

@@ -453,6 +453,7 @@ private:
         oxrsys::NackRetransmitCache nackCache;
     };
 
+    bool OpenUdpSockets();
     void BroadcastThread();
     void ControlThread();
     void EncodeThread();

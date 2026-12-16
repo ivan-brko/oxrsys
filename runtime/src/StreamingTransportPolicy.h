@@ -56,8 +56,14 @@ struct TransportListenerPolicy
 
 // Wi-Fi stays enabled in all 3 modes so USB sessions keep Wi-Fi failover and reconnect active,
 // and usb_ncm also keeps USB ADB listeners enabled to fall back cleanly when CDC-NCM is unavailable.
-inline TransportListenerPolicy ResolveTransportListeners(std::string_view transport)
+// usb_only leaves just the USB ADB listeners, which bind to 127.0.0.1. No other transport can work
+// without the network, so it then gets no listener at all and the server refuses to start.
+inline TransportListenerPolicy ResolveTransportListeners(std::string_view transport, bool usbOnly = false)
 {
+    if (usbOnly)
+    {
+        return {/*wifiEnabled=*/false, /*usbAdbEnabled=*/transport == "usb_adb"};
+    }
     if (transport == "usb_adb" || transport == "usb_ncm")
     {
         return {/*wifiEnabled=*/true, /*usbAdbEnabled=*/true};

@@ -296,6 +296,15 @@ static bool ParseBool(const std::string& value)
     return lower == "true" || lower == "1" || lower == "yes";
 }
 
+// For a setting that closes the network: anything but a clear "false" turns it on, so a typo or a
+// trailing comment cannot leave the runtime reachable.
+static bool ParseBoolUnlessFalse(const std::string& value)
+{
+    std::string lower = Trim(value.substr(0, value.find('#')));
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    return lower != "false" && lower != "0" && lower != "no";
+}
+
 static bool ParseInteger(const std::string& value, int& val)
 {
     const std::string number = Trim(value.substr(0, value.find('#')));
@@ -570,6 +579,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.streamingTransport = value;
             }
         }
+        else if (key == "usb_only")
+        {
+            values.usbOnly = ParseBoolUnlessFalse(value);
+        }
         else if (key == "wifi_peer_to_peer")
         {
             values.wifiPeerToPeer = ParseBool(value);
@@ -796,7 +809,7 @@ bool Config::ReloadIfChangedLocked(bool force)
         uint32_t baseEyeHeight = 0;
         RenderBaseEyeResolution(newValues, baseEyeWidth, baseEyeHeight);
         spdlog::info(
-            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
+            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
             configFilePath,
             newValues.runtimeEnabled,
             newValues.bitrateMbps,
@@ -811,6 +824,7 @@ bool Config::ReloadIfChangedLocked(bool force)
             newValues.videoCodec,
             newValues.encoderPreset,
             newValues.streamingTransport,
+            newValues.usbOnly,
             newValues.wifiPeerToPeer,
             newValues.foveatedEncodingPreset,
             newValues.clientFoveationPreset,
@@ -965,12 +979,12 @@ void Config::SetupLogging()
     spdlog::info("OXRSys Runtime starting (config from {})", configFilePath);
     spdlog::info("  runtime_enabled={} file_logging={} quest_logcat={}",
                   values_.runtimeEnabled, values_.fileLogging, values_.questLogcat);
-    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
+    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
                   values_.renderDevice, baseEyeWidth, baseEyeHeight,
                   values_.bitrateMbps, values_.fovDegrees, values_.refreshRateHz,
                   values_.resolutionScale, values_.dynamicResolutionMinScale,
                   values_.keyframeIntervalSec,
-                  values_.encoderPreset, values_.streamingTransport,
+                  values_.encoderPreset, values_.streamingTransport, values_.usbOnly,
                   values_.wifiPeerToPeer,
                   values_.foveatedEncodingPreset, values_.clientFoveationPreset,
                   values_.clientUpscaling, values_.clientSharpening, values_.clientReprojectionMode,
