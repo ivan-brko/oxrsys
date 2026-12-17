@@ -20,6 +20,16 @@ TEST_CASE("Quest connects when the requested display refresh is refused", "[ques
     REQUIRE(quest_refresh::IsSettled(90, 72, quest_refresh::SettleTimeoutMs));
 }
 
+TEST_CASE("Quest app waits 500 ms for the display refresh and lab builds 2000 ms", "[quest][refresh]")
+{
+    REQUIRE(quest_refresh::AppSettleTimeoutMs == 500);
+    REQUIRE(quest_refresh::LabSettleTimeoutMs == 2000);
+    // These tests are built without OXRSYS_LAB, as the app.
+    REQUIRE(quest_refresh::SettleTimeoutMs == quest_refresh::AppSettleTimeoutMs);
+    REQUIRE_FALSE(quest_refresh::IsSettled(90, 72, 1999, quest_refresh::LabSettleTimeoutMs));
+    REQUIRE(quest_refresh::IsSettled(90, 72, 2000, quest_refresh::LabSettleTimeoutMs));
+}
+
 TEST_CASE("Quest connects at once when no display refresh change is pending", "[quest][refresh]")
 {
     REQUIRE(quest_refresh::IsSettled(0, 72, 0));

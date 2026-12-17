@@ -1665,6 +1665,7 @@ bool XrApp::InitializeDisplayRefreshRate(float preferredRefreshRateHz)
     requestedRefreshRateHz_ = quest_refresh::RoundToHz(preferredRefreshRateHz);
     refreshRequestTime_ = std::chrono::steady_clock::now();
     refreshRequestSession_ = session_;
+    refreshReachLogged_ = false;
 
     RefreshCurrentDisplayRate("after refresh request", false);
 
@@ -1709,7 +1710,20 @@ bool XrApp::RefreshCurrentDisplayRate(const char* context, bool logIfUnavailable
              clientRefreshRateHz_);
     }
     clientRefreshRateHz_ = activeRefreshRateHz;
+    LogRefreshReached();
     return true;
+}
+
+void XrApp::LogRefreshReached()
+{
+    if (refreshReachLogged_ || requestedRefreshRateHz_ == 0 || clientRefreshRateHz_ != requestedRefreshRateHz_)
+    {
+        return;
+    }
+    refreshReachLogged_ = true;
+    const long long tookMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - refreshRequestTime_).count();
+    LOGI("Display refresh %uHz reached %lld ms after the request", requestedRefreshRateHz_, tookMs);
 }
 
 bool XrApp::InitializeHandTracking()
@@ -3412,8 +3426,9 @@ void XrApp::CompleteServerConnectionIfReady()
     clientConnectPending_.store(false);
     if (requestedRefreshRateHz_ != 0 && clientRefreshRateHz_ != requestedRefreshRateHz_)
     {
-        LOGW("Display stayed at %uHz after requesting %uHz; reporting the active refresh",
-             clientRefreshRateHz_, requestedRefreshRateHz_);
+        // If the rate comes later, LogRefreshReached still writes when.
+        LOGW("Display refresh %uHz not reached after %lld ms; reporting the active %uHz",
+             requestedRefreshRateHz_, static_cast<long long>(waitedMs), clientRefreshRateHz_);
     }
 
     // NOW send ClientConnect — server will start sending video, and we're already listening
@@ -4585,6 +4600,7 @@ void XrApp::RunFrame()
                  clientRefreshRateHz_,
                  frameRefreshRateHz);
             clientRefreshRateHz_ = frameRefreshRateHz;
+            LogRefreshReached();
         }
     }
 
@@ -6678,6 +6694,7 @@ void XrApp::Shutdown()
         session_ = XR_NULL_HANDLE;
         refreshRequestSession_ = XR_NULL_HANDLE;
         requestedRefreshRateHz_ = 0;
+        refreshReachLogged_ = true;
     }
     if (instance_ != XR_NULL_HANDLE)
     {

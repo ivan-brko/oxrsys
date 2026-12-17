@@ -98,6 +98,7 @@ private:
     bool InitializeFoveation();
     bool InitializeDisplayRefreshRate(float preferredRefreshRateHz);
     bool RefreshCurrentDisplayRate(const char* context, bool logIfUnavailable = false);
+    void LogRefreshReached();
     void ApplyClientFoveationPreset(protocol::ClientFoveationPreset preset);
     void ShutdownFoveation();
     void ShutdownPassthrough();
@@ -371,6 +372,7 @@ private:
     uint32_t requestedRefreshRateHz_ = 0; // 0 = no refresh change requested
     std::chrono::steady_clock::time_point refreshRequestTime_;
     XrSession refreshRequestSession_ = XR_NULL_HANDLE; // the session that requestedRefreshRateHz_ belongs to
+    bool refreshReachLogged_ = true; // the line on how long the requested rate took to come is written
     // Set when the sockets are ready and only ClientConnect is missing. RunFrame() sends it once
     // the requested display refresh is active, because the server keeps that rate for the session.
     std::atomic<bool> clientConnectPending_{false};

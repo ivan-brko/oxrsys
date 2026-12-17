@@ -17,8 +17,8 @@ class Rates(client.ClientTest):
     def steps(self, program, order, **options):
         client.PROGRAM = os.environ[program]
         out = self.client(order, **{"refreshes": 600, "rates": 1, "drop_at": 300, **options})
-        return re.findall(r"asks for .*|ClientConnect.*refresh=\d+Hz|Active display refresh.*|Frame timing display.*",
-                          out.log)
+        return re.findall(r"asks for .*|ClientConnect.*refresh=\d+Hz|Active display refresh.*|Frame timing display.*"
+                          r"|Display refresh \d+Hz (?:reached|not reached).*", out.log)
 
     def test_lab_builds_start_at_90_hz(self):
         normal = self.steps("FAKE_NORMAL", None)
@@ -45,6 +45,29 @@ class Rates(client.ClientTest):
                                ("FAKE_MOTION", motion_order())):
             steps = self.steps(program, order, **options)
             reported[program] = [line[-4:] for line in steps if line.startswith("ClientConnect")]
+        self.assertEqual(reported, {"FAKE_NORMAL": ["72Hz"], "FAKE_PLAIN": ["90Hz"], "FAKE_MOTION": ["90Hz"]})
+
+    def test_slow_switch_with_the_mac_at_once(self):
+        # The display needs 1.2 s for a switch and the Mac is there at once. The normal client waits at most 0.5 s and
+        # reports 72 Hz; the lab builds wait at most 2 s and report 90 Hz. Every build writes how long the switch took.
+        options = {"refreshes": 400, "drop_at": 0, "real_time": 1, "mac_from_ms": 0, "rate_after_ms": 1200}
+        reported = {}
+        for program, order in (("FAKE_NORMAL", None), ("FAKE_PLAIN", client.order_text()),
+                               ("FAKE_MOTION", motion_order())):
+            steps = self.steps(program, order, **options)
+            print("\n".join(steps))
+            reported[program] = [line[-4:] for line in steps if line.startswith("ClientConnect")]
+            took = [int(ms) for ms in re.findall(r"Display refresh 90Hz reached (\d+) ms after the request", "\n".join(steps))]
+            self.assertEqual(len(took), 1, program)
+            self.assertGreaterEqual(took[0], 1200, program)
+            self.assertLess(took[0], 1500, program)
+            missed = re.findall(r"Display refresh 90Hz not reached after (\d+) ms", "\n".join(steps))
+            if program == "FAKE_NORMAL":
+                self.assertEqual(len(missed), 1)
+                self.assertGreaterEqual(int(missed[0]), 500)
+                self.assertLess(int(missed[0]), 700)
+            else:
+                self.assertEqual(missed, [], program)
         self.assertEqual(reported, {"FAKE_NORMAL": ["72Hz"], "FAKE_PLAIN": ["90Hz"], "FAKE_MOTION": ["90Hz"]})
 
 
