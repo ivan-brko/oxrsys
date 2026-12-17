@@ -10,6 +10,9 @@
 #include <cstring>
 #include <media/NdkMediaFormat.h>
 #include <Protocol.h>
+#if OXRSYS_LAB
+#include "LabRun.h"
+#endif
 
 #define LOG_TAG "OXRSys-Decoder"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -257,6 +260,9 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
 {
     if (codec_ == nullptr)
     {
+#if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::NoDecoder);
+#endif
         return false;
     }
 
@@ -264,6 +270,9 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (bufferIndex < 0)
     {
+#if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);
+#endif
         return false;  // No buffer available, try again next frame
     }
 
@@ -273,6 +282,9 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     {
         LOGE("Input buffer too small: %zu < %zu", bufferSize, size);
         AMediaCodec_queueInputBuffer(codec_, bufferIndex, 0, 0, presentationTimeUs, 0);
+#if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::BufferTooSmall);
+#endif
         return false;
     }
 
@@ -283,9 +295,15 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);
+#if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::QueueRefused);
+#endif
         return false;
     }
     RememberSubmittedFrame(presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend);
+#if OXRSYS_LAB
+    lab::Records().PieceSubmitted(submitTimeNs);
+#endif
     return true;
 }
 
@@ -322,6 +340,9 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
             break;  // No more output buffers available
         }
 
+#if OXRSYS_LAB
+        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());
+#endif
         // Release to surface (render = true) so AImageReader receives the frame
         AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);
         releasedCount++;

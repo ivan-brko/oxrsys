@@ -120,3 +120,21 @@ target_compile_definitions(oxrsys_android PRIVATE
     OXRSYS_ANDROID_STABLE_RELEASE=$<IF:$<BOOL:${OXRSYS_ANDROID_STABLE_RELEASE}>,1,0>
     OXRSYS_ANDROID_BUILD_PROFILE_LABEL="${OXRSYS_ANDROID_BUILD_PROFILE_LABEL}"
 )
+
+# ─── Lab build: time stamps and records for measuring ───────────────────────
+if(OXRSYS_LAB)
+    set(OXRSYS_LAB_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/lab")
+    add_custom_target(oxrsys_lab_commit
+        COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUTPUT=${OXRSYS_LAB_GENERATED_DIR}/LabCommit.h -P ${CMAKE_CURRENT_SOURCE_DIR}/LabCommit.cmake
+        BYPRODUCTS ${OXRSYS_LAB_GENERATED_DIR}/LabCommit.h
+    )
+    add_dependencies(oxrsys_android oxrsys_lab_commit)
+    target_sources(oxrsys_android PRIVATE LabOrder.cpp LabRecorder.cpp LabRun.cpp)
+    target_include_directories(oxrsys_android PRIVATE ${OXRSYS_LAB_GENERATED_DIR})
+    target_compile_definitions(oxrsys_android PRIVATE
+        OXRSYS_LAB=1
+        OXRSYS_ANDROID_APP_ID="${OXRSYS_ANDROID_APP_ID}"
+        XR_USE_TIMESPEC
+    )
+endif()

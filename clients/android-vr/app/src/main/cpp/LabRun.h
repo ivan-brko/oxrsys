@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+// One lab run: from the order file to the closed record files. Without an accepted order nothing here has any effect and
+// the app behaves like a normal OXRSys app. Design: VRL-4, sections 2 and 5.3; order.md of the lab contracts.
+
+#pragma once
+
+#include "LabRecorder.h"
+
+#include <lab/lab_motion.h>
+#include <atomic>
+#include <cstdint>
+
+namespace lab
+{
+
+PoseF Record(const Pose& pose);
+
+// OpenXR's view state flags: position and orientation valid, and also tracked.
+inline constexpr uint32_t kValid = 3;
+inline constexpr uint32_t kFullyTracked = 15;
+
+// More than 5 cm or 10 degrees.
+bool HasMoved(const Pose& from, const Pose& to);
+
+// Finds PathStart and MeasureStart as order.md says. Times are predicted display times.
+class StartClock
+{
+public:
+    void SetWarmup(int64_t warmupS) { warmupS_ = warmupS; }
+    // With the path on the headset lies still. Without it someone may wear the headset and move.
+    void SetMustLieStill(bool mustLieStill) { mustLieStill_ = mustLieStill; }
+    // Once per refresh, with the real headset and OpenXR's view state flags. Steady means for 10 s in every refresh:
+    // valid, or fully tracked and not moved if the headset must lie still.
+    void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
+    void OnPictureShown() { pictureShown_ = true; }
+
+    int64_t PathStartNs() const { return pathStartNs_; }       // 0: not yet
+    int64_t MeasureStartNs() const { return measureStartNs_; } // 0: not yet
+
+private:
+    int64_t warmupS_ = 0;
+    bool mustLieStill_ = false;
+    bool pictureShown_ = false;
+    bool steady_ = false;
+    int64_t steadySinceNs_ = 0;
+    Pose steadyHead_;
+    int64_t pathStartNs_ = 0;
+    int64_t measureStartNs_ = 0;
+};
+
+class Run
+{
+public:
+    // At process start, before anything is drawn. filesFolder is ANativeActivity.externalDataPath.
+    void TakeOrder(const char* filesFolder);
+    bool IsActive() const { return active_; }
+    // When the room space is known and before the network starts: writes the file headers.
+    void Begin(RoomSpace roomSpace);
+
+    // Main loop, in every pass. True when the app must end. The end time counts sleep too.
+    bool MustEnd();
+    // The first reason counts. Any thread.
+    void RequestEnd(ExitReason reason);
+    // As soon as the main loop has ended, before the network stops: its time is the end of the run.
+    void RecordExit(ExitReason reasonIfNone);
+    // After the network has stopped: writes what is left and closes the files.
+    void Finish() { recorder_.Finish(); }
+
+    // Render thread, after xrLocateViews. Flags 0 if it failed.
+    void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
+    // Render thread, in a refresh that OpenXR does not want drawn. Nothing is located there, so it is not steady.
+    void OnRefreshNotDrawn(int64_t displayNs) { AdvanceStartClock(displayNs, 0, {}); }
+    void OnPictureShown() { startClock_.OnPictureShown(); }
+    int64_t MeasureStartNs() const { return startClock_.MeasureStartNs(); } // 0: not yet
+
+    Recorder& Records() { return recorder_; }
+
+private:
+    void AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
+
+    bool active_ = false;
+    QuestFileHeader header_;
+    int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
+    std::atomic<ExitReason> endReason_{ExitReason::Unknown};
+    StartClock startClock_;
+    Recorder recorder_;
+};
+
+// The run of this process.
+Run& TheRun();
+inline Recorder& Records() { return TheRun().Records(); }
+
+} // namespace lab

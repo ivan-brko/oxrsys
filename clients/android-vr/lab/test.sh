@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# All tests that need no headset. Opens no port, uses no network, no Gradle and no adb.
+# Usage: OPENXR_SRC=<checkout of OpenXR-SDK release-1.1.57> lab/test.sh
+# lab/tests/mutations.py shows that these tests can fail.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+echo "== Contracts unchanged"
+(cd "$REPO_DIR/common/lab" && shasum -a 256 -c headers.sha256)
+
+echo "== Parts"
+for sanitizer in address,undefined thread; do
+  "$LAB_DIR/tests/build-parts.sh" "$OUT/lab_test" -fsanitize=$sanitizer
+  "$OUT/lab_test"
+done
+
+echo "== The whole client with records"
+"$LAB_DIR/tests/build-host.sh" "$OUT/records" -DOXRSYS_LAB=1
+FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_records.py"
+
+"$LAB_DIR/test-build.sh"
+echo "All tests passed"
