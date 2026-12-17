@@ -58,6 +58,40 @@ int64_t SteadyClockNowNs()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#if OXRSYS_LAB
+// In a lab run the client says once per decoder which component, keys and buffers are really used, so that one headset
+// run with the app's log tells it. Output only, nothing changes. Without an order a lab build logs as the normal app.
+bool LabLogs() { return lab::TheRun().IsActive(); }
+
+void LabLogFormat(const char* what, AMediaFormat* format)
+{
+    if (!LabLogs())
+    {
+        return;
+    }
+    const char* text = format != nullptr ? AMediaFormat_toString(format) : nullptr;
+    LOGI("LAB decoder %s: %s", what, text != nullptr ? text : "(none)");
+}
+
+void LabLogComponent(AMediaCodec* codec, const char* how)
+{
+    if (!LabLogs())
+    {
+        return;
+    }
+    char* name = nullptr;
+    if (AMediaCodec_getName(codec, &name) == AMEDIA_OK && name != nullptr)
+    {
+        LOGI("LAB decoder component: %s (%s)", name, how);
+        AMediaCodec_releaseName(codec, name);
+    }
+    else
+    {
+        LOGI("LAB decoder component: unknown (%s)", how);
+    }
+}
+#endif
+
 } // namespace
 
 VideoDecoder::~VideoDecoder()
@@ -130,6 +164,13 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     }
 
     LOGI("AImageReader created: %ux%u, format=YUV_420_888", newMaxWidth, newMaxHeight);
+#if OXRSYS_LAB
+    if (LabLogs())
+    {
+        LOGI("LAB decoder image reader: %ux%u format=0x%x maxImages=3 usage=default", newMaxWidth, newMaxHeight,
+             static_cast<unsigned>(AIMAGE_FORMAT_YUV_420_888));
+    }
+#endif
 
     // Create decoder for the selected stream codec in local handles before committing.
     newCodec = AMediaCodec_createDecoderByType(mimeType);
@@ -139,6 +180,9 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         cleanupLocal();
         return false;
     }
+#if OXRSYS_LAB
+    LabLogComponent(newCodec, "createDecoderByType");
+#endif
 
     // Configure decoder
     AMediaFormat* format = AMediaFormat_new();
@@ -181,6 +225,9 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     // Configure with the AImageReader's surface as output
     media_status_t status = AMediaCodec_configure(
         newCodec, format, newOutputWindow, nullptr, 0);
+#if OXRSYS_LAB
+    LabLogFormat("format asked", format);
+#endif
     AMediaFormat_delete(format);
 
     if (status != AMEDIA_OK)
@@ -197,6 +244,22 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         cleanupLocal();
         return false;
     }
+#if OXRSYS_LAB
+    // What the component took from the format: keys it does not know are usually left out here.
+    AMediaFormat* labInput = AMediaCodec_getInputFormat(newCodec);
+    LabLogFormat("input format", labInput);
+    if (labInput != nullptr)
+    {
+        AMediaFormat_delete(labInput);
+    }
+    AMediaFormat* labOutput = AMediaCodec_getOutputFormat(newCodec);
+    LabLogFormat("output format at start", labOutput);
+    if (labOutput != nullptr)
+    {
+        AMediaFormat_delete(labOutput);
+    }
+    labBufferLogged_.store(false);
+#endif
 
     // Only tear down any active decoder after the replacement is configured and started.
     Shutdown();
@@ -325,6 +388,12 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
             {
                 const char* fmtStr = AMediaFormat_toString(fmt);
                 LOGI("Output format changed: %s", fmtStr ? fmtStr : "(null)");
+#if OXRSYS_LAB
+                if (LabLogs())
+                {
+                    LOGI("LAB decoder output format: %s", fmtStr ? fmtStr : "(null)");
+                }
+#endif
                 AMediaFormat_delete(fmt);
             }
             continue;
@@ -442,6 +511,14 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
              (long long)(timestampNs / 1000));
     }
 
+#if OXRSYS_LAB
+    if (LabLogs() && !labBufferLogged_.exchange(true))
+    {
+        LOGI("LAB decoder first buffer: %ux%u format=0x%x stride=%u layers=%u usage=0x%llx crop=[%d,%d - %d,%d]",
+             desc.width, desc.height, desc.format, desc.stride, desc.layers, (unsigned long long)desc.usage,
+             cropRect.left, cropRect.top, cropRect.right, cropRect.bottom);
+    }
+#endif
     outFrame->hardwareBuffer = hwBuffer;
     outFrame->presentationTimeUs = timestampNs / 1000;  // ns → us
     outFrame->bufferWidth = desc.width;
