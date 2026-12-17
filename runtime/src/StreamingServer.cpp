@@ -1715,7 +1715,7 @@ void StreamingServer::EncodeThread()
 
         if (const uint64_t requestedGeneration = encoderRenewRequest_.TakeAny())
         {
-            RenewEncoder(requestedGeneration, currentRefreshHz);
+            RenewEncoder(requestedGeneration);
         }
 
         if (frame.alphaBlend)
@@ -3967,7 +3967,7 @@ void StreamingServer::ClearVideoSendQueue()
     videoSendNewerFrameQueued_.store(false);
 }
 
-void StreamingServer::RenewEncoder(uint64_t requestedGeneration, uint32_t refreshHz)
+void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
 {
     // The watchdog of the current encoder found most of its frames of the last 2 s well above its early
     // callback time (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
@@ -4014,19 +4014,11 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration, uint32_t refres
         return;
     }
 
-    const StreamLayoutState layoutState = GetStreamLayoutState();
+    // The same session as the current one: its size, foveation, codec, 10-bit, packed alpha, current bitrate and
+    // the config it was made with, not a config reloaded since.
     auto renewed = std::make_shared<VideoEncoder>();
-    const bool useFoveatedEncoding =
-        layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
-    VideoEncoder::FoveationSettings foveationSettings =
-        BuildEncoderFoveationSettings(useFoveatedEncoding, layoutState.foveation.layout);
-    foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
-    renewed->SetFoveationSettings(foveationSettings);
-    renewed->SetTenBitEncoding(tenBitEncodingRequested_.load());
-    renewed->SetPackedAlpha(current->UsesPackedAlpha());
     const auto started = Clock::now();
-    if (!renewed->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, refreshHz,
-                             currentBitrateMbps_.load(), graphicsContext_, current->GetCodec()))
+    if (!renewed->InitializeFrom(current->GetSessionSettings(), graphicsContext_))
     {
         spdlog::warn("StreamingServer: encoder renewal failed: the new encoder did not initialize; keeping the old one");
         current->RearmStallWatchdog();

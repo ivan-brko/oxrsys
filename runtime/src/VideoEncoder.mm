@@ -1168,7 +1168,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         slots_[i].inUse = false;
     }
 
-    const ConfigValues initialConfig = Config::Get().GetValues();
+    const ConfigValues initialConfig = pinnedConfig_.has_value() ? *pinnedConfig_ : Config::Get().GetValues();
+    sessionConfig_ = initialConfig;
 
     // Which process encodes this codec, and why. Decided from what VideoToolbox
     // will actually grant this process — not from its architecture — so the
@@ -1554,7 +1555,7 @@ void* VideoEncoder::ConvertToVideoRange(void* bgraPixelBuffer)
 
 bool VideoEncoder::TryStartHelper()
 {
-    const ConfigValues config = Config::Get().GetValues();
+    const ConfigValues& config = sessionConfig_;
 
     // Resolve the helper binary: explicit config, then environment override,
     // then a sibling of the runtime dylib.
@@ -2941,6 +2942,33 @@ void VideoEncoder::RecordOverlayGpuTime(uint32_t overlaysDrawn, double gpuMs)
     overlayGpuMsWithout_.clear();
     overlayLayerDraws_ = 0;
     overlayStatsLogged_ = now;
+}
+
+VideoEncoder::SessionSettings VideoEncoder::GetSessionSettings() const
+{
+    SessionSettings settings;
+    settings.width = width_;
+    settings.height = height_;
+    settings.fps = fps_;
+    settings.bitrateMbps = bitrateMbps_;
+    settings.codec = codec_;
+    settings.foveation = foveationSettings_;
+    settings.tenBit = tenBit_;
+    settings.packedAlpha = packedAlpha_;
+    settings.forceSoftwareForTesting = forceSoftwareForTesting_;
+    settings.config = sessionConfig_;
+    return settings;
+}
+
+bool VideoEncoder::InitializeFrom(const SessionSettings& settings, const GraphicsContext& graphicsContext)
+{
+    foveationSettings_ = settings.foveation;
+    tenBit_ = settings.tenBit;
+    packedAlpha_ = settings.packedAlpha;
+    forceSoftwareForTesting_ = settings.forceSoftwareForTesting;
+    pinnedConfig_ = settings.config;
+    return Initialize(settings.width, settings.height, settings.fps, settings.bitrateMbps, graphicsContext,
+                      settings.codec);
 }
 
 bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)

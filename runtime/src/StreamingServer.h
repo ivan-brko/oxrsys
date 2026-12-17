@@ -464,7 +464,7 @@ private:
     void ControlThread();
     void EncodeThread();
     // encoder_realtime = "unset": replaces the encoder whose stall watchdog tripped (encode thread only).
-    void RenewEncoder(uint64_t requestedGeneration, uint32_t refreshHz);
+    void RenewEncoder(uint64_t requestedGeneration);
     void VideoSendThread();
     void TcpControlThread();
     void TcpVideoThread();
