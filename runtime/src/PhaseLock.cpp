@@ -31,6 +31,19 @@ const char* StateName(State state)
     case State::Acquiring: return "acquiring";
     case State::Locked: return "locked";
     case State::PeriodMismatch: return "period_mismatch";
+    case State::GaveUp: return "gave_up";
+    }
+    return "unknown";
+}
+
+const char* GiveUpReasonName(GiveUpReason reason)
+{
+    switch (reason)
+    {
+    case GiveUpReason::None: return "-";
+    case GiveUpReason::NoLock: return "no_lock";
+    case GiveUpReason::Slide: return "slide";
+    case GiveUpReason::Budget: return "budget";
     }
     return "unknown";
 }
@@ -61,6 +74,86 @@ Controller::Controller(Settings settings) : settings_(settings)
     repeats_.assign(settings_.repeatWindow, 0);
     pending_.reserve(64);
     draining_.reserve(64);
+    settings_.retryAfterNs = std::max<int64_t>(settings_.retryAfterNs, 0);
+    settings_.maxRetryAfterNs = std::max(settings_.maxRetryAfterNs, settings_.retryAfterNs);
+    retryWaitNs_ = settings_.retryAfterNs;
+}
+
+void Controller::ResetGuard()
+{
+    anchorNs_ = 0;
+    anchorOffsetNs_ = 0;
+    unlockedSinceValid_ = false;
+    lockedSinceNs_ = 0;
+}
+
+void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
+{
+    ++giveUps_;
+    ++stats_.gaveUp;
+    lastGiveUp_ = reason;
+    gaveUpUntilNs_ = std::max<int64_t>(frameNs + retryWaitNs_, 1);
+    retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
+    unlockedSinceValid_ = false;
+    lockedSinceNs_ = 0;
+    state_ = State::GaveUp;
+}
+
+bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked)
+{
+    if (anchorNs_ == 0)
+    {
+        anchorNs_ = frameNs;
+        anchorOffsetNs_ = offsetNs_;
+    }
+    const double budget = settings_.budgetPeriods * static_cast<double>(periodNs) +
+                          settings_.budgetPpm * 1e-6 * static_cast<double>(frameNs - anchorNs_);
+    if (static_cast<double>(std::llabs(nextOffsetNs - anchorOffsetNs_)) > budget)
+    {
+        GiveUp(GiveUpReason::Budget, frameNs);
+        return true;
+    }
+    // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" (a
+    // median that crosses lockedNs back and forth) do not count.
+    if (!unlockedSinceValid_)
+    {
+        unlockedSinceValid_ = true;
+        unlockedSinceOffsetNs_ = offsetNs_;
+    }
+    if (locked)
+    {
+        lockedSinceNs_ = lockedSinceNs_ == 0 ? frameNs : lockedSinceNs_;
+        if (frameNs - lockedSinceNs_ >= settings_.trustAfterNs)
+        {
+            retryWaitNs_ = settings_.retryAfterNs;
+        }
+        for (const auto& [windowNs, limitNs] : {std::pair{settings_.fastSlideWindowNs, settings_.fastSlideLimitNs},
+                                                std::pair{settings_.slideWindowNs, settings_.slideLimitNs}})
+        {
+            int64_t thenNs = 0;
+            if (frameNs - lockedSinceNs_ >= windowNs && OffsetAt(frameNs - windowNs, &thenNs) &&
+                std::llabs(nextOffsetNs - thenNs) > limitNs)
+            {
+                GiveUp(GiveUpReason::Slide, frameNs);
+                return true;
+            }
+        }
+        if (frameNs - lockedSinceNs_ >= settings_.fastSlideWindowNs)
+        {
+            unlockedSinceOffsetNs_ = nextOffsetNs; // an established lock
+        }
+    }
+    else
+    {
+        lockedSinceNs_ = 0;
+    }
+    if (static_cast<double>(std::llabs(nextOffsetNs - unlockedSinceOffsetNs_)) >
+        settings_.noLockPeriods * static_cast<double>(periodNs))
+    {
+        GiveUp(GiveUpReason::NoLock, frameNs);
+        return true;
+    }
+    return false;
 }
 
 void Controller::Push(const Report& report)
@@ -193,6 +286,10 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
         lastMismatchNs_ = 0;
+        // Another headset: a fresh start, also after a give-up.
+        ResetGuard();
+        gaveUpUntilNs_ = 0;
+        retryWaitNs_ = settings_.retryAfterNs;
     }
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -205,6 +302,21 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         Use(report, frameNs, periodNs);
     }
     draining_.clear();
+
+    if (gaveUpUntilNs_ != 0)
+    {
+        if (frameNs < gaveUpUntilNs_)
+        {
+            state_ = State::GaveUp;
+            return 0;
+        }
+        // Try again, with reports from now on only.
+        gaveUpUntilNs_ = 0;
+        phases_.clear();
+        phaseNext_ = 0;
+        repeatCount_ = 0;
+        std::fill(repeats_.begin(), repeats_.end(), 0);
+    }
 
     const bool mismatch = lastMismatchNs_ != 0 && lastMismatchNs_ >= newestArrivalNs_;
     if (newestArrivalNs_ == 0 || frameNs - newestArrivalNs_ > settings_.forgetNs)
@@ -237,8 +349,13 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 
     const int64_t step = std::clamp<int64_t>(std::llround(settings_.gain * static_cast<double>(errorNs)),
                                              -settings_.maxStepNs, settings_.maxStepNs);
+    const bool locked = std::llabs(errorNs) < settings_.lockedNs;
+    if (Guard(frameNs, periodNs, offsetNs_ + step, locked))
+    {
+        return 0;
+    }
     offsetNs_ += step;
-    state_ = std::llabs(errorNs) < settings_.lockedNs ? State::Locked : State::Acquiring;
+    state_ = locked ? State::Locked : State::Acquiring;
 
     const double errorMs = Ms(errorNs);
     stats_.errorMinMs = statsErrorSeen_ ? std::min(stats_.errorMinMs, errorMs) : errorMs;
@@ -266,7 +383,8 @@ void Controller::ResetGrid()
     repeatCount_ = 0;
     std::fill(repeats_.begin(), repeats_.end(), 0);
     lastMismatchNs_ = 0;
-    state_ = State::NoData;
+    ResetGuard(); // a give-up stays: the reseed does not come from the headset
+    state_ = gaveUpUntilNs_ != 0 ? State::GaveUp : State::NoData;
 }
 
 Stats Controller::TakeStats()
@@ -275,6 +393,8 @@ Stats Controller::TakeStats()
     out.state = state_;
     out.targetMs = Ms(targetNs_);
     out.offsetMs = Ms(offsetNs_);
+    out.lastGiveUp = lastGiveUp_;
+    out.retryAtNs = gaveUpUntilNs_;
     stats_ = {};
     statsErrorSeen_ = false;
     return out;

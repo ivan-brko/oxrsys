@@ -555,14 +555,26 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
         {
             spdlog::info("OXRSys: phase_sync state={} error={}ms (min {} max {}) target={:.2f}ms "
                          "moved={:+.3f}ms offset={:+.3f}ms reports={} used={} unmatched={} "
-                         "period_mismatch={} invalid={} repeated={}/{} late={}",
+                         "period_mismatch={} invalid={} repeated={}/{} late={}{}",
                          oxrsys::phase_lock::StateName(stats.state),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMs) : std::string("-"),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMinMs) : std::string("-"),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMaxMs) : std::string("-"),
                          stats.targetMs, stats.movedMs, stats.offsetMs, stats.reports, stats.used,
                          stats.unmatched, stats.periodMismatches, stats.invalid,
-                         stats.repeatedRefreshes, stats.refreshes, stats.lateReports);
+                         stats.repeatedRefreshes, stats.refreshes, stats.lateReports,
+                         stats.state == oxrsys::phase_lock::State::GaveUp || stats.gaveUp > 0
+                             ? fmt::format(" gave_up={} reason={} retry_in={:.0f}s", stats.gaveUp,
+                                           oxrsys::phase_lock::GiveUpReasonName(stats.lastGiveUp),
+                                           stats.retryAtNs > nowNs ? (stats.retryAtNs - nowNs) / 1e9 : 0.0)
+                             : std::string());
+            if (stats.gaveUp > 0)
+            {
+                spdlog::warn("OXRSys: phase_sync gave up ({}): the headset's reports did not follow the grid's moves; "
+                             "the grid is held, next try in {:.0f} s",
+                             oxrsys::phase_lock::GiveUpReasonName(stats.lastGiveUp),
+                             stats.retryAtNs > nowNs ? (stats.retryAtNs - nowNs) / 1e9 : 0.0);
+            }
         }
     }
 }

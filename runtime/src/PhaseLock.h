@@ -16,6 +16,18 @@
 // by more than that, and only while the error is not yet corrected; locked, the average period equals the headset's.
 // Without fresh reports the grid is not moved at all: the pacing is the plain 90 Hz grid of before. Reports with
 // another display period than the Mac's are not used.
+//
+// Reports that do not follow the grid (a stuck stamp, a buggy or hostile peer, a pipeline not paced by the Mac's frame
+// start) would otherwise move it without end. So the lock gives up, holds the grid where it is (the plain grid from
+// then on) and logs why, when:
+//   no_lock  it moved more than 3/4 of a period since it was last locked for 2 s: reaching any phase needs at most half;
+//   slide    locked, it still moved more than 3 ms in 2 s or 5 ms in 10 s. Simulated real headsets (150 ppm, a long
+//            decoder tail, 20 % of the reports lost) moved at most 1.7 and 2.9 ms; a stuck stamp near the target 5.5 and 25;
+//   budget   the move since the anchor (grid seeded, new connection) would exceed one period + 200 ppm of the time since.
+// It tries again after 30 s, then after 60, 120, up to 300 s, and back to 30 s once it has been locked for 60 s.
+// The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
+// stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
+// (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
 
 #pragma once
 
@@ -48,6 +60,17 @@ struct Settings
     double lowerRepeatShare = 0.01;  // fewer: target down by one step
     uint32_t freezeRefreshes = 10;   // a longer gap is a freeze or a slow app, not a matter of phase
     int64_t adaptEveryNs = 5'000'000'000;
+    // Giving up (see above).
+    double noLockPeriods = 0.75;             // moved this many periods since last locked
+    int64_t slideWindowNs = 10'000'000'000;  // locked this long, but moved more than slideLimitNs in that time
+    int64_t slideLimitNs = 5'000'000;
+    int64_t fastSlideWindowNs = 2'000'000'000; // the same over a shorter time
+    int64_t fastSlideLimitNs = 3'000'000;
+    double budgetPeriods = 1.0;              // |moves since the anchor| <= budgetPeriods x period + budgetPpm x elapsed
+    double budgetPpm = 200.0;
+    int64_t retryAfterNs = 30'000'000'000;   // first wait after giving up; doubles up to maxRetryAfterNs
+    int64_t maxRetryAfterNs = 300'000'000'000;
+    int64_t trustAfterNs = 60'000'000'000;   // locked this long: the wait is back to retryAfterNs
 };
 
 struct Report
@@ -65,7 +88,18 @@ enum class State
     Acquiring,      // moving towards the target
     Locked,         // within lockedNs of the target
     PeriodMismatch, // the newest reports have another display period than the Mac's grid
+    GaveUp,         // the reports did not follow the moves: the grid is held until the retry
 };
+
+enum class GiveUpReason
+{
+    None,
+    NoLock,
+    Slide,
+    Budget,
+};
+
+const char* GiveUpReasonName(GiveUpReason reason);
 
 const char* StateName(State state);
 
@@ -88,6 +122,9 @@ struct Stats
     double targetMs = 0.0;
     double movedMs = 0.0;          // sum of the moves (positive = frames later)
     double offsetMs = 0.0;         // all moves since the grid was seeded
+    uint32_t gaveUp = 0;           // times the lock gave up
+    GiveUpReason lastGiveUp = GiveUpReason::None; // the reason of the latest give-up, ever
+    int64_t retryAtNs = 0;         // GaveUp: frame time of the next try (the caller's clock)
 };
 
 // Wraps x into [-period/2, period/2).
@@ -116,6 +153,8 @@ public:
     Stats TakeStats();
     State CurrentState() const { return state_; }
     int64_t TargetNs() const { return targetNs_; }
+    int64_t OffsetNs() const { return offsetNs_; }
+    uint32_t GiveUps() const { return giveUps_; }
 
 private:
     struct HistoryEntry
@@ -132,6 +171,10 @@ private:
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
     void Use(const Report& report, int64_t nowNs, int64_t periodNs);
     void AdaptTarget(int64_t nowNs);
+    // Returns true when the step must not be made (and the lock gave up).
+    bool Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked);
+    void GiveUp(GiveUpReason reason, int64_t frameNs);
+    void ResetGuard();
 
     Settings settings_;
 
@@ -142,7 +185,7 @@ private:
     std::vector<Report> draining_;    // pacing thread
 
     // Pacing thread from here on.
-    static constexpr size_t kHistory = 1024; // 11 s at 90 Hz
+    static constexpr size_t kHistory = 2048; // 23 s at 90 Hz, 17 s at 120 Hz: more than the slide window
     std::array<HistoryEntry, kHistory> history_ = {};
     size_t historyCount_ = 0;
     size_t historyNext_ = 0;
@@ -158,6 +201,16 @@ private:
     int64_t targetNs_ = 0;
     int64_t lastMismatchNs_ = 0;
     State state_ = State::NoData;
+    // Guard (pacing thread).
+    int64_t anchorNs_ = 0;           // 0: set at the next move
+    int64_t anchorOffsetNs_ = 0;
+    bool unlockedSinceValid_ = false;
+    int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
+    int64_t lockedSinceNs_ = 0;      // 0: not locked
+    int64_t gaveUpUntilNs_ = 0;      // 0: not given up
+    int64_t retryWaitNs_ = 0;
+    uint32_t giveUps_ = 0;
+    GiveUpReason lastGiveUp_ = GiveUpReason::None;
     Stats stats_;
     bool statsErrorSeen_ = false;
 };

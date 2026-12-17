@@ -14,6 +14,7 @@
 #include <vector>
 
 using oxrsys::phase_lock::Controller;
+using oxrsys::phase_lock::GiveUpReason;
 using oxrsys::phase_lock::Report;
 using oxrsys::phase_lock::Settings;
 using oxrsys::phase_lock::State;
@@ -43,6 +44,7 @@ struct Scenario
     double resetGridAt = -1.0;       // a hitch: the grid is seeded anew
     int64_t firstQuestWake = 3'700'000;
     uint32_t seed = 1;
+    int64_t stuckReportNs = -1;      // >= 0: every report says this, whatever the grid does (a stuck stamp)
 };
 
 struct Result
@@ -57,6 +59,7 @@ struct Result
     int64_t refreshesSince = 0;           // after the settle time
     int64_t repeatsSince = 0;
     std::vector<State> states;
+    std::vector<int64_t> offsets;         // the controller's offset after each frame
     Controller* controller = nullptr;
 };
 
@@ -164,6 +167,10 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
                     // The headset measures on its own clock: the drift changes 11 ms by 0.4 us, kept for honesty.
                     report.decodedBeforeWakeNs = static_cast<int64_t>(
                         std::llround(static_cast<double>(wake - shown.decodedAt) / (1.0 + s.driftPpm * 1e-6)));
+                    if (s.stuckReportNs >= 0)
+                    {
+                        report.decodedBeforeWakeNs = s.stuckReportNs;
+                    }
                     report.displayPeriodNs = s.questPeriod;
                     report.refreshes = refreshes;
                     reports.push_back({acquire + s.reportDelayNs, report});
@@ -188,6 +195,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         r.steps.push_back(step);
         r.frameTimes.push_back(deadline);
         r.states.push_back(controller.CurrentState());
+        r.offsets.push_back(controller.OffsetNs());
 
         // The picture of this frame: submitted 2 ms after the start, decoded after the pipeline.
         double delay = static_cast<double>(s.pipelineNs) + jitter(rng);
@@ -276,6 +284,7 @@ TEST_CASE("Phase lock locks onto a headset that drifts by +40 ppm", "[phase-lock
             REQUIRE(std::llabs(step) <= 100'000);
         }
         CHECK(r.states.back() == State::Locked);
+        CHECK(controller.GiveUps() == 0);
     }
 }
 
@@ -293,6 +302,7 @@ TEST_CASE("Phase lock follows a drift of -40 ppm and a faster headset clock too"
         CHECK(Median(After(r, settled, r.decodedBeforeWake)) < 2.1e6);
         CHECK(static_cast<double>(r.repeatsSince) < 0.01 * static_cast<double>(r.refreshesSince));
         CHECK(std::fabs(PhaseSlipNs(r, settled, kPeriod * (1.0 + ppm * 1e-6))) < 1.0e6);
+        CHECK(controller.GiveUps() == 0);
     }
 }
 
@@ -309,6 +319,7 @@ TEST_CASE("Phase lock from every starting phase", "[phase-lock]")
         // Locked within 10 s from any phase: at most 0.1 ms per frame is 9 ms per second.
         CHECK(Median(After(r, 10'000'000'000, r.decodedBeforeWake)) > 0.9e6);
         CHECK(Median(After(r, 10'000'000'000, r.decodedBeforeWake)) < 2.1e6);
+        CHECK(controller.GiveUps() == 0);
     }
 }
 
@@ -482,6 +493,101 @@ TEST_CASE("Phase lock waits for enough reports before the first move", "[phase-l
     CHECK(stats.errorMs < 4.6);
 }
 
+// A stuck stamp on the headset (or a peer that ignores the grid): the reports never answer the moves. The lock must give
+// up and keep the average frame rate, whatever the value. This is the review's probe 1, which ran away by up to 534 ms
+// in 60 s before.
+TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-lock]")
+{
+    struct Case
+    {
+        int64_t stuckNs;
+        GiveUpReason reason;
+    };
+    // 6 and 3 ms: far from the target, so it never locks. 0.5 and 1.9 ms: the move history pulls the corrected error
+    // to a third of the distance, so it looks locked while it slides.
+    for (const Case c : {Case{6'000'000, GiveUpReason::NoLock}, Case{3'000'000, GiveUpReason::NoLock},
+                         Case{500'000, GiveUpReason::Slide}, Case{1'900'000, GiveUpReason::Slide}})
+    {
+        Scenario s;
+        s.stuckReportNs = c.stuckNs;
+        s.seconds = 600.0;
+        Controller controller;
+        const Result r = Simulate(s, controller);
+        auto stats = controller.TakeStats();
+        INFO("stuck at " << c.stuckNs << " ns, gave up " << controller.GiveUps() << " times, offset "
+                         << controller.OffsetNs() << " ns, last reason " << GiveUpReasonName(stats.lastGiveUp));
+        CHECK(controller.GiveUps() >= 3);
+        CHECK(stats.lastGiveUp == c.reason);
+        // The budget holds at every frame: |moves| <= one period + 200 ppm of the time.
+        for (size_t i = 0; i < r.offsets.size(); ++i)
+        {
+            const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(r.frameTimes[i]);
+            REQUIRE(std::fabs(static_cast<double>(r.offsets[i])) <= allowed + 100'000);
+        }
+        // In practice far less: retries after 30, 60, 120, 240 s, each at most 3/4 of a period (no_lock) or 3 ms in 2 s
+        // (slide). Over 600 s that is at most about 70 ppm, and it falls with every retry.
+        const double ppm = std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6;
+        CHECK(ppm < 80.0);
+        // Most of the time the grid is held.
+        size_t held = 0;
+        for (State state : r.states)
+        {
+            held += state == State::GaveUp ? 1 : 0;
+        }
+        CHECK(static_cast<double>(held) > 0.9 * static_cast<double>(r.states.size()));
+        // A new connection starts afresh.
+        controller.ForgetReports();
+        controller.OnFrame(r.frameTimes.back() + kPeriod, kPeriod);
+        CHECK(controller.CurrentState() != State::GaveUp);
+    }
+}
+
+TEST_CASE("Phase lock does not give up on a real headset with a long decoder tail", "[phase-lock]")
+{
+    // The noisiest real case of the README (sd 1 ms, 15 % of the pictures 3 ms later on average), with lost reports and
+    // the largest drift: the give-up rules must not trip (the hidden guard report runs 240 such runs).
+    for (uint32_t seed = 1; seed <= 6; ++seed)
+    {
+        for (double ppm : {150.0, -150.0})
+        {
+            Scenario s;
+            s.seed = seed;
+            s.driftPpm = ppm;
+            s.firstQuestWake = static_cast<int64_t>((seed * 2654435761u) % kPeriod);
+            s.jitterMs = 1.0;
+            s.tailShare = 0.15;
+            s.tailMeanMs = 3.0;
+            s.reportLoss = 0.2;
+            s.seconds = 180.0;
+            Controller controller;
+            Simulate(s, controller);
+            INFO("seed " << seed << " drift " << ppm);
+            CHECK(controller.GiveUps() == 0);
+        }
+    }
+}
+
+TEST_CASE("Phase lock keeps its budget against any reports", "[phase-lock]")
+{
+    // Reports chosen to push as hard as the step allows, alternating to dodge the give-up rules: the budget still holds.
+    Settings settings;
+    settings.noLockPeriods = 1e9; // rules off: only the budget is left
+    settings.slideLimitNs = 1'000'000'000'000;
+    settings.fastSlideLimitNs = 1'000'000'000'000;
+    Controller controller(settings);
+    int64_t t = 1'000'000'000;
+    for (int frame = 0; frame < 90 * 120; ++frame)
+    {
+        controller.Push({t - 4 * kPeriod > 0 ? t - 4 * kPeriod : 1, 5'000'000, kPeriod});
+        controller.OnFrame(t, kPeriod);
+        const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(t - 1'000'000'000);
+        REQUIRE(std::fabs(static_cast<double>(controller.OffsetNs())) <= allowed + 100'000);
+        t += kPeriod;
+    }
+    CHECK(controller.GiveUps() >= 1);
+    CHECK(controller.TakeStats().lastGiveUp == GiveUpReason::Budget);
+}
+
 // Not run by default: prints the figures of the README (phase_lock_tests "[phase-lock-report]").
 TEST_CASE("Phase lock figures for the README", "[.][phase-lock-report]")
 {
@@ -511,4 +617,60 @@ TEST_CASE("Phase lock figures for the README", "[.][phase-lock-report]")
                    static_cast<double>(controller.TargetNs()) / 1e6);
         }
     }
+}
+
+// Not run by default: what a stuck stamp costs, and whether a real headset ever trips the give-up rules
+// (phase_lock_tests "[phase-lock-guard-report]").
+TEST_CASE("Phase lock give-up figures for the README", "[.][phase-lock-guard-report]")
+{
+    for (int64_t stuck : {6'000'000LL, 3'000'000LL, 1'900'000LL, 500'000LL, -500'000LL})
+    {
+        Scenario s;
+        s.stuckReportNs = stuck;
+        s.seconds = 600.0;
+        Controller controller;
+        const Result r = Simulate(s, controller);
+        int64_t largest = 0;
+        for (int64_t offset : r.offsets)
+        {
+            largest = std::max(largest, std::llabs(offset));
+        }
+        const auto stats = controller.TakeStats();
+        printf("stuck at %+5.2f ms: gave up %u times (%s), moved %+6.2f ms in 600 s (%5.1f ppm), largest %5.2f ms\n",
+               static_cast<double>(stuck) / 1e6, controller.GiveUps(), GiveUpReasonName(stats.lastGiveUp),
+               static_cast<double>(controller.OffsetNs()) / 1e6,
+               std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6, static_cast<double>(largest) / 1e6);
+    }
+    int runs = 0, falseGiveUps = 0;
+    std::mt19937 rng(7);
+    for (uint32_t seed = 1; seed <= 40; ++seed)
+    {
+        for (double ppm : {40.0, -150.0, 150.0})
+        {
+            for (bool tail : {false, true})
+            {
+                Scenario s;
+                s.seed = seed;
+                s.driftPpm = ppm;
+                s.firstQuestWake = static_cast<int64_t>(rng() % kPeriod);
+                s.jitterMs = tail ? 1.0 : 0.5;
+                s.tailShare = tail ? 0.15 : 0.0;
+                s.tailMeanMs = tail ? 3.0 : 0.0;
+                s.reportLoss = tail ? 0.2 : 0.0;
+                s.seconds = 180.0;
+                Controller controller;
+                Simulate(s, controller);
+                ++runs;
+                falseGiveUps += controller.GiveUps() > 0 ? 1 : 0;
+                if (controller.GiveUps() > 0)
+                {
+                    printf("  gave up: seed %u drift %+.0f tail %d first wake %.2f ms: %u times, %s\n", seed, ppm, tail,
+                           static_cast<double>(s.firstQuestWake) / 1e6, controller.GiveUps(),
+                           GiveUpReasonName(controller.TakeStats().lastGiveUp));
+                }
+            }
+        }
+    }
+    printf("real headsets: %d of %d runs of 180 s gave up (40 seeds, random phases, drift 40/-150/+150 ppm, tail)\n",
+           falseGiveUps, runs);
 }
