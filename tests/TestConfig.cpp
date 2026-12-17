@@ -5,7 +5,11 @@
 #include "Config.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <unistd.h>
 
 TEST_CASE("Wired Link is opt-in and preserves the OXRSys transport", "[config][link]")
 {
@@ -575,6 +579,37 @@ TEST_CASE("Config parser leaves usb_only off only for a clear false", "[config]"
         CAPTURE(on);
         CHECK(parse(std::string("usb_only = ") + on));
     }
+}
+
+TEST_CASE("Without a readable settings file usb_only is on", "[config]")
+{
+    std::string folder = (std::filesystem::temp_directory_path() / "oxrsys-config-XXXXXX").string();
+    REQUIRE(mkdtemp(folder.data()) != nullptr);
+    const std::string path = folder + "/oxrsys-runtime.toml";
+
+    ConfigValues values = ReadConfigFile(path, false);
+    CHECK(values.usbOnly);
+    CHECK(values.streamingTransport == "wifi");
+
+    {
+        std::ofstream file(path);
+        file << "[streaming]\ntransport = \"wifi\"\n";
+    }
+    values = ReadConfigFile(path, true);
+    CHECK_FALSE(values.usbOnly); // upstream's Wi-Fi stays available when the file asks for it
+    CHECK(values.streamingTransport == "wifi");
+
+    std::filesystem::permissions(path, std::filesystem::perms::none);
+    if (std::ifstream(path).is_open())
+    {
+        WARN("The file stays readable without permissions (root?); the unreadable case is not checked");
+    }
+    else
+    {
+        CHECK(ReadConfigFile(path, true).usbOnly);
+    }
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    std::filesystem::remove_all(folder);
 }
 
 TEST_CASE("Config parser enables Quest logcat capture from TOML", "[config]")

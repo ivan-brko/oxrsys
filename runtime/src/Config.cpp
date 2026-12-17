@@ -717,6 +717,24 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     return values;
 }
 
+ConfigValues ReadConfigFile(const std::string& path, bool fileExists)
+{
+    if (fileExists)
+    {
+        std::ifstream file(path);
+        if (file.is_open())
+        {
+            return ParseConfigToml(file);
+        }
+    }
+    ConfigValues values;
+    values.usbOnly = true;
+    spdlog::warn("OXRSys: no readable settings file at {}; usb_only is on, so streaming over transport \"{}\" "
+                 "will not start until the file sets the transport",
+                 path, values.streamingTransport);
+    return values;
+}
+
 bool Config::ResolveConfigFilePath(std::string& resolvedPath, bool& fileExists) const
 {
     const std::string preferredConfigPath = appSupportDir + "/oxrsys-runtime.toml";
@@ -772,15 +790,7 @@ bool Config::ReloadIfChangedLocked(bool force)
     }
 
     ConfigValues oldValues = values_;
-    ConfigValues newValues;
-    if (fileExists)
-    {
-        std::ifstream file(resolvedPath);
-        if (file.is_open())
-        {
-            newValues = ParseConfigToml(file);
-        }
-    }
+    ConfigValues newValues = ReadConfigFile(resolvedPath, fileExists);
 
     values_ = newValues;
     configFilePath = resolvedPath;

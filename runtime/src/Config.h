@@ -89,6 +89,9 @@ struct ConfigValues
 };
 
 ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults = {});
+// The settings in the file at path. Without a readable file the defaults apply, but with usb_only on: the
+// default transport "wifi" would otherwise open the network although no settings file asked for it.
+ConfigValues ReadConfigFile(const std::string& path, bool fileExists);
 
 // Per-eye render resolution for the configured `render_device`, advertised to the app.
 void RenderBaseEyeResolution(const ConfigValues& values, uint32_t& width, uint32_t& height);
