@@ -141,11 +141,23 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     // We use AHardwareBuffer from the decoded AImage for zero-copy GPU rendering
     // via EGLImage + GL_TEXTURE_EXTERNAL_OES. This avoids CPU YUV access which
     // doesn't work on Quest (Qualcomm UBWC format hides UV plane data).
+#if OXRSYS_LAB
+    // Experiment Q4: an opaque buffer that only the GPU samples. AImageReader_new gives YUV_420_888 CPU-read usage, which
+    // may make the decoder write a linear layout. Drawing is unchanged: EGLImage from the AHardwareBuffer, sampled through
+    // GL_TEXTURE_EXTERNAL_OES, whose YUV to RGB conversion the driver takes from the buffer, as before.
+    media_status_t imgStatus = AImageReader_newWithUsage(
+        newMaxWidth, newMaxHeight,
+        AIMAGE_FORMAT_PRIVATE,
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        3,  // maxImages, as below
+        &newImageReader);
+#else
     media_status_t imgStatus = AImageReader_new(
         newMaxWidth, newMaxHeight,
         AIMAGE_FORMAT_YUV_420_888,
         3,  // maxImages — allows a decoder output thread plus one held render image
         &newImageReader);
+#endif
 
     if (imgStatus != AMEDIA_OK || newImageReader == nullptr)
     {
@@ -163,13 +175,16 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         return false;
     }
 
-    LOGI("AImageReader created: %ux%u, format=YUV_420_888", newMaxWidth, newMaxHeight);
 #if OXRSYS_LAB
+    LOGI("AImageReader created: %ux%u, format=PRIVATE usage=GPU_SAMPLED_IMAGE", newMaxWidth, newMaxHeight);
     if (LabLogs())
     {
-        LOGI("LAB decoder image reader: %ux%u format=0x%x maxImages=3 usage=default", newMaxWidth, newMaxHeight,
-             static_cast<unsigned>(AIMAGE_FORMAT_YUV_420_888));
+        LOGI("LAB decoder image reader: %ux%u format=0x%x maxImages=3 usage=0x%llx", newMaxWidth, newMaxHeight,
+             static_cast<unsigned>(AIMAGE_FORMAT_PRIVATE),
+             static_cast<unsigned long long>(AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE));
     }
+#else
+    LOGI("AImageReader created: %ux%u, format=YUV_420_888", newMaxWidth, newMaxHeight);
 #endif
 
     // Create decoder for the selected stream codec in local handles before committing.

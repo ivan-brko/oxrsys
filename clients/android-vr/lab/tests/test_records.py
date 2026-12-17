@@ -73,7 +73,9 @@ class Records(ClientTest):
         text = dict(lines)
         self.assertEqual(text["LAB decoder component"], "c2.fake.hevc.decoder (createDecoderByType)")
         self.assertIn("low-latency: int32(1)", text["LAB decoder input format"])
-        self.assertIn("usage=0x", text["LAB decoder first buffer"])
+        # Experiment Q4: opaque buffers (AIMAGE_FORMAT_PRIVATE) that only the GPU samples (GPU_SAMPLED_IMAGE).
+        self.assertRegex(text["LAB decoder image reader"], r"^\d+x\d+ format=0x22 maxImages=3 usage=0x100$")
+        self.assertRegex(text["LAB decoder first buffer"], r" format=0x22 .* usage=0x100 ")
 
     def test_unknown_ids_and_fallback_poses(self):
         out = self.client(order_text(), refreshes=900, no_pose_every=7, no_id_every=5)

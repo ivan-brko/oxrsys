@@ -605,7 +605,21 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool)
     decoderWake.notify_all();
     return AMEDIA_OK;
 }
-media_status_t AImageReader_new(int32_t, int32_t, int32_t, int32_t, AImageReader** reader) { *reader = (AImageReader*)1; return AMEDIA_OK; }
+// The buffers have the format and usage that the image reader was made with, as on Android.
+static int32_t readerFormat = 0;
+static uint64_t readerUsage = 0;
+media_status_t AImageReader_new(int32_t, int32_t, int32_t format, int32_t, AImageReader** reader)
+{
+    readerFormat = format, readerUsage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+    *reader = (AImageReader*)1;
+    return AMEDIA_OK;
+}
+media_status_t AImageReader_newWithUsage(int32_t, int32_t, int32_t format, uint64_t usage, int32_t, AImageReader** reader)
+{
+    readerFormat = format, readerUsage = usage;
+    *reader = (AImageReader*)1;
+    return AMEDIA_OK;
+}
 void AImageReader_delete(AImageReader*) {}
 media_status_t AImageReader_getWindow(AImageReader*, ANativeWindow** window) { *window = (ANativeWindow*)1; return AMEDIA_OK; }
 media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
@@ -633,6 +647,8 @@ void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc* desc
     *description = {};
     description->width = 3360;
     description->height = 1760;
+    description->format = (uint32_t)readerFormat;
+    description->usage = readerUsage;
 }
 
 // --- EGL and OpenGL: nothing is drawn -------------------------------------------------------------------------------
