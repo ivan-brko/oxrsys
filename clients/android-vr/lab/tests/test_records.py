@@ -158,7 +158,15 @@ class Records(ClientTest):
     def test_lost_pieces(self):
         # After a piece that the decoder did not take, develop throws pieces away until the next keyframe. The parameter
         # sets of a keyframe go into the decoder together with its picture, in one input buffer.
-        out = self.client(order_text(), refreshes=600, lose_every=8, keyframe_every=3)
+        # With one buffer per keyframe, every 8th buffer lost hits only P frames and every 6th only keyframes: both runs.
+        asked_in_all = 0
+        for lose_every in (8, 6):
+            with self.subTest(lose_every=lose_every):
+                asked_in_all += self.check_lost_pieces(lose_every)
+        self.assertGreater(asked_in_all, 0)
+
+    def check_lost_pieces(self, lose_every):
+        out = self.client(order_text(), refreshes=600, lose_every=lose_every, keyframe_every=3)
         frames = out.records["frames"]
         taken, waiting = 0, False
         count = {"NoInputBuffer": 0, "AwaitingKeyframe": 0}
@@ -170,7 +178,7 @@ class Records(ClientTest):
                     failure = 4  # AwaitingKeyframe: the decoder is not asked
                 else:
                     taken += 1
-                    failure = 1 if taken % 8 == 0 else 0  # NoInputBuffer
+                    failure = 1 if taken % lose_every == 0 else 0  # NoInputBuffer
                     waiting = failure != 0
                 if failure and not want[kind]:
                     want[kind] = failure
@@ -183,8 +191,9 @@ class Records(ClientTest):
         # KEYFRAME_FAILED): at most one such request per failed keyframe, none for a failed P frame.
         failed_keyframes = sum(f["pieces"] == 3 and (f["fail_parameters"] or f["fail_picture"]) for f in frames)
         asked = out.log.count("Requested keyframe reasons=0x9 ")
-        self.assertGreater(asked, 0)
+        self.assertEqual(asked > 0, failed_keyframes > 0)
         self.assertLessEqual(asked, failed_keyframes)
+        return asked
 
     def test_failed_p_frame_is_not_a_failed_keyframe(self):
         # Only the first frame is a keyframe; the 7th piece (a P frame) finds no input buffer. The client then waits
