@@ -71,9 +71,29 @@ class Records(ClientTest):
                          ["LAB decoder image reader", "LAB decoder component", "LAB decoder format asked",
                           "LAB decoder input format", "LAB decoder output format at start", "LAB decoder first buffer"])
         text = dict(lines)
-        self.assertEqual(text["LAB decoder component"], "c2.fake.hevc.decoder (createDecoderByType)")
+        self.assertEqual(text["LAB decoder component"], "c2.qti.hevc.decoder.low_latency (createCodecByName)")
         self.assertIn("low-latency: int32(1)", text["LAB decoder input format"])
         self.assertIn("usage=0x", text["LAB decoder first buffer"])
+
+    def test_low_latency_component_and_its_fallbacks(self):
+        for low_latency, component, note in (
+                (1, "c2.qti.hevc.decoder.low_latency (createCodecByName)", None),
+                (0, "c2.fake.hevc.decoder (createDecoderByType)",
+                 "Low-latency decoder c2.qti.hevc.decoder.low_latency is not available, using createDecoderByType"),
+                (2, "c2.fake.hevc.decoder (createDecoderByType)",
+                 "Low-latency decoder c2.qti.hevc.decoder.low_latency refused the format (-10002), using createDecoderByType")):
+            with self.subTest(low_latency=low_latency):
+                out = self.client(order_text(), refreshes=300, low_latency=low_latency)
+                components = re.findall("LAB decoder component: (.*)", out.log)
+                self.assertEqual(components[-1], component)
+                if note:
+                    self.assertIn(note, out.log)
+                asked = re.search("LAB decoder format asked: (.*)", out.log).group(1)
+                for key in ("low-latency", "vendor.qti-ext-dec-low-latency.enable",
+                            "vendor.qti-ext-dec-picture-order.enable"):
+                    self.assertIn(f"{key}: int32(1)", asked)
+                self.assertGreater(len(out.records["frames"]), 280)
+                self.assertTrue(any(v["acquire_ns"] for v in out.records["intervals"][-10:]))
 
     def test_unknown_ids_and_fallback_poses(self):
         out = self.client(order_text(), refreshes=900, no_pose_every=7, no_id_every=5)

@@ -93,6 +93,7 @@ struct Options
     long boot_jump_s = 3600;    // length of these jumps
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
+    long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
 } options;
 
 static std::string folder;
@@ -535,6 +536,7 @@ struct AMediaCodec
 {
     std::string name;
     AMediaFormat configured;
+    bool refuses = false;
 };
 
 extern "C"
@@ -553,10 +555,15 @@ AMediaCodec* AMediaCodec_createDecoderByType(const char* mime)
 {
     return new AMediaCodec{std::string("c2.fake.") + (strcmp(mime, "video/avc") == 0 ? "avc" : "hevc") + ".decoder", {}};
 }
+AMediaCodec* AMediaCodec_createCodecByName(const char* name)
+{
+    return options.low_latency == 0 ? nullptr : new AMediaCodec{name, {}, options.low_latency == 2};
+}
 media_status_t AMediaCodec_getName(AMediaCodec* codec, char** name) { *name = strdup(codec->name.c_str()); return AMEDIA_OK; }
 void AMediaCodec_releaseName(AMediaCodec*, char* name) { free(name); }
 media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* format, ANativeWindow*, AMediaCrypto*, uint32_t)
 {
+    if (codec->refuses) return AMEDIA_ERROR_UNSUPPORTED;
     codec->configured.values = format->values;
     return AMEDIA_OK;
 }
@@ -1015,7 +1022,7 @@ int main(int count, char** arguments)
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
