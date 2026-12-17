@@ -9,5 +9,5 @@ mkdir -p "$PROGRAM.include/android"
 echo '#define OXRSYS_LAB_COMMIT "test"' >"$PROGRAM.include/LabCommit.h"
 cp "$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include/android/log.h" "$PROGRAM.include/android/"
 clang++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -include "$LAB_DIR/tests/android_shim.h" \
-  -I"$SOURCES" -I"$REPO_DIR/common" -isystem "$PROGRAM.include" -DOXRSYS_ANDROID_APP_ID='"test"' \
+  -I"$SOURCES" -I"$REPO_DIR/common" -isystem "$PROGRAM.include" -DOXRSYS_LAB_MOTION=1 -DOXRSYS_ANDROID_APP_ID='"test"' \
   -DOXRSYS_LAB_WRITE_PERIOD_MS=10 "$@" "$LAB_DIR/tests/lab_test.cpp" "$SOURCES"/Lab*.cpp -o "$PROGRAM"

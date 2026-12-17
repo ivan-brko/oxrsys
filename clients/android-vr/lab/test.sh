@@ -22,5 +22,15 @@ echo "== The whole client with records"
 "$LAB_DIR/tests/build-host.sh" "$OUT/records" -DOXRSYS_LAB=1
 FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_records.py"
 
+echo "== The whole client with the path"
+"$LAB_DIR/tests/build-host.sh" "$OUT/motion" -DOXRSYS_LAB=1 -DOXRSYS_LAB_MOTION=1
+FAKE_HEADSET="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_motion.py"
+
+echo "== The display rate of the normal client and of both lab clients"
+"$LAB_DIR/tests/build-host.sh" "$OUT/normal"
+FAKE_HEADSET=- FAKE_NORMAL="$OUT/normal/fake_headset" FAKE_PLAIN="$OUT/records/fake_headset" \
+  FAKE_MOTION="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_rates.py"
+
+echo "== What CMake accepts, and what is in the libraries"
 "$LAB_DIR/test-build.sh"
 echo "All tests passed"

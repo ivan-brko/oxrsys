@@ -15,8 +15,12 @@ set(OXRSYS_ANDROID_STABLE_RELEASE OFF CACHE BOOL
 set(OXRSYS_ANDROID_BUILD_PROFILE "Custom" CACHE STRING
     "Android client build profile label logged at startup")
 option(OXRSYS_LAB "Lab build for measuring, with its own application id" OFF)
+option(OXRSYS_LAB_MOTION "Lab build that can replace the headset's poses by a path" OFF)
 set(OXRSYS_ANDROID_APP_ID "" CACHE STRING
     "Application id of the package that this library goes into")
+if(OXRSYS_LAB_MOTION AND NOT OXRSYS_LAB)
+    message(FATAL_ERROR "OXRSYS_LAB_MOTION needs OXRSYS_LAB: the normal app must not contain the path")
+endif()
 if(OXRSYS_LAB)
     if(NOT OXRSYS_ANDROID_APP_ID MATCHES "^net\\.demonixis\\.oxrsys\\.android\\.lab[a-z0-9]+$")
         message(FATAL_ERROR "OXRSYS_LAB needs a lab application id, not '${OXRSYS_ANDROID_APP_ID}'")
@@ -137,4 +141,8 @@ if(OXRSYS_LAB)
         OXRSYS_ANDROID_APP_ID="${OXRSYS_ANDROID_APP_ID}"
         XR_USE_TIMESPEC
     )
+    if(OXRSYS_LAB_MOTION)
+        target_sources(oxrsys_android PRIVATE LabMotion.cpp)
+        target_compile_definitions(oxrsys_android PRIVATE OXRSYS_LAB_MOTION=1)
+    endif()
 endif()

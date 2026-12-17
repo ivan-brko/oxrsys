@@ -53,14 +53,25 @@ struct Options
 {
     long refreshes = 500;       // then Android destroys the activity
     long worn = 0;              // someone wears the headset: it moves by 30 cm and 40 degrees all the time
-    long move_at = 0;           // the real headset moves 6 cm to the side
-    long turn_at = 0;           // the real headset turns by 12 degrees
+    long move_at = 0;           // the real headset moves to the side
+    long move2_at = 0;          // and once more
+    long move3_at = 0;          // and again
+    long move_by = 60;          // mm, each time
+    long turn_at = 0;           // the real headset turns
+    long turn_by = 12;          // degrees
+    long creep = 0;             // the real headset slides by so many micrometres per refresh
+    long lift_at = 0;           // someone puts the headset on within 2 s (50 cm, 70 degrees) and then sits still
     long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
     long untracked_at = 0;      // one refresh without position tracking
+    long untracked_for = 1;     // or more
     long invalid_at = 0;        // one refresh without a valid position
     long locate_fails_at = 0;   // one refresh in which xrLocateViews fails
     long drop_at = 0;           // the Mac closes all connections
+    long drop2_at = 0;          // and once more
     long silent_at = 0;         // the Mac sends no more pictures
+    long silent_until = 0;      // and then again
+    long boot_follows = 0;      // CLOCK_BOOTTIME advances by one period per refresh, as on a headset
+    long rates = 0;             // the display starts at 72 Hz, and a requested rate comes 3 refreshes later
     long stop_at = 0;           // the OpenXR session stops
     long pause_at = 0;          // Android pauses the app
     long boot_jump_at = 0;      // the headset sleeps for an hour: only CLOCK_BOOTTIME goes on
@@ -70,10 +81,13 @@ struct Options
     long keyframe_every = 100;  // frames
     long lose_every = 0;        // the decoder has no input buffer for every n-th piece
     long hold_at = 0;           // one picture comes a refresh late, so that the one before is repeated
+    long point_at = 0;          // the real controllers point at the button "Reset" of the local shell, which stands
+                                // in front of 1 the real head, 2 the resting path
     long hands = 0;             // real hands and real controllers are active, all buttons pressed
     long session = 1;           // 0: the session never starts
     long resume = 1;            // 0: Android never brings the app to the front
     long timespec = 1;          // 0: the runtime cannot convert times
+    long boot_jump_s = 3600;    // length of these jumps
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
 } options;
@@ -132,7 +146,9 @@ constexpr int64_t kPeriodNs = 11111111;
 constexpr int64_t kXrBase = 9000000000000;
 constexpr int64_t kXrMinusMonotonic = 777777777;
 static long refresh = 0;
-static int64_t DisplayTime() { return kXrBase + refresh * kPeriodNs; }
+static int64_t periodNs = kPeriodNs;
+static int64_t displayTime = kXrBase;
+static int64_t DisplayTime() { return displayTime; }
 
 // --- Clocks ---------------------------------------------------------------------------------------------------------
 
@@ -193,7 +209,7 @@ extern "C" int ALooper_pollOnce(int timeoutMs, int*, int*, void** data)
     }
     if (++pass == options.boot_jump_pass)
     {
-        bootJumpNs = 3600000000000;
+        bootJumpNs += options.boot_jump_s * 1000000000;
     }
     if (timeoutMs < 0)
     {
@@ -266,6 +282,7 @@ extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
 
 // --- The Mac's end of the connections -------------------------------------------------------------------------------
 
+static std::vector<uint8_t> trackingBytes;
 static std::map<int, int> macSockets; // port -> our end
 
 static void SendRecord(int port, protocol::TcpRecordType type, const void* payload, size_t size)
@@ -305,6 +322,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
     dup2(pair[0], client);
     close(pair[0]);
     macSockets[port] = pair[1];
+    if (port == protocol::TRACKING_PORT) trackingBytes.clear();
     if (port == protocol::CONTROL_PORT)
     {
         protocol::ServerAnnounce announce = {};
@@ -359,8 +377,6 @@ static void CloseConnections()
     macSockets.clear();
 }
 
-static std::vector<uint8_t> trackingBytes;
-
 static bool ReadTracking(protocol::TrackingPacket* newest)
 {
     const auto found = macSockets.find(protocol::TRACKING_PORT);
@@ -405,6 +421,8 @@ static bool ReadTracking(protocol::TrackingPacket* newest)
         put(p.rightControllerLinearVelocity, 3), put(p.rightControllerAngularVelocity, 3);
         put(p.rightControllerAimPos, 3), put(p.rightControllerAimRot, 4);
         put(p.rightControllerAimLinearVelocity, 3), put(p.rightControllerAimAngularVelocity, 3);
+        put(p.leftControllerAimPos, 3), put(p.leftControllerAimRot, 4);
+        put(p.leftControllerAimLinearVelocity, 3), put(p.leftControllerAimAngularVelocity, 3);
         fputc('\n', packetFile);
     }
     return any;
@@ -427,12 +445,18 @@ static void SendPiece(uint32_t frame, int64_t timeNs, uint8_t nalHeader, bool la
 
 static void WaitForPicture(int64_t presentationTimeUs);
 
+static bool IsSilent()
+{
+    return options.silent_at != 0 && refresh >= options.silent_at &&
+           (options.silent_until == 0 || refresh < options.silent_until);
+}
+
 // One picture, drawn with the newest tracking sample exactly as it was sent.
 static void MacFrame()
 {
     protocol::TrackingPacket packet;
     if (!ReadTracking(&packet) || macSockets.count(protocol::VIDEO_PORT) == 0 ||
-        (options.silent_at != 0 && refresh >= options.silent_at))
+        IsSilent())
     {
         return;
     }
@@ -646,7 +670,8 @@ static std::deque<XrSessionState> sessionStates;
 static int viewsLocated, spacesLocated, jointsLocated;
 static XrPosef realEyes[2];
 static const char* const kExtensions[] = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_EXT_HAND_TRACKING_EXTENSION_NAME,
-                                          XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME};
+                                          XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME,
+                                          XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
 static bool timespecEnabled = false;
 
 // On its stand, not quite still, and neither level nor in the middle of the room.
@@ -659,8 +684,18 @@ static void RealHead(lab::Pose* head)
         yaw += 40 * std::sin(t);
         x += 0.3 * std::sin(0.7 * t);
     }
-    if (options.move_at != 0 && refresh >= options.move_at) x += 0.06;
-    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += 12;
+    if (options.move_at != 0 && refresh >= options.move_at) x += 0.001 * options.move_by;
+    if (options.move2_at != 0 && refresh >= options.move2_at) x += 0.001 * options.move_by;
+    if (options.move3_at != 0 && refresh >= options.move3_at) x += 0.001 * options.move_by;
+    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += options.turn_by;
+    x += 1e-6 * (double)(options.creep * refresh);
+    if (options.lift_at != 0 && refresh >= options.lift_at)
+    {
+        double part = std::min(1.0, (double)(refresh - options.lift_at) / 180);
+        part = part * part * (3 - 2 * part);
+        x += part * (0.5 + 0.01 * std::sin(3.1 * t));
+        yaw += part * (70 + 2 * std::sin(2.3 * t));
+    }
     if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
     const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
     head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
@@ -678,6 +713,22 @@ static XrResult ConvertTime(XrInstance, const struct timespec* time, XrTime* xrT
 {
     *xrTime = (int64_t)time->tv_sec * 1000000000 + time->tv_nsec + kXrMinusMonotonic +
               (options.offset_jump_at != 0 && refresh >= options.offset_jump_at ? 5000000 : 0);
+    return XR_SUCCESS;
+}
+static float displayRate = 72, requestedRate = 72;
+static long rateChangeAt = 0;
+static XrResult ListRates(XrSession, uint32_t capacity, uint32_t* count, float* rates)
+{
+    *count = 3;
+    for (uint32_t i = 0; i < capacity && i < 3; ++i) rates[i] = i == 0 ? 72.0f : i == 1 ? 90.0f : 120.0f;
+    return XR_SUCCESS;
+}
+static XrResult GetRate(XrSession, float* rate) { *rate = displayRate; return XR_SUCCESS; }
+static XrResult RequestRate(XrSession, float rate)
+{
+    Log("FAKE the app asks for %.0f Hz, the display has %.0f Hz", rate, displayRate);
+    requestedRate = rate;
+    rateChangeAt = refresh + 3;
     return XR_SUCCESS;
 }
 static XrResult CreateHandTracker(XrSession, const XrHandTrackerCreateInfoEXT*, XrHandTrackerEXT* tracker) { *tracker = (XrHandTrackerEXT)1; return XR_SUCCESS; }
@@ -703,6 +754,9 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     const std::string wanted = name;
     *function = nullptr;
     if (wanted == "xrConvertTimespecTimeToTimeKHR" && timespecEnabled) *function = (PFN_xrVoidFunction)ConvertTime;
+    if (wanted == "xrEnumerateDisplayRefreshRatesFB") *function = (PFN_xrVoidFunction)ListRates;
+    if (wanted == "xrGetDisplayRefreshRateFB") *function = (PFN_xrVoidFunction)GetRate;
+    if (wanted == "xrRequestDisplayRefreshRateFB") *function = (PFN_xrVoidFunction)RequestRate;
     if (wanted == "xrCreateHandTrackerEXT") *function = (PFN_xrVoidFunction)CreateHandTracker;
     if (wanted == "xrDestroyHandTrackerEXT") *function = (PFN_xrVoidFunction)DestroyHandTracker;
     if (wanted == "xrLocateHandJointsEXT") *function = (PFN_xrVoidFunction)LocateHandJoints;
@@ -710,7 +764,7 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
 {
-    *count = options.timespec ? 3 : 2;
+    *count = options.rates ? 4 : options.timespec ? 3 : 2;
     for (uint32_t i = 0; i < capacity && i < *count; ++i)
     {
         strcpy(properties[i].extensionName, kExtensions[i]);
@@ -803,18 +857,31 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     ++refresh;
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
-    if (refresh == options.drop_at) CloseConnections();
+    if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
     if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
     if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
-    if (refresh == options.boot_jump_at) bootJumpNs = 3600000000000;
-    if (options.silent_at != 0 && refresh >= options.silent_at) usleep(5000);
+    if (refresh == options.boot_jump_at) bootJumpNs += options.boot_jump_s * 1000000000;
+    if (IsSilent()) usleep(1000);
+    if (options.rates)
+    {
+        if (refresh == rateChangeAt) displayRate = requestedRate;
+        periodNs = (int64_t)std::llround(1e9 / displayRate);
+    }
+    displayTime += periodNs;
+    if (options.boot_follows) bootJumpNs += periodNs;
     state->predictedDisplayTime = DisplayTime();
-    state->predictedDisplayPeriod = kPeriodNs;
+    state->predictedDisplayPeriod = periodNs;
     state->shouldRender = refresh == options.no_render_at ? XR_FALSE : XR_TRUE;
     viewsLocated = spacesLocated = jointsLocated = 0;
     return XR_SUCCESS;
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
+
+static bool IsUntracked()
+{
+    return options.untracked_at != 0 && refresh >= options.untracked_at &&
+           refresh < options.untracked_at + options.untracked_for;
+}
 
 XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
 {
@@ -836,7 +903,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
         views[eye].pose = realEyes[eye];
         views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
     }
-    state->viewStateFlags = refresh == options.invalid_at ? 5 : refresh == options.untracked_at ? 7 : 15;
+    state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
     *count = 2;
     return XR_SUCCESS;
 }
@@ -851,6 +918,17 @@ XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* loc
     const bool view = (uintptr_t)space == XR_REFERENCE_SPACE_TYPE_VIEW + 10;
     location->locationFlags = view || options.hands ? 15 : 0;
     location->pose = {{0, 0, 0, 1}, {9, 9, 9}};
+    if (options.point_at != 0 && !view)
+    {
+        // The panel stands 1 m in front of the head, the button is 19 cm to the left and 15.5 cm down.
+        lab::Pose head = {{0, 1.6, 0}, {}};
+        if (options.point_at == 1)
+        {
+            RealHead(&head);
+            head.q = lab::Normalize({0, head.q.y, 0, head.q.w});
+        }
+        location->pose = ToXr(lab::Compose(head, {{-0.19, -0.155, -0.5}, {}}));
+    }
     if (auto* velocity = (XrSpaceVelocity*)location->next)
     {
         velocity->velocityFlags = 3;
@@ -888,10 +966,13 @@ int main(int count, char** arguments)
     folder = arguments[1];
     std::map<std::string, long*> names = {
 #define OPTION(name) {#name, &options.name}
-        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at), OPTION(shift_at), OPTION(untracked_at),
-        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(drop_at), OPTION(silent_at), OPTION(stop_at), OPTION(pause_at),
+        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
+        OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
+        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
+        OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
+        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_pass)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

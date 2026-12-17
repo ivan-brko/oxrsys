@@ -416,6 +416,15 @@ lab::Pose ToLabPose(const XrPosef& pose)
 }
 #endif
 
+#if OXRSYS_LAB_MOTION
+XrPosef ToXrPose(const lab::Pose& pose)
+{
+    XrPosef out;
+    lab::ToFloats(pose, &out.position.x, &out.orientation.x);
+    return out;
+}
+#endif
+
 } // namespace
 
 static int64_t SteadyClockNowNs()
@@ -3412,7 +3421,7 @@ void XrApp::CompleteServerConnectionIfReady()
     LOGI("Connection setup complete via %s — video receiver ready before ClientConnect sent",
          transportMode_ == TransportMode::UsbAdbTcp ? "USB ADB" : "WiFi");
 #if OXRSYS_LAB
-    lab::Records().Event(lab::EventType::Connected, SteadyClockNowNs());
+    lab::TheRun().OnConnected(SteadyClockNowNs());
 #endif
 }
 
@@ -4390,6 +4399,20 @@ void XrApp::RunFrame()
         return;
     }
 
+#if OXRSYS_LAB
+    if (needsReconnect_.load() || shellPendingNetworkReset_.load())
+    {
+#if OXRSYS_LAB_MOTION
+        // A moving path never outlives its connection: a person could have put the headset on in the meantime.
+        if (lab::TheRun().PathMoves())
+        {
+            lab::TheRun().RequestEnd(lab::ExitReason::StreamLost);
+            return;
+        }
+#endif
+        lab::TheRun().OnConnectionLost(SteadyClockNowNs());
+    }
+#endif
     // Check if we need to reconnect (server restarted)
     if (needsReconnect_.load())
     {
@@ -4635,10 +4658,35 @@ void XrApp::RunFrame()
                       (lab::kValid | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT));
         const lab::Pose labRealHead = ToLabPose(BuildCurrentHeadPose());
         lab::TheRun().OnRefresh(frameState.predictedDisplayTime, labSample_.view_state_flags, labRealHead);
+#if OXRSYS_LAB_MOTION
+        if (lab::TheRun().PathOn())
+        {
+            // From here on everything in the app sees the path's eyes. The real ones stay in the injector.
+            lab::Pose eyes[2] = {ToLabPose(views_[0].pose), ToLabPose(views_[1].pose)};
+            labInjector_.OnRefresh(
+                lab::standard_v1::Evaluate(lab::TheRun().PathTimeNs(frameState.predictedDisplayTime)),
+                (labSample_.view_state_flags & lab::kValid) == lab::kValid, eyes);
+            views_[0].pose = ToXrPose(eyes[0]);
+            views_[1].pose = ToXrPose(eyes[1]);
+        }
+#endif
 #endif
 
         protocol::TrackingPacket trackingPacket =
             BuildTrackingPacket(frameState.predictedDisplayTime);
+#if OXRSYS_LAB_MOTION
+        if (lab::TheRun().PathOn())
+        {
+            // The real controllers and hands were read as always and now count for nothing, in the local shell too.
+            labInjector_.Replace(&trackingPacket);
+            for (int hand = 0; hand < 2; ++hand)
+            {
+                shellControllers_[hand].active = false;
+                shellControllers_[hand].triggerValue = 0.0f;
+                shellHands_[hand].active = false;
+            }
+        }
+#endif
 
         // Render to swapchains
         bool swapchainsReady = false;
@@ -4727,12 +4775,24 @@ void XrApp::RunFrame()
                 labDrawnHead = {NormalizeQuaternion({q[0], q[1], q[2], q[3]}), {p[0], p[1], p[2]}};
             }
             labInterval.drawn_head = lab::Record(ToLabPose(labDrawnHead));
-            constexpr uint32_t kLabValid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
-            if ((labSample_.view_state_flags & kLabValid) == kLabValid)
+            if ((labSample_.view_state_flags & lab::kValid) == lab::kValid)
             {
                 labInterval.real_head = lab::Record(labRealHead);
             }
             labInterval.submitted_head = labInterval.drawn_head;
+#if OXRSYS_LAB_MOTION
+            if (lab::TheRun().PathOn())
+            {
+                // The compositor must correct the picture as if the real head were on the path in this refresh. Calculated
+                // anew for a repeated picture too.
+                for (auto& view : projectionViews)
+                {
+                    view.pose = ToXrPose(labInjector_.Submitted(ToLabPose(view.pose)));
+                }
+                labInterval.path_head = lab::Record(labInjector_.PathHead());
+                labInterval.submitted_head = lab::Record(labInjector_.Submitted(ToLabPose(labDrawnHead)));
+            }
+#endif
             labInterval.pose_source = !useRenderPose         ? lab::PoseSource::None
                                     : labRenderPoseFallback_ ? lab::PoseSource::Fallback
                                                              : lab::PoseSource::Exact;
@@ -4766,6 +4826,15 @@ void XrApp::RunFrame()
         // Send tracking data
         SendTracking(trackingPacket);
     }
+#if OXRSYS_LAB_MOTION
+    if (lab::TheRun().PathOn() && lab::TheRun().MustEnd())
+    {
+        // A safety stop counts at once: this refresh shows nothing.
+        layerCount = 0;
+        labInterval.presentation_time_us = 0;
+        labInterval.acquire_ns = 0;
+    }
+#endif
 
     // xrEndFrame
     XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
@@ -4779,7 +4848,7 @@ void XrApp::RunFrame()
     labInterval.end_ns = SteadyClockNowNs();
     labInterval.end_result = endResult;
     lab::Records().Interval(labInterval);
-    if (labInterval.presentation_time_us != 0 && XR_SUCCEEDED(endResult))
+    if (labInterval.acquire_ns != 0 && XR_SUCCEEDED(endResult)) // a new picture, not a repeated one
     {
         lab::TheRun().OnPictureShown();
     }
