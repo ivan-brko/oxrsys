@@ -210,6 +210,10 @@ public:
     bool ObserveStallWatchdog(const FrameMetrics& metrics);
     // The renewal did not happen: keep watching this session.
     void RearmStallWatchdog();
+    // The watchdog's early level (0 until measured), and a ceiling for it: a renewal passes the replaced
+    // encoder's, so a renewed encoder whose early span falls into a slow state keeps a usable threshold.
+    double StallWatchdogBaselineMs() const;
+    void CapStallWatchdogBaseline(double ceilingMs);
     bool RealTimeUnset() const { return realTimeUnset_; }
     // Unique per VideoEncoder object in this process, never 0.
     uint64_t Generation() const { return generation_; }
@@ -312,7 +316,7 @@ private:
         static std::atomic<uint64_t> next{0};
         return ++next;
     }
-    std::mutex stallWatchdogMutex_;
+    mutable std::mutex stallWatchdogMutex_;
     oxrsys::encoder_watchdog::StallWatchdog stallWatchdog_;
     uint32_t stallWatchdogRetriesLogged_ = 0;
     std::atomic<bool> inProcessTenBitActive_{false};

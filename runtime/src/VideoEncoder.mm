@@ -2985,8 +2985,18 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
                                            : stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
     if (!hadBaseline && stallWatchdog_.HasBaseline())
     {
-        spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are above {:.2f} ms",
-                     stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
+        if (stallWatchdog_.BaselineCapped())
+        {
+            spdlog::warn("VideoEncoder: stall watchdog: early callback time measured {:.2f} ms, capped at {:.2f} ms "
+                         "(the replaced encoder's, or 20 ms); renewal when 80 % of 2 s are above {:.2f} ms or failed",
+                         stallWatchdog_.MeasuredBaselineMs(), stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
+        }
+        else
+        {
+            spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are "
+                         "above {:.2f} ms or failed",
+                         stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
+        }
     }
     else if (stallWatchdog_.BaselineRetries() != stallWatchdogRetriesLogged_)
     {
@@ -3012,6 +3022,18 @@ void VideoEncoder::RearmStallWatchdog()
 {
     std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
     stallWatchdog_.Rearm();
+}
+
+double VideoEncoder::StallWatchdogBaselineMs() const
+{
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    return stallWatchdog_.HasBaseline() ? stallWatchdog_.BaselineMs() : 0.0;
+}
+
+void VideoEncoder::CapStallWatchdogBaseline(double ceilingMs)
+{
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    stallWatchdog_.SetBaselineCeiling(ceilingMs);
 }
 
 void VideoEncoder::ForceKeyframe()

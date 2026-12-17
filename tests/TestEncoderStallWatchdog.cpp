@@ -453,3 +453,46 @@ TEST_CASE("Stall watchdog: only failed frames in the early span give no early le
     CHECK(feed.watchdog.BaselineRetries() >= 2);
     CHECK(feed.trips == 0);
 }
+
+TEST_CASE("A renewed encoder's early level is at most its predecessor's", "[encoder][watchdog]")
+{
+    // The 3 4K rivals run: after a renewal the first spans had too few finished frames, and the span that had
+    // 30 straddled the rivals' end: 146.8 ms. With the predecessor's 9.1 ms as ceiling the threshold stays usable,
+    // and the stuck state after the rivals (36 ms, a fifth failed) trips.
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    Feed feed;
+    feed.watchdog.SetBaselineCeiling(9.1);
+    feed.Run(1'500 * kMs, [&](int64_t) { return unit(rng) < 0.8 ? kFailed : 176.0; });
+    feed.Run(1'000 * kMs, [&](int64_t) { return unit(rng) < 0.2 ? kFailed : 36.0; });
+    REQUIRE(feed.watchdog.HasBaseline());
+    CHECK(feed.watchdog.MeasuredBaselineMs() > 30.0);
+    CHECK(feed.watchdog.BaselineMs() == 9.1);
+    CHECK(feed.watchdog.BaselineCapped());
+    feed.Run(5'000 * kMs, [&](int64_t) { return unit(rng) < 0.2 ? kFailed : 36.0; });
+    CHECK(feed.trips == 1);
+}
+
+TEST_CASE("A faster early level than the predecessor's is kept", "[encoder][watchdog]")
+{
+    Feed feed;
+    feed.watchdog.SetBaselineCeiling(9.4);
+    feed.Run(3'000 * kMs, [](int64_t) { return 8.8; });
+    CHECK(feed.watchdog.BaselineMs() == 8.8);
+    CHECK_FALSE(feed.watchdog.BaselineCapped());
+}
+
+TEST_CASE("No early level above 20 ms", "[encoder][watchdog]")
+{
+    Feed feed; // first encoder: no predecessor
+    feed.Run(3'000 * kMs, [](int64_t) { return 45.0; });
+    CHECK(feed.watchdog.MeasuredBaselineMs() == 45.0);
+    CHECK(feed.watchdog.BaselineMs() == 20.0);
+    CHECK(feed.watchdog.ThresholdMs() == 30.0);
+    feed.Run(3'000 * kMs, [](int64_t) { return 45.0; });
+    CHECK(feed.trips == 1);
+    // At 20 ms and below, as measured.
+    Feed calm;
+    calm.Run(3'000 * kMs, [](int64_t) { return 19.0; });
+    CHECK(calm.watchdog.BaselineMs() == 19.0);
+}

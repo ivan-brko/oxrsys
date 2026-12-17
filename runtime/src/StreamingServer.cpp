@@ -4024,6 +4024,8 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
         current->RearmStallWatchdog();
         return;
     }
+    // Before its first frame: its early level is at most the replaced encoder's.
+    renewed->CapStallWatchdogBaseline(current->StallWatchdogBaselineMs());
     renewed->ForceKeyframe();
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);

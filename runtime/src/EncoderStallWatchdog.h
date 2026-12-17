@@ -35,6 +35,10 @@ struct Settings
     // slow state, about 2.1 x its early level.
     double factor = 1.5;
     double marginMs = 4.0;
+    // No early level above this: an early span that falls into a slow state (a renewal beside heavy rivals,
+    // measured only once enough frames finish) would otherwise set a threshold that nothing reaches. The
+    // calm levels measured are 6-10 ms at 2272x1264; 20 ms puts the threshold at 30 ms at most.
+    double maxBaselineMs = 20.0;
     // Trip when at least aboveFraction of the frames submitted to the encoder that finished or failed in the
     // last windowNs were above the threshold or failed, and there were at least minWindowFrames of them.
     // A frame the encoder failed counts as above: in its worst slow state most frames fail, and those that
@@ -67,7 +71,14 @@ public:
         Restart();
     }
 
+    // A renewed encoder's early level is at most its predecessor's (ceilingMs <= 0: no ceiling). Call before
+    // the first frame.
+    void SetBaselineCeiling(double ceilingMs) { ceilingMs_ = ceilingMs; }
+
     bool HasBaseline() const { return hasBaseline_; }
+    // The median of the early span, before the caps.
+    double MeasuredBaselineMs() const { return measuredBaselineMs_; }
+    bool BaselineCapped() const { return hasBaseline_ && baselineMs_ < measuredBaselineMs_; }
     // Spans that had too few frames for an early level.
     uint32_t BaselineRetries() const { return baselineRetries_; }
     bool Tripped() const { return tripped_; }
@@ -118,7 +129,12 @@ private:
                 }
                 return false;
             }
-            baselineMs_ = Median(baselineFrames_);
+            measuredBaselineMs_ = Median(baselineFrames_);
+            baselineMs_ = std::min(measuredBaselineMs_, settings_.maxBaselineMs);
+            if (ceilingMs_ > 0.0)
+            {
+                baselineMs_ = std::min(baselineMs_, ceilingMs_);
+            }
             baselineFrames_.clear();
             baselineFrames_.shrink_to_fit();
             hasBaseline_ = true;
@@ -172,6 +188,8 @@ private:
     std::vector<double> baselineFrames_;
     bool hasBaseline_ = false;
     double baselineMs_ = 0.0;
+    double measuredBaselineMs_ = 0.0;
+    double ceilingMs_ = 0.0;
     std::deque<WindowFrame> window_;
     size_t aboveCount_ = 0;
     int64_t windowStartNs_ = -1;
