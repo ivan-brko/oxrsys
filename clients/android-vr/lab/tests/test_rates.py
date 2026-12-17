@@ -36,7 +36,8 @@ class Rates(client.ClientTest):
             self.assertEqual([line[-4:] for line in lab if line.startswith("ClientConnect")], ["90Hz", "90Hz"])
 
     def test_slow_switch_on_a_late_connection(self):
-        # As the review found on a headset: the Mac comes 1.5 s after the start and the display needs 0.7 s for a switch.
+        # As the review showed with this fake, not on a headset: the Mac comes 1.5 s after the start and the display needs
+        # 0.7 s for a switch.
         # The normal client asks for 90 Hz only then, waits 0.5 s and reports 72 Hz. The lab builds asked at the start.
         options = {"refreshes": 400, "drop_at": 0, "real_time": 1, "mac_from_ms": 1500, "rate_after_ms": 700}
         reported = {}
