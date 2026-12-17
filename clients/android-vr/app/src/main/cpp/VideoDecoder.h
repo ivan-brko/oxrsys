@@ -11,6 +11,7 @@
 #include <mutex>
 #include <Protocol.h>
 #include <thread>
+#include <vector>
 
 struct ANativeWindow;
 struct AHardwareBuffer;
@@ -43,7 +44,8 @@ public:
                     protocol::VideoCodec codec);
     void Shutdown();
 
-    // Feed an encoded video NAL unit to the decoder.
+    // Feed an encoded video NAL unit to the decoder. Pieces that are no picture (parameter sets, SEI) are held and go
+    // in with the next slice of the same presentation time, in one input buffer; for them it returns true.
     bool SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
                        int64_t receiveTimeNs, bool alphaBlend);
 
@@ -109,6 +111,9 @@ private:
     std::mutex metadataMutex_;
     std::deque<PendingFrameMetadata> pendingFrames_;
     std::atomic<uint32_t> skippedFramesBeforeAcquire_{0};
+    // Parameter sets and SEI waiting for the slice of their frame (SubmitNalUnit)
+    std::vector<uint8_t> heldNals_;
+    int64_t heldPresentationTimeUs_ = 0;
 };
 
 } // namespace oxr

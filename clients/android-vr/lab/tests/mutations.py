@@ -60,6 +60,8 @@ FAULTS = [
      "LabRun.cpp", "mustLieStill_ ? kFullyTracked : kValid", "kFullyTracked"),
     ("missing input buffer not recorded", "records.Records.test_lost_pieces", "VideoDecoder.cpp",
      "lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);", ""),
+    ("parameter sets in input buffers of their own", "records.Records.test_lost_pieces", "VideoDecoder.cpp",
+     "if (!IsPictureNal(data, size, activeCodec_))", "if (false)"),
     ("pieces thrown away before a keyframe not recorded", "records.Records.test_lost_pieces", "XrApp.cpp",
      "lab::Records().PieceFailed(lab::SubmitFailure::AwaitingKeyframe);", ""),
     ("reconnect reads its flag a second time", "records.Records.test_reconnect_is_recorded", "XrApp.cpp",

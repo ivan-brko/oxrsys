@@ -543,7 +543,9 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
 media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t, size_t size, uint64_t timeUs, uint32_t)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
-    if (size > 0 && inputBuffer[5] != 0) // the last piece of a picture
+    // Every piece is 64 bytes, and the client may put several into one buffer: the last one says whether the picture
+    // is complete.
+    if (size >= 64 && inputBuffer[size - 64 + 5] != 0) // the last piece of a picture
     {
         decoded.push_back((int64_t)timeUs);
         decoderWake.notify_all();
