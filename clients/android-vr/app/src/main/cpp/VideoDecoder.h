@@ -109,6 +109,9 @@ private:
     std::mutex metadataMutex_;
     std::deque<PendingFrameMetadata> pendingFrames_;
     std::atomic<uint32_t> skippedFramesBeforeAcquire_{0};
+#if OXRSYS_LAB
+    std::atomic<bool> labBufferLogged_{false};
+#endif
 };
 
 } // namespace oxr

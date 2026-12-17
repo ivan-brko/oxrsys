@@ -523,17 +523,48 @@ const char* AMEDIAFORMAT_KEY_HEIGHT = "height";
 const char* AMEDIAFORMAT_KEY_MAX_INPUT_SIZE = "max-input-size";
 const char* AMEDIAFORMAT_KEY_MIME = "mime";
 const char* AMEDIAFORMAT_KEY_WIDTH = "width";
-AMediaFormat* AMediaFormat_new() { return (AMediaFormat*)1; }
-media_status_t AMediaFormat_delete(AMediaFormat*) { return AMEDIA_OK; }
-void AMediaFormat_setInt32(AMediaFormat*, const char*, int32_t) {}
-void AMediaFormat_setString(AMediaFormat*, const char*, const char*) {}
-const char* AMediaFormat_toString(AMediaFormat*) { return ""; }
-AMediaCodec* AMediaCodec_createDecoderByType(const char*) { return (AMediaCodec*)1; }
-media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*, ANativeWindow*, AMediaCrypto*, uint32_t) { return AMEDIA_OK; }
+}
+
+// A format keeps its keys, so that the client's log says what it asked for. The fake component takes every key.
+struct AMediaFormat
+{
+    std::map<std::string, std::string> values;
+    std::string text;
+};
+struct AMediaCodec
+{
+    std::string name;
+    AMediaFormat configured;
+};
+
+extern "C"
+{
+AMediaFormat* AMediaFormat_new() { return new AMediaFormat; }
+media_status_t AMediaFormat_delete(AMediaFormat* format) { delete format; return AMEDIA_OK; }
+void AMediaFormat_setInt32(AMediaFormat* format, const char* key, int32_t value) { format->values[key] = "int32(" + std::to_string(value) + ")"; }
+void AMediaFormat_setString(AMediaFormat* format, const char* key, const char* value) { format->values[key] = std::string("string(") + value + ")"; }
+const char* AMediaFormat_toString(AMediaFormat* format)
+{
+    format->text.clear();
+    for (const auto& [key, value] : format->values) format->text += (format->text.empty() ? "" : ", ") + key + ": " + value;
+    return format->text.c_str();
+}
+AMediaCodec* AMediaCodec_createDecoderByType(const char* mime)
+{
+    return new AMediaCodec{std::string("c2.fake.") + (strcmp(mime, "video/avc") == 0 ? "avc" : "hevc") + ".decoder", {}};
+}
+media_status_t AMediaCodec_getName(AMediaCodec* codec, char** name) { *name = strdup(codec->name.c_str()); return AMEDIA_OK; }
+void AMediaCodec_releaseName(AMediaCodec*, char* name) { free(name); }
+media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* format, ANativeWindow*, AMediaCrypto*, uint32_t)
+{
+    codec->configured.values = format->values;
+    return AMEDIA_OK;
+}
 media_status_t AMediaCodec_start(AMediaCodec*) { return AMEDIA_OK; }
 media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
-media_status_t AMediaCodec_delete(AMediaCodec*) { return AMEDIA_OK; }
-AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return nullptr; }
+media_status_t AMediaCodec_delete(AMediaCodec* codec) { delete codec; return AMEDIA_OK; }
+AMediaFormat* AMediaCodec_getInputFormat(AMediaCodec* codec) { return new AMediaFormat{codec->configured.values, ""}; }
+AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return new AMediaFormat{{{"mime", "string(video/raw)"}}, ""}; }
 uint8_t* AMediaCodec_getInputBuffer(AMediaCodec*, size_t, size_t* size) { *size = sizeof(inputBuffer); return inputBuffer; }
 ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
 {

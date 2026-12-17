@@ -33,6 +33,9 @@ path_parts() {
   { "$NDK_BIN/llvm-nm" -C "$library"; "$NDK_BIN/llvm-strings" -a "$library"; } \
     | grep -cE 'lab::(Injector|PlayablePath|PathIsExact|Rebase|InjectedEye|SubmittedPose|standard_v1::(detail|Evaluate|Digest))|^standard-v1|3bd6fa6e570edeac|LAB path starts' || true
 }
+[ "$("$NDK_BIN/llvm-strings" -a "$OUT/normal-build/liboxrsys_android.so" | grep -c 'LAB decoder' || true)" = 0 ] \
+  || { echo "FAIL the normal build describes the decoder"; exit 1; }
+echo "ok   the normal build does not describe the decoder"
 for build in normal-build plain-lab-build; do
   [ "$(path_parts $build)" = 0 ] || { echo "FAIL $build contains the path"; exit 1; }
   echo "ok   no path in $build"

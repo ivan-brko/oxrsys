@@ -64,6 +64,17 @@ class Records(ClientTest):
         length = next(i for i in range(1, 20000) if i * PERIOD >= 120_000_000_000)
         self.assertEqual(out.events[5][1], DISPLAY_0 + (1 + start + length) * PERIOD)
 
+    def test_decoder_is_described_once(self):
+        out = self.client(order_text(), refreshes=300)
+        lines = [line.split(": ", 2)[1:] for line in out.log.splitlines() if line.startswith("OXRSys-Decoder: LAB decoder")]
+        self.assertEqual([what for what, _ in lines],
+                         ["LAB decoder image reader", "LAB decoder component", "LAB decoder format asked",
+                          "LAB decoder input format", "LAB decoder output format at start", "LAB decoder first buffer"])
+        text = dict(lines)
+        self.assertEqual(text["LAB decoder component"], "c2.fake.hevc.decoder (createDecoderByType)")
+        self.assertIn("low-latency: int32(1)", text["LAB decoder input format"])
+        self.assertIn("usage=0x", text["LAB decoder first buffer"])
+
     def test_unknown_ids_and_fallback_poses(self):
         out = self.client(order_text(), refreshes=900, no_pose_every=7, no_id_every=5)
         frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
