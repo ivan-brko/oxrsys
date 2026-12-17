@@ -6196,8 +6196,9 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
         {
             scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1));
 
-            // The app asks for the next frame's poses before it submits this one. 1.3.0 then sends the newer head
-            // pose with this frame. The sample, the drawn pose and the hand must still be this frame's.
+            // The app asks for the next frame's poses before it submits this one. 1.3.0 then sent the newer head
+            // pose with this frame; develop sends the head of the submitted views. The sample, the drawn pose and
+            // the hand must still be this frame's.
             for (bool samePlace : {false, true})
             {
                 const float x = static_cast<float>(scene.latest + 1);
@@ -6337,6 +6338,8 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
     for (const lab::MacFrame& frame : frames)
     {
         byTime[frame.submitted_ns] = frame;
+        // Counted in every record, sent or not: which frames reach the client depends on the Mac's speed.
+        movedOn += std::fabs(frame.sent_head.position[0] - frame.drawn_head.position[0]) > 0.5f;
         if (frame.outcome != lab::FrameOutcome::Sent)
         {
             CHECK(videoBytes.count(frame.submitted_ns) == 0);
@@ -6361,7 +6364,6 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
         CHECK(pose.frameIndex == frame.frame_index);
         CHECK(std::memcmp(pose.position, frame.sent_head.position, sizeof(pose.position)) == 0);
         CHECK(std::memcmp(pose.orientation, frame.sent_head.orientation, sizeof(pose.orientation)) == 0);
-        movedOn += std::fabs(frame.sent_head.position[0] - frame.drawn_head.position[0]) > 0.5f;
         if (frame.outcome == lab::FrameOutcome::Sent)
         {
             CHECK(videoBytes[time] == frame.bytes);
@@ -6371,7 +6373,10 @@ TEST_CASE("Lab records name the sample that each frame was drawn with", "[runtim
     }
     CHECK(sentKeyframes > 0);
     CHECK(sentKeyframes < sent);
-    CHECK(movedOn > 0); // the fault of 1.3.0 is still there, and the records show it
+    // develop sends the head that the submitted views were drawn for, so no record shows a head that moved on.
+    // 1.3.0 sent the newest head instead, and 16 frames here differed. Every record counts, sent or not, so the
+    // number does not depend on which frames reach the client.
+    CHECK(movedOn == 0);
 
     const std::vector<lab::Event> events = folder.Read<lab::Event>("mac-events.labrec", header);
     REQUIRE(events.size() == 2);
@@ -6475,7 +6480,7 @@ TEST_CASE("After a write error no frame carries an old sample id", "[runtime][la
     LabFolder folder("write-error");
     StderrCapture log;
     std::map<int64_t, oxr::protocol::TcpRenderPose> poses;
-    int64_t lastBeforeTheEnd = 0;
+    int64_t endNs = 0;
     {
         LabScene scene;
         VideoChannel video;
@@ -6502,7 +6507,7 @@ TEST_CASE("After a write error no frame carries an old sample id", "[runtime][la
             REQUIRE(std::chrono::steady_clock::now() < deadline);
             recorded.push_back(scene.PlainFrame(peer, kFirstSampleId, static_cast<float>(scene.latest + 1)));
         }
-        lastBeforeTheEnd = scene.latest;
+        endNs = SteadyNowNs(); // every frame submitted from now on is after the end of the records
         REQUIRE(recorded.size() > 10);
         const LabScene::Frame old = recorded[recorded.size() - 10]; // certainly before the end
         for (int i = 0; i < 20; ++i)
@@ -6511,7 +6516,14 @@ TEST_CASE("After a write error no frame carries an old sample id", "[runtime][la
             LabScene::Frame frame = scene.Wait();
             scene.Begin();
             scene.Locate(frame);
+            // Each frame reaches the client before the next one ends, so none is replaced however slow the Mac is.
+            const size_t before = video.FramesWithVideo();
             scene.End(i % 2 == 0 ? frame : old, {}); // also one whose sample was still known
+            const auto arrived = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (video.FramesWithVideo() == before && std::chrono::steady_clock::now() < arrived)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         video.Close();
@@ -6527,14 +6539,16 @@ TEST_CASE("After a write error no frame carries an old sample id", "[runtime][la
         CAPTURE(sample);
         CHECK((id == 0 || id == kFirstSampleId + sample * 11'111'111));
         known += id != 0;
-        if (sample > lastBeforeTheEnd)
+        // By submission time, not by sample: develop sends the drawn head, so the frames that are drawn with
+        // the old pose carry the old sample's x.
+        if (time > endNs)
         {
             CHECK(id == 0);
             ++afterTheEnd;
         }
     }
     CHECK(known > 10);
-    CHECK(afterTheEnd > 10);
+    CHECK(afterTheEnd >= 18); // of 20; each is waited for, so only a failed encode can be missing
 }
 
 TEST_CASE("A layer fixed to the hand does not change the recorded hand", "[runtime][lab][loopback][usb-only]")
