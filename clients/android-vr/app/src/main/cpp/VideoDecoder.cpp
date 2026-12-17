@@ -59,6 +59,22 @@ int64_t SteadyClockNowNs()
 }
 
 #if OXRSYS_LAB
+// Experiment Q1: the headset's separate low-latency component. Quest 3 lists c2.qti.<codec>.decoder.low_latency next to
+// c2.qti.<codec>.decoder, and only the first declares the feature "low-latency"; createDecoderByType picks the second.
+// A headset without it, or a component that refuses the format, falls back to createDecoderByType.
+const char* LowLatencyComponent(protocol::VideoCodec codec)
+{
+    switch (codec)
+    {
+        case protocol::VideoCodec::H264:
+            return "c2.qti.avc.decoder.low_latency";
+        case protocol::VideoCodec::H265:
+            return "c2.qti.hevc.decoder.low_latency";
+        default:
+            return nullptr;
+    }
+}
+
 // In a lab run the client says once per decoder which component, keys and buffers are really used, so that one headset
 // run with the app's log tells it. Output only, nothing changes. Without an order a lab build logs as the normal app.
 bool LabLogs() { return lab::TheRun().IsActive(); }
@@ -173,7 +189,23 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 #endif
 
     // Create decoder for the selected stream codec in local handles before committing.
+#if OXRSYS_LAB
+    const char* lowLatencyName = LowLatencyComponent(videoCodec);
+    newCodec = lowLatencyName != nullptr ? AMediaCodec_createCodecByName(lowLatencyName) : nullptr;
+    const bool byName = newCodec != nullptr;
+    if (byName)
+    {
+        LabLogComponent(newCodec, "createCodecByName");
+    }
+    else
+    {
+        LOGI("Low-latency decoder %s is not available, using createDecoderByType",
+             lowLatencyName != nullptr ? lowLatencyName : "with low latency");
+        newCodec = AMediaCodec_createDecoderByType(mimeType);
+    }
+#else
     newCodec = AMediaCodec_createDecoderByType(mimeType);
+#endif
     if (newCodec == nullptr)
     {
         LOGE("Failed to create %s decoder (%s)", CodecDisplayName(videoCodec), mimeType);
@@ -181,7 +213,10 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         return false;
     }
 #if OXRSYS_LAB
-    LabLogComponent(newCodec, "createDecoderByType");
+    if (!byName)
+    {
+        LabLogComponent(newCodec, "createDecoderByType");
+    }
 #endif
 
     // Configure decoder
@@ -209,7 +244,12 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 
     // Low latency mode (Android 11+)
     AMediaFormat_setInt32(format, "low-latency", 1);
+#if OXRSYS_LAB
+    // Experiment Q1: the Qualcomm keys for HEVC too. The Mac's encoders do not reorder frames for either codec.
+    if (videoCodec == protocol::VideoCodec::H264 || videoCodec == protocol::VideoCodec::H265)
+#else
     if (videoCodec == protocol::VideoCodec::H264)
+#endif
     {
         // Qualcomm (Quest XR2) decoders ignore "low-latency" for H.264 streams whose VUI lacks
         // bitstream_restriction and hold a full DPB (~16 frames, ~220 ms at 72 Hz) before
@@ -226,6 +266,21 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     media_status_t status = AMediaCodec_configure(
         newCodec, format, newOutputWindow, nullptr, 0);
 #if OXRSYS_LAB
+    if (status != AMEDIA_OK && byName)
+    {
+        LOGI("Low-latency decoder %s refused the format (%d), using createDecoderByType", lowLatencyName, status);
+        AMediaCodec_delete(newCodec);
+        newCodec = AMediaCodec_createDecoderByType(mimeType);
+        if (newCodec == nullptr)
+        {
+            LOGE("Failed to create %s decoder (%s)", CodecDisplayName(videoCodec), mimeType);
+            AMediaFormat_delete(format);
+            cleanupLocal();
+            return false;
+        }
+        LabLogComponent(newCodec, "createDecoderByType");
+        status = AMediaCodec_configure(newCodec, format, newOutputWindow, nullptr, 0);
+    }
     LabLogFormat("format asked", format);
 #endif
     AMediaFormat_delete(format);
