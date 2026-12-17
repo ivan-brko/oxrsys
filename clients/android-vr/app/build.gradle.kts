@@ -50,6 +50,23 @@ if (hasAnyReleaseSigning && !hasAllReleaseSigning) {
     )
 }
 
+// Lab build for measuring (-PoxrsysLab=true): own application id and name, so that it installs beside the normal app.
+val stockApplicationId = "net.demonixis.oxrsys.android"
+
+fun labSwitch(name: String): Boolean {
+    val value = providers.gradleProperty(name).orElse("false").get()
+    return value.toBooleanStrictOrNull() ?: error("$name must be true or false, not '$value'")
+}
+
+val oxrsysLab = labSwitch("oxrsysLab")
+val clientApplicationId = providers.gradleProperty("oxrsysApplicationId")
+    .orElse(if (oxrsysLab) "$stockApplicationId.labdev" else stockApplicationId).get()
+val clientLabel = if (oxrsysLab) "OXRSys Lab $oxrsysVersion" else "@string/app_name"
+require(!oxrsysLab || clientApplicationId.startsWith("$stockApplicationId.lab")) {
+    "A lab build must not use the application id '$clientApplicationId': it could replace the normal app. " +
+        "Use $stockApplicationId.lab..."
+}
+
 android {
     namespace = "net.demonixis.oxrsys.android"
     compileSdk = 35
@@ -59,7 +76,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "net.demonixis.oxrsys.android"
+        applicationId = clientApplicationId
+        manifestPlaceholders["oxrsysLabel"] = clientLabel
         minSdk = 29          // Quest 1 minimum
         targetSdk = 32       // Meta recommends targetSdk 32 for Quest
         versionCode = oxrsysBuild
@@ -75,7 +93,9 @@ android {
                     "-DANDROID_STL=c++_shared",
                     "-DANDROID_PLATFORM=android-29",
                     "-DOXRSYS_BUILD=$oxrsysBuild",
-                    "-DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=${preferredDisplayRefreshRateHz.get()}"
+                    "-DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=${preferredDisplayRefreshRateHz.get()}",
+                    "-DOXRSYS_LAB=${if (oxrsysLab) "ON" else "OFF"}",
+                    "-DOXRSYS_ANDROID_APP_ID=$clientApplicationId"
                 )
             }
         }
