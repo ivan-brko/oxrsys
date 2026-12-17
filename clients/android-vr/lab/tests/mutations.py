@@ -185,6 +185,8 @@ FAULTS = [
      "RequestEnd(ExitReason::TrackingLost);", ""),
     ("stop shows one more picture", "motion.Motion.test_safety_stops", "XrApp.cpp",
      "        layerCount = 0;\n        labInterval", "        labInterval"),
+    ("tracking sent after drawing", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "#if !OXRSYS_LAB\n        // Send tracking data\n", "#if 1\n        // Send tracking data\n"),
     ("decoder component not described", "records.Records.test_decoder_is_described_once", "VideoDecoder.cpp",
      'LabLogComponent(newCodec, "createDecoderByType");', ""),
     ("decoder described without an order", "records.Records.test_normal_start_without_order", "VideoDecoder.cpp",

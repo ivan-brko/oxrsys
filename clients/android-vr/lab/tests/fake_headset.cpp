@@ -610,6 +610,7 @@ void AImageReader_delete(AImageReader*) {}
 media_status_t AImageReader_getWindow(AImageReader*, ANativeWindow** window) { *window = (ANativeWindow*)1; return AMEDIA_OK; }
 media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
 {
+    Call call("acquire", DisplayTime()); // the client draws once per refresh
     std::lock_guard<std::mutex> lock(decoderMutex);
     if (pictures.empty())
     {

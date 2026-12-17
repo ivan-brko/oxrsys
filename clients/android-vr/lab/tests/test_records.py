@@ -94,14 +94,19 @@ class Records(ClientTest):
         out = self.client(order_text(), refreshes=600)
         intervals = {v["display_ns"]: v for v in out.records["intervals"]}
         self.assertGreater(len(out.records["samples"]), 590)
+        acquired = 0
         for s in out.records["samples"]:
             locate, header, send = (out.calls[name, s["id"]] for name in ("locate", "header", "send"))
             self.assertLessEqual(s["sample_ns"], locate[0], "sample time is taken before xrLocateViews")
             self.assertLess(locate[1], s["sent_ns"], "sent time is taken after it")
             self.assertLessEqual(s["sent_ns"], header[0], "and before the first byte is sent")
             self.assertLess(header[0], send[0])
+            if ("acquire", s["id"]) in out.calls:  # not before the decoder exists
+                acquired += 1
+                self.assertLess(send[1], out.calls["acquire", s["id"]][0], "the sample is sent before the picture is drawn")
             end = intervals[s["id"]]["end_ns"]
             self.assertLessEqual(out.calls["end", s["id"]][1], end, "end of frame is taken after xrEndFrame")
+        self.assertGreater(acquired, 580)
         outputs = [f for f in out.records["frames"] if f["decoder_output_ns"]]
         self.assertGreater(len(outputs), 590)
         for f in outputs:
