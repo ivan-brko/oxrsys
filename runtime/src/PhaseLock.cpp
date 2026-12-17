@@ -44,6 +44,7 @@ const char* GiveUpReasonName(GiveUpReason reason)
     case GiveUpReason::NoLock: return "no_lock";
     case GiveUpReason::Slide: return "slide";
     case GiveUpReason::Budget: return "budget";
+    case GiveUpReason::Repeats: return "repeats";
     }
     return "unknown";
 }
@@ -72,6 +73,7 @@ Controller::Controller(Settings settings) : settings_(settings)
     targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
     phases_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
+    skipped_.assign(settings_.repeatWindow, 0);
     pending_.reserve(64);
     draining_.reserve(64);
     settings_.retryAfterNs = std::max<int64_t>(settings_.retryAfterNs, 0);
@@ -81,6 +83,9 @@ Controller::Controller(Settings settings) : settings_(settings)
 
 void Controller::ResetGuard()
 {
+    worseSinceNs_ = 0;
+    raiseOnTrial_ = false;
+    raiseBlockedUntilNs_ = 0;
     anchorNs_ = 0;
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
@@ -230,34 +235,86 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         stats_.refreshes += report.refreshes;
         stats_.repeatedRefreshes += report.refreshes - 1;
     }
+    // Decoded a whole period or more before the wake that showed it: by its stamp it was there one wake earlier, so
+    // it was not usable then. Every picture of a lock at too small a margin does this, without a single repeat. Counted
+    // only without a repeat: a picture that came too late after a repeat is already counted by that repeat.
+    const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
+    stats_.skippedWakes += skipped ? 1 : 0;
+    skipped_[repeatNext_] = skipped ? 1 : 0;
     repeats_[repeatNext_] = freeze ? 0 : report.refreshes;
     repeatNext_ = (repeatNext_ + 1) % settings_.repeatWindow;
     repeatCount_ = std::min(repeatCount_ + 1, settings_.repeatWindow);
 }
 
-void Controller::AdaptTarget(int64_t nowNs)
+bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
 {
-    if (repeatCount_ < settings_.repeatWindow || nowNs - lastAdaptNs_ < settings_.adaptEveryNs)
+    if (repeatCount_ < settings_.repeatWindow)
     {
-        return;
+        return false;
     }
-    uint64_t refreshes = 0, repeated = 0;
-    for (uint32_t r : repeats_)
+    // Misses: repeated refreshes, and pictures that skipped a wake (each one shown a refresh late).
+    uint64_t refreshes = 0, missed = 0, skipped = 0;
+    for (size_t i = 0; i < repeats_.size(); ++i)
     {
-        refreshes += r;
-        repeated += r > 0 ? r - 1 : 0;
+        refreshes += repeats_[i];
+        missed += (repeats_[i] > 0 ? repeats_[i] - 1 : 0) + skipped_[i];
+        skipped += skipped_[i];
     }
     if (refreshes == 0)
     {
-        return;
+        return false;
     }
-    const double share = static_cast<double>(repeated) / static_cast<double>(refreshes);
+    const double share = std::min(1.0, static_cast<double>(missed) / static_cast<double>(refreshes));
+    const double period = static_cast<double>(periodNs);
+
+    const double lockedCost = static_cast<double>(targetNs_) + share * period;
+    const double freeCost = period / 2 + settings_.freeMissShare * period;
+    // Only once raising cannot help any more: at the highest target, or after a raise that did not pay.
+    const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_;
+    if (lockedCost > freeCost && cannotRaise)
+    {
+        worseSinceNs_ = worseSinceNs_ == 0 ? nowNs : worseSinceNs_;
+        if (nowNs - worseSinceNs_ >= settings_.worseAfterNs)
+        {
+            targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
+            raiseOnTrial_ = false;
+            GiveUp(GiveUpReason::Repeats, nowNs);
+            return true;
+        }
+    }
+    else
+    {
+        worseSinceNs_ = 0;
+    }
+
     int64_t target = targetNs_;
-    if (share > settings_.raiseRepeatShare)
+    if (static_cast<double>(skipped) > settings_.lagSkippedShare * static_cast<double>(repeatCount_) &&
+        targetNs_ < settings_.maxTargetNs)
+    {
+        // Most pictures are usable only after the wake their stamp aimed at: the margin is short by more than a step,
+        // and one step cannot show it yet. Up by two steps, no trial.
+        target = std::min(targetNs_ + 2 * settings_.targetStepNs, settings_.maxTargetNs);
+        raiseOnTrial_ = false;
+        raiseBlockedUntilNs_ = 0;
+    }
+    else if (raiseOnTrial_)
+    {
+        // The first full window since the raise: did it pay?
+        raiseOnTrial_ = false;
+        if (shareBeforeRaise_ - share < static_cast<double>(settings_.targetStepNs) / period)
+        {
+            target = std::max(targetNs_ - settings_.targetStepNs, settings_.minTargetNs);
+            raiseBlockedUntilNs_ = nowNs + settings_.raiseBlockNs;
+        }
+    }
+    else if (share > settings_.raiseRepeatShare && nowNs - lastAdaptNs_ >= settings_.raiseEveryNs &&
+             nowNs >= raiseBlockedUntilNs_ && targetNs_ < settings_.maxTargetNs)
     {
         target = std::min(targetNs_ + settings_.targetStepNs, settings_.maxTargetNs);
+        raiseOnTrial_ = true;
+        shareBeforeRaise_ = share;
     }
-    else if (share < settings_.lowerRepeatShare)
+    else if (share < settings_.lowerRepeatShare && nowNs - lastAdaptNs_ >= settings_.adaptEveryNs)
     {
         target = std::max(targetNs_ - settings_.targetStepNs, settings_.minTargetNs);
     }
@@ -265,10 +322,12 @@ void Controller::AdaptTarget(int64_t nowNs)
     {
         targetNs_ = target;
         lastAdaptNs_ = nowNs;
-        // Repeats are judged with the new target from here on.
+        // Misses are judged with the new target from here on.
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
     }
+    return false;
 }
 
 int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
@@ -285,6 +344,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         newestArrivalNs_ = 0;
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
         lastMismatchNs_ = 0;
         // Another headset: a fresh start, also after a give-up.
         ResetGuard();
@@ -316,6 +376,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         phaseNext_ = 0;
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
     }
 
     const bool mismatch = lastMismatchNs_ != 0 && lastMismatchNs_ >= newestArrivalNs_;
@@ -367,7 +428,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 
     if (state_ == State::Locked)
     {
-        AdaptTarget(frameNs);
+        AdaptTarget(frameNs, periodNs); // may give up: then this frame's step is the last one until the retry
     }
     return step;
 }
@@ -382,6 +443,7 @@ void Controller::ResetGrid()
     newestArrivalNs_ = 0;
     repeatCount_ = 0;
     std::fill(repeats_.begin(), repeats_.end(), 0);
+    std::fill(skipped_.begin(), skipped_.end(), 0);
     lastMismatchNs_ = 0;
     ResetGuard(); // a give-up stays: the reseed does not come from the headset
     state_ = gaveUpUntilNs_ != 0 ? State::GaveUp : State::NoData;

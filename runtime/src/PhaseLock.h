@@ -45,7 +45,9 @@ struct Settings
 {
     int64_t targetNs = 1'500'000;    // wanted decodedBeforeWake (median)
     int64_t minTargetNs = 1'000'000; // the target is raised when pictures miss their refresh, lowered when they stop
-    int64_t maxTargetNs = 2'500'000;
+    int64_t maxTargetNs = 5'000'000; // as far as phase_sync_target_ms goes: a picture that is usable only some time
+                                     // after its output stamp needs that much more
+
     int64_t targetStepNs = 250'000;
     double gain = 0.1;               // share of the estimated error corrected in one frame
     int64_t maxStepNs = 100'000;     // per frame
@@ -55,11 +57,22 @@ struct Settings
     int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
     double periodTolerance = 0.005;  // relative difference of the display periods that is still accepted
     int64_t lockedNs = 500'000;      // |median error| below this: locked
-    size_t repeatWindow = 90;        // reports over which repeated refreshes are counted
+    size_t repeatWindow = 360;       // reports over which misses are counted (4 s at 90 Hz: a raise is judged on as many)
     double raiseRepeatShare = 0.04;  // more repeated refreshes than this, locked: target up by one step
     double lowerRepeatShare = 0.01;  // fewer: target down by one step
     uint32_t freezeRefreshes = 10;   // a longer gap is a freeze or a slow app, not a matter of phase
-    int64_t adaptEveryNs = 5'000'000'000;
+    int64_t adaptEveryNs = 5'000'000'000;  // between lowerings
+    int64_t raiseEveryNs = 2'000'000'000;  // between raises: from 1 to 5 ms in about 30 s
+    // A raise must pay: the misses (a period each) must fall by at least the step it adds to every picture's wait, or
+    // it is undone and no raise is tried for raiseBlockNs. So a long decoder tail does not buy a few % of repeats with
+    // milliseconds of wait, while a picture usable only some time after its stamp (all of them missing) does climb.
+    int64_t raiseBlockNs = 60'000'000'000;
+    // Locked, a picture waits about the target and a miss costs a period; unlocked, half a period and the misses of the
+    // beat (about 3 %). Locked worse than that for worseAfterNs, once raising cannot help (at maxTargetNs, or raises
+    // blocked): give up (reason repeats).
+    double freeMissShare = 0.03;
+    double lagSkippedShare = 0.5; // more of the reports skipped a wake: raise by two steps at once, without a trial
+    int64_t worseAfterNs = 10'000'000'000;
     // Giving up (see above).
     double noLockPeriods = 0.75;             // moved this many periods since last locked
     int64_t slideWindowNs = 10'000'000'000;  // locked this long, but moved more than slideLimitNs in that time
@@ -97,6 +110,7 @@ enum class GiveUpReason
     NoLock,
     Slide,
     Budget,
+    Repeats, // the misses cost more than the lock saves: worse than unlocked
 };
 
 const char* GiveUpReasonName(GiveUpReason reason);
@@ -116,6 +130,8 @@ struct Stats
     uint32_t lateReports = 0;      // decoded after the wake-up it was aimed at (shown one refresh later)
     uint32_t refreshes = 0;        // refreshes that the used reports cover
     uint32_t repeatedRefreshes = 0; // of these, the ones without a new picture
+    uint32_t skippedWakes = 0;     // reports decoded a whole period or more before their wake: the picture was not
+                                   // usable at the first wake after its stamp (it is usable only some time later)
     bool errorKnown = false;
     double errorMs = 0.0;          // last median error: positive = decoded earlier than the target
     double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
@@ -170,7 +186,8 @@ private:
 
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
     void Use(const Report& report, int64_t nowNs, int64_t periodNs);
-    void AdaptTarget(int64_t nowNs);
+    // Returns true when the lock gave up.
+    bool AdaptTarget(int64_t nowNs, int64_t periodNs);
     // Returns true when the step must not be made (and the lock gave up).
     bool Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked);
     void GiveUp(GiveUpReason reason, int64_t frameNs);
@@ -195,9 +212,14 @@ private:
     size_t phaseNext_ = 0;
     int64_t newestArrivalNs_ = 0;
     std::vector<uint32_t> repeats_; // refreshes of each report, ring of settings_.repeatWindow (0: a freeze, not counted)
+    std::vector<uint8_t> skipped_;  // 1: that report skipped a wake (see Stats::skippedWakes)
     size_t repeatNext_ = 0;
     size_t repeatCount_ = 0;
     int64_t lastAdaptNs_ = 0;
+    int64_t worseSinceNs_ = 0;       // 0: not worse than unlocked
+    bool raiseOnTrial_ = false;      // the last change was a raise, not judged yet
+    double shareBeforeRaise_ = 0.0;
+    int64_t raiseBlockedUntilNs_ = 0;
     int64_t targetNs_ = 0;
     int64_t lastMismatchNs_ = 0;
     State state_ = State::NoData;

@@ -45,7 +45,7 @@ struct ConfigValues
     // client that sends FrameTiming; without one the grid stays as it is. Read per frame.
     bool phaseSync = true;
     // phase_sync_target_ms: how long before the headset's wake-up a picture should be decoded, at
-    // the start (0.5-5). The lock then adapts it between 1 and 2.5 ms by the repeated refreshes.
+    // the start (0.5-5). The lock then adapts it between 1 and 5 ms by the misses (repeats, skipped wakes).
     // Read when streaming starts.
     float phaseSyncTargetMs = 1.5f;
 

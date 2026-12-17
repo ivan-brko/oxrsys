@@ -555,14 +555,14 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
         {
             spdlog::info("OXRSys: phase_sync state={} error={}ms (min {} max {}) target={:.2f}ms "
                          "moved={:+.3f}ms offset={:+.3f}ms reports={} used={} unmatched={} "
-                         "period_mismatch={} invalid={} repeated={}/{} late={}{}",
+                         "period_mismatch={} invalid={} repeated={}/{} late={} skipped={}{}",
                          oxrsys::phase_lock::StateName(stats.state),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMs) : std::string("-"),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMinMs) : std::string("-"),
                          stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMaxMs) : std::string("-"),
                          stats.targetMs, stats.movedMs, stats.offsetMs, stats.reports, stats.used,
                          stats.unmatched, stats.periodMismatches, stats.invalid,
-                         stats.repeatedRefreshes, stats.refreshes, stats.lateReports,
+                         stats.repeatedRefreshes, stats.refreshes, stats.lateReports, stats.skippedWakes,
                          stats.state == oxrsys::phase_lock::State::GaveUp || stats.gaveUp > 0
                              ? fmt::format(" gave_up={} reason={} retry_in={:.0f}s", stats.gaveUp,
                                            oxrsys::phase_lock::GiveUpReasonName(stats.lastGiveUp),

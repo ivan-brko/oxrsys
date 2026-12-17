@@ -574,7 +574,7 @@ StreamingServer::StreamingServer()
     oxrsys::phase_lock::Settings phaseSettings;
     const float targetMs = Config::Get().GetValues().phaseSyncTargetMs;
     phaseSettings.targetNs = static_cast<int64_t>(std::llround(static_cast<double>(targetMs) * 1.0e6));
-    // The target adapts between 1 and 2.5 ms, or around a target set outside that range.
+    // The target adapts between 1 and 5 ms, or around a target set outside that range.
     phaseSettings.minTargetNs = std::min<int64_t>(phaseSettings.minTargetNs, phaseSettings.targetNs);
     phaseSettings.maxTargetNs = std::max<int64_t>(phaseSettings.maxTargetNs, phaseSettings.targetNs);
     phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
