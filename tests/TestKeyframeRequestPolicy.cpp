@@ -99,3 +99,22 @@ TEST_CASE("Keyframe coalescing: reset forgets the previous session", "[keyframe-
     coalescer.Reset();
     CHECK(coalescer.OnRequest(1'001 * kMs));
 }
+
+TEST_CASE("Keyframe coalescing: a client whose decoder could not take the keyframe gets a new one at once",
+          "[keyframe-coalescing]")
+{
+    KeyframeRequestCoalescer coalescer;
+    // A periodic keyframe goes out; the client's decoder has no input buffer for it.
+    coalescer.OnKeyframeSent(1'000 * kMs);
+    // An ordinary request inside the window is still answered by that keyframe...
+    CHECK_FALSE(coalescer.OnRequest(1'010 * kMs));
+    // ...but one that says the keyframe failed forces a new IDR.
+    CHECK(coalescer.OnRequest(1'015 * kMs, true));
+    // While that IDR is pending, further requests coalesce into it, failed keyframe or not.
+    CHECK_FALSE(coalescer.OnRequest(1'020 * kMs, true));
+    CHECK_FALSE(coalescer.OnRequest(1'030 * kMs));
+    coalescer.OnKeyframeSent(1'050 * kMs);
+    // The usual window holds after it, and a new failure is again served at once.
+    CHECK_FALSE(coalescer.OnRequest(1'100 * kMs));
+    CHECK(coalescer.OnRequest(1'110 * kMs, true));
+}
