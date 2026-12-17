@@ -9,6 +9,11 @@
 
 class TrackingReceiver;
 
+namespace oxrsys::phase_lock
+{
+class Controller;
+}
+
 namespace lab
 {
 struct MacFrame;
@@ -27,6 +32,9 @@ public:
     virtual std::string GetClientName() const = 0;
     virtual TrackingReceiver* GetTrackingReceiver() = 0;
     virtual bool SendHaptics(const oxr::protocol::HapticsCommand& command) = 0;
+    // The phase lock of the frame grid to the headset's refresh (phase_sync), or null if this backend has none. Lives
+    // as long as the backend.
+    virtual oxrsys::phase_lock::Controller* GetPhaseLock() { return nullptr; }
     // labFrame: what the session knows about this frame for the lab records. Null when nothing is
     // recorded.
     virtual void SendFrame(FrameSource frameSource, const float* renderHeadOrientation = nullptr,

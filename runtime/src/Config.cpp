@@ -547,6 +547,18 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
             value = ParseString(value);
             values.pacingThread = value == "realtime" ? value : "default";
         }
+        else if (key == "phase_sync")
+        {
+            values.phaseSync = ParseBool(value);
+        }
+        else if (key == "phase_sync_target_ms")
+        {
+            float val;
+            if (ParseFloat(value, val))
+            {
+                values.phaseSyncTargetMs = std::clamp(val, 0.5f, 5.0f);
+            }
+        }
         else if (key == "encoder_helper")
         {
             // Tri-state: "auto" (decide from the measured hardware-encoder

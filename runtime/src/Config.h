@@ -40,6 +40,14 @@ struct ConfigValues
     // late. Set again when the frame period changes; the thread's previous policy comes back when
     // the session ends or the key is switched off. Anything else reads as "default".
     std::string pacingThread = "default";
+    // phase_sync: move the xrWaitFrame grid, by at most 0.1 ms per frame, so that each picture is
+    // decoded on the headset just before the headset's frame picks it up (PhaseLock.h). Needs a
+    // client that sends FrameTiming; without one the grid stays as it is. Read per frame.
+    bool phaseSync = true;
+    // phase_sync_target_ms: how long before the headset's wake-up a picture should be decoded, at
+    // the start (0.5-5). The lock then adapts it between 1 and 2.5 ms by the repeated refreshes.
+    // Read when streaming starts.
+    float phaseSyncTargetMs = 1.5f;
 
     // Out-of-process native-arm64 hardware encoder helper. When the runtime
     // dylib is loaded by an x86_64/Rosetta host it cannot reach VideoToolbox's

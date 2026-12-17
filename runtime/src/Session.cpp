@@ -523,6 +523,50 @@ void Session::RestorePacingThreadLocked()
     spdlog::info("OXRSys: Session pacing_thread previous policy restored={}", ok);
 }
 
+void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
+                              std::chrono::nanoseconds period,
+                              bool gridSeeded)
+{
+    std::shared_lock streamingLock(streamingServerMutex_);
+    oxrsys::phase_lock::Controller* phaseLock =
+        streamingServer_ != nullptr ? streamingServer_->GetPhaseLock() : nullptr;
+    if (phaseLock == nullptr)
+    {
+        return;
+    }
+    if (gridSeeded)
+    {
+        phaseLock->ResetGrid();
+    }
+    const int64_t nowNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    if (Config::Get().GetValues().phaseSync)
+    {
+        nextFrameDeadline_ += std::chrono::nanoseconds(phaseLock->OnFrame(nowNs, period.count()));
+    }
+
+    // Once a second: the phase error and what the lock did, also when it has nothing to do.
+    if (nowNs - lastPhaseLockLogNs_ >= 1'000'000'000)
+    {
+        lastPhaseLockLogNs_ = nowNs;
+        const oxrsys::phase_lock::Stats stats = phaseLock->TakeStats();
+        if (stats.reports > 0 || stats.invalid > 0 ||
+            stats.state != oxrsys::phase_lock::State::NoData)
+        {
+            spdlog::info("OXRSys: phase_sync state={} error={}ms (min {} max {}) target={:.2f}ms "
+                         "moved={:+.3f}ms offset={:+.3f}ms reports={} used={} unmatched={} "
+                         "period_mismatch={} invalid={} repeated={}/{} late={}",
+                         oxrsys::phase_lock::StateName(stats.state),
+                         stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMs) : std::string("-"),
+                         stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMinMs) : std::string("-"),
+                         stats.errorKnown ? fmt::format("{:+.3f}", stats.errorMaxMs) : std::string("-"),
+                         stats.targetMs, stats.movedMs, stats.offsetMs, stats.reports, stats.used,
+                         stats.unmatched, stats.periodMismatches, stats.invalid,
+                         stats.repeatedRefreshes, stats.refreshes, stats.lateReports);
+        }
+    }
+}
+
 XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* frameState)
 {
     if (frameWaitInfo != nullptr && frameWaitInfo->type != XR_TYPE_FRAME_WAIT_INFO)
@@ -571,11 +615,13 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     UpdatePacingThread(targetFrameTime);
     auto now = std::chrono::steady_clock::now();
 
+    bool gridSeeded = false;
     if (nextFrameDeadline_.time_since_epoch().count() == 0 || pacingPeriod_ != targetFrameTime)
     {
         // First frame, or the negotiated refresh changed: (re)seed the grid.
         pacingPeriod_ = targetFrameTime;
         nextFrameDeadline_ = now + targetFrameTime;
+        gridSeeded = true;
     }
     else
     {
@@ -591,8 +637,14 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
         if (now - nextFrameDeadline_ > 2 * targetFrameTime)
         {
             nextFrameDeadline_ = now + targetFrameTime;
+            gridSeeded = true;
         }
     }
+
+    // phase_sync: shift the grid towards the headset's refresh, by at most 0.1 ms per frame
+    // (PhaseLock.h). Without timing reports from the headset the shift is 0 and the grid is the
+    // plain one above.
+    UpdatePhaseLock(now, targetFrameTime, gridSeeded);
 
     // Frame-pacing diagnostic: actual inter-WaitFrame interval statistics prove the
     // cadence locks to the negotiated period (e.g. ~13.9ms @72Hz, ~11.1ms @90Hz)

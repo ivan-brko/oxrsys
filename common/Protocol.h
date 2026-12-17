@@ -477,6 +477,8 @@ enum class ControlType : uint8_t
     NackRequest = 0x85,        // Client → Server: retransmit specific packets
     StreamConfigUpdate = 0x86, // Server → Client: live encoded stream dimensions changed
     StreamConfigAck = 0x87,    // Client → Server: decoder accepted/rejected the update
+    // Lab value, far from the upstream sequence so that a new upstream type does not collide with it.
+    FrameTiming = 0xA1,        // Client → Server: when a shown picture was decoded against the refresh (phase_sync)
 };
 
 enum StreamConfigUpdateFlags : uint32_t
@@ -568,6 +570,25 @@ struct StreamConfigUpdate
     float foveationEdgeRatioX = 1.0f;
     float foveationEdgeRatioY = 1.0f;
 };
+
+// Sent by the client for every picture that it shows for the first time, on the control channel (a UDP datagram, or
+// a TcpRecordType::Control record over USB ADB). A server that does not know the type drops it: the control handler
+// ignores unknown types. Fields after FRAME_TIMING_BASE_SIZE may be appended later; a receiver reads what it knows,
+// and a sender of a shorter version leaves the rest zero.
+struct FrameTiming
+{
+    ControlType type = ControlType::FrameTiming;
+    uint8_t version = 1;
+    uint16_t refreshes = 1;          // refreshes since the previous new picture, this one included: 2 = one repeat
+    uint32_t displayPeriodNs = 0;    // XrFrameState.predictedDisplayPeriod of the client
+    int64_t presentationTimeNs = 0;  // the picture's presentationTimeNs from the server, echoed (microsecond precision)
+    int32_t decodedBeforeWakeNs = 0; // client clock: return of the xrWaitFrame of the refresh that shows the picture,
+                                     // minus the decoder's output of it. Negative: decoded after that wake-up, but before
+                                     // the picture was picked up in the same refresh
+    uint32_t sequence = 0;           // counts the reports of one connection; a gap is a lost report
+};
+
+constexpr uint32_t FRAME_TIMING_BASE_SIZE = 24;
 
 struct StreamConfigAck
 {
