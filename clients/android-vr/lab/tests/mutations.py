@@ -194,6 +194,8 @@ FAULTS = [
     ("Qualcomm keys only for H.264", "records.Records.test_low_latency_component_and_its_fallbacks",
      "VideoDecoder.cpp", "videoCodec == protocol::VideoCodec::H264 || videoCodec == protocol::VideoCodec::H265",
      "videoCodec == protocol::VideoCodec::H264"),
+    ("no operating rate", "records.Records.test_decoder_is_described_once", "VideoDecoder.cpp",
+     'AMediaFormat_setInt32(format, "operating-rate", kLabOperatingRate);', ""),
     ("decoder component not described", "records.Records.test_decoder_is_described_once", "VideoDecoder.cpp",
      'LabLogComponent(newCodec, "createCodecByName");', ""),
     ("decoder described without an order", "records.Records.test_normal_start_without_order", "VideoDecoder.cpp",

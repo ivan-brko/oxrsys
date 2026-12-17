@@ -59,6 +59,8 @@ int64_t SteadyClockNowNs()
 }
 
 #if OXRSYS_LAB
+constexpr int32_t kLabOperatingRate = 32767;
+
 // Experiment Q1: the headset's separate low-latency component. Quest 3 lists c2.qti.<codec>.decoder.low_latency next to
 // c2.qti.<codec>.decoder, and only the first declares the feature "low-latency"; createDecoderByType picks the second.
 // A headset without it, or a component that refuses the format, falls back to createDecoderByType.
@@ -261,6 +263,11 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
     }
     AMediaFormat_setInt32(format, "priority", 0); // realtime
+#if OXRSYS_LAB
+    // Experiment Q2: decode as fast as the component can, not at the clock it would choose for the stream's frame rate.
+    // 32767 (Short.MAX_VALUE) is the value Android documents for "as fast as possible"; ALVR asks for i32::MAX.
+    AMediaFormat_setInt32(format, "operating-rate", kLabOperatingRate);
+#endif
 
     // Configure with the AImageReader's surface as output
     media_status_t status = AMediaCodec_configure(
