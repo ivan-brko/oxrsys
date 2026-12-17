@@ -2211,6 +2211,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         metrics.frameNumber = frameNumberCounter_.fetch_add(1);
         metrics.timestampNs = timestampNs;
         metrics.frameDropped = true;
+        metrics.noSlotDropNs = ToNanoseconds(Clock::now());
         if (frameCallback)
         {
             frameCallback(metrics);
@@ -2973,15 +2974,18 @@ bool VideoEncoder::InitializeFrom(const SessionSettings& settings, const Graphic
 
 bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
 {
-    // encodeDoneNs is 0 for a frame dropped before encode (no slot, no snapshot ...): not the encoder's doing.
-    // A frame dropped with encodeDoneNs set went through the encoder and failed there.
-    if (!realTimeUnset_ || metrics.encodeDoneNs == 0)
+    // A frame dropped with encodeDoneNs set went through the encoder and failed there. One dropped because all
+    // slots were still in the encoder (noSlotDropNs) is the encoder's backpressure: in its worst slow state
+    // (340 ms per frame beside six 4K sessions) 81 of 90 frames per second end so, and the encoder itself fails
+    // none. Both count as slow. Other drops before encode (no snapshot, missing texture) do not count.
+    const int64_t failedNs = metrics.frameDropped ? (metrics.encodeDoneNs != 0 ? metrics.encodeDoneNs : metrics.noSlotDropNs) : 0;
+    if (!realTimeUnset_ || (metrics.encodeDoneNs == 0 && failedNs == 0))
     {
         return false;
     }
     std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
     const bool hadBaseline = stallWatchdog_.HasBaseline();
-    const bool trip = metrics.frameDropped ? stallWatchdog_.ObserveFailed(metrics.encodeDoneNs)
+    const bool trip = metrics.frameDropped ? stallWatchdog_.ObserveFailed(failedNs)
                                            : stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
     if (!hadBaseline && stallWatchdog_.HasBaseline())
     {

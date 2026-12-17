@@ -39,10 +39,10 @@ struct Settings
     // measured only once enough frames finish) would otherwise set a threshold that nothing reaches. The
     // calm levels measured are 6-10 ms at 2272x1264; 20 ms puts the threshold at 30 ms at most.
     double maxBaselineMs = 20.0;
-    // Trip when at least aboveFraction of the frames submitted to the encoder that finished or failed in the
-    // last windowNs were above the threshold or failed, and there were at least minWindowFrames of them.
-    // A frame the encoder failed counts as above: in its worst slow state most frames fail, and those that
-    // finish are too few to judge by.
+    // Trip when at least aboveFraction of the frames that finished, failed in the encoder or found no free
+    // encoder slot in the last windowNs were above the threshold or failed, and there were at least
+    // minWindowFrames of them. Failed and no-slot frames count as above: in the worst slow state most frames
+    // find no slot, and those that finish are too few to judge by.
     int64_t windowNs = 2'000'000'000;
     double aboveFraction = 0.8;
     size_t minWindowFrames = 30;
@@ -58,9 +58,9 @@ public:
     // One frame that the encoder finished and did not drop. Returns true once, for the frame at which
     // the last settings.windowNs have been slow enough.
     bool Observe(int64_t nowNs, double callbackMs) { return Frame(nowNs, callbackMs, false); }
-    // One frame that was submitted to the encoder and failed there (dropped by the encoder, or an error in
-    // its callback). Not for frames dropped before encode. Counts as above the threshold; not part of
-    // the early level.
+    // One frame that failed in the encoder (dropped by it, or an error in its callback), or was dropped
+    // because every slot was still in the encoder (its backpressure). Not for other drops before encode.
+    // Counts as above the threshold; not part of the early level.
     bool ObserveFailed(int64_t nowNs) { return Frame(nowNs, 0.0, true); }
 
     // After a renewal that did not happen: the same early level, and another settings.windowNs of slow frames

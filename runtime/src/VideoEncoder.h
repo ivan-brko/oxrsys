@@ -55,6 +55,9 @@ public:
         int64_t encodeStartNs = 0;
         int64_t copyDoneNs = 0;
         int64_t encodeDoneNs = 0;
+        // Steady clock, set only for a frame dropped because every slot was still in the encoder: the encoder's
+        // backpressure, so the stall watchdog counts it as slow. 0 otherwise.
+        int64_t noSlotDropNs = 0;
     };
 
     struct FoveationSettings

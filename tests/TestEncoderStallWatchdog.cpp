@@ -395,7 +395,7 @@ TEST_CASE("A retired encoder drains without the encoder mutex held", "[encoder][
     CHECK_FALSE(encoder->guardHeldDuringShutdown);
 }
 
-TEST_CASE("Stall watchdog trips when most frames fail in the encoder (6 4K rivals: 81 of 90 failed)", "[encoder][watchdog]")
+TEST_CASE("Stall watchdog trips when most frames fail or find no encoder slot (6 4K rivals: 81 of 90)", "[encoder][watchdog]")
 {
     std::mt19937 rng(5);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
