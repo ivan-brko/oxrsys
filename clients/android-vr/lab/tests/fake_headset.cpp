@@ -72,6 +72,9 @@ struct Options
     long silent_until = 0;      // and then again
     long boot_follows = 0;      // CLOCK_BOOTTIME advances by one period per refresh, as on a headset
     long rates = 0;             // the display starts at 72 Hz, and a requested rate comes 3 refreshes later
+    long rate_after_ms = 0;     // or that many real milliseconds later, as on a Quest
+    long mac_from_ms = 0;       // the Mac accepts no connection in the first real milliseconds
+    long real_time = 0;         // one refresh per period of real time, for the timers of the client
     long stop_at = 0;           // the OpenXR session stops
     long pause_at = 0;          // Android pauses the app
     long boot_jump_at = 0;      // the headset sleeps for an hour: only CLOCK_BOOTTIME goes on
@@ -118,6 +121,7 @@ static void FlushFiles()
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+static const int64_t startNs = SteadyNs();
 
 // One call of the client with the times of its start and end. Takes 20 us, so that a stamp on the wrong side is seen.
 class Call
@@ -304,7 +308,8 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
     const int port = ntohs(((const sockaddr_in*)address)->sin_port);
     const uint32_t ip = ntohl(((const sockaddr_in*)address)->sin_addr.s_addr);
     Log("FAKE connect %s port %d at refresh %ld", ip == INADDR_LOOPBACK ? "loopback" : "ELSEWHERE", port, refresh);
-    if (ip != INADDR_LOOPBACK || port == protocol::SPATIAL_PORT)
+    if (ip != INADDR_LOOPBACK || port == protocol::SPATIAL_PORT ||
+        SteadyNs() - startNs < options.mac_from_ms * 1000000)
     {
         errno = ECONNREFUSED;
         return -1;
@@ -717,6 +722,7 @@ static XrResult ConvertTime(XrInstance, const struct timespec* time, XrTime* xrT
 }
 static float displayRate = 72, requestedRate = 72;
 static long rateChangeAt = 0;
+static int64_t rateChangeNs = 0;
 static XrResult ListRates(XrSession, uint32_t capacity, uint32_t* count, float* rates)
 {
     *count = 3;
@@ -729,6 +735,7 @@ static XrResult RequestRate(XrSession, float rate)
     Log("FAKE the app asks for %.0f Hz, the display has %.0f Hz", rate, displayRate);
     requestedRate = rate;
     rateChangeAt = refresh + 3;
+    rateChangeNs = SteadyNs() + options.rate_after_ms * 1000000;
     return XR_SUCCESS;
 }
 static XrResult CreateHandTracker(XrSession, const XrHandTrackerCreateInfoEXT*, XrHandTrackerEXT* tracker) { *tracker = (XrHandTrackerEXT)1; return XR_SUCCESS; }
@@ -855,6 +862,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
     MacFrame();
     ++refresh;
+    if (options.real_time) usleep(kPeriodNs / 1000);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
@@ -864,7 +872,11 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (IsSilent()) usleep(1000);
     if (options.rates)
     {
-        if (refresh == rateChangeAt) displayRate = requestedRate;
+        if (options.rate_after_ms == 0 ? refresh == rateChangeAt : rateChangeNs != 0 && SteadyNs() >= rateChangeNs)
+        {
+            displayRate = requestedRate;
+            rateChangeNs = 0;
+        }
         periodNs = (int64_t)std::llround(1e9 / displayRate);
     }
     displayTime += periodNs;
@@ -970,7 +982,7 @@ int main(int count, char** arguments)
         OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
-        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(stop_at), OPTION(pause_at),
+        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};
     for (int i = 2; i < count; ++i)

@@ -32,8 +32,6 @@ require(Regex("""\d+\.\d+\.\d+""").matches(oxrsysVersion)) {
 val oxrsysBuild = oxrsysVersionConfig["OXRSYS_BUILD"]?.toIntOrNull()
     ?: error("OXRSYS_BUILD must be an integer in ${oxrsysVersionFile.path}")
 
-val preferredDisplayRefreshRateHz =
-    providers.gradleProperty("oxrsysAndroidDisplayRefreshRateHz").orElse("72")
 
 val releaseSigning = mapOf(
     "STORE_FILE" to providers.environmentVariable("OXRSYS_ANDROID_STORE_FILE").orNull,
@@ -69,6 +67,10 @@ val clientApplicationId = providers.gradleProperty("oxrsysApplicationId")
             else if (oxrsysLab) "$stockApplicationId.labdevplain" else stockApplicationId).get()
 val clientLabel = if (oxrsysLabMotion) "OXRSys LAB MOTION"
     else if (oxrsysLab) "OXRSys Lab $oxrsysVersion" else "@string/app_name"
+// Lab builds ask for 90 Hz already when the session is created: starting at 72 Hz, the switch to 90 Hz can come too late
+// for the first connection. The normal app keeps the default of upstream.
+val preferredDisplayRefreshRateHz =
+    providers.gradleProperty("oxrsysAndroidDisplayRefreshRateHz").orElse(if (oxrsysLab) "90" else "72")
 require(!oxrsysLab || clientApplicationId.startsWith("$stockApplicationId.lab")) {
     "A lab build must not use the application id '$clientApplicationId': it could replace the normal app. " +
         "Use $stockApplicationId.lab..."

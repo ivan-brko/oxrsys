@@ -9,6 +9,7 @@ NDK="${ANDROID_NDK:-$SDK/ndk/28.2.13676358}"
 NDK_BIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 CMAKE="$SDK/cmake/3.22.1/bin/cmake"
 STOCK_ID=net.demonixis.oxrsys.android
+LAB_DISPLAY_RATE_HZ=90 # what lab builds ask for at the start, as in app/build.gradle.kts
 [ -d "${OPENXR_SRC:-}/include/openxr" ] \
   || { echo "ERROR: set OPENXR_SRC to a checkout of OpenXR-SDK release-1.1.57" >&2; exit 1; }
 

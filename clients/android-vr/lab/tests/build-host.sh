@@ -15,13 +15,15 @@ for file in "$SOURCES"/Lab*.cpp; do
   [ -e "$file" ] && [ "$(basename "$file")" != LabMotion.cpp ] && FILES+=("$(basename "$file" .cpp)")
 done
 case " $* " in *" -DOXRSYS_LAB_MOTION=1 "*) FILES+=(LabMotion) ;; esac
+RATE=72 # as the packages: lab builds start at another rate
+case " $* " in *" -DOXRSYS_LAB=1 "*) RATE=$LAB_DISPLAY_RATE_HZ ;; esac
 pids=()
 for file in "${FILES[@]}" fake_headset; do
   path="$SOURCES/$file.cpp"; [ $file = fake_headset ] && path="$LAB_DIR/tests/fake_headset.cpp"
   clang++ -std=c++20 -O1 -g -w -include "$LAB_DIR/tests/android_shim.h" -I"$SOURCES" -I"$REPO_DIR/common" \
     -I"$OUT/gen" -I"$OPENXR_SRC/include" -I"$OUT/ndk" -I"$LAB_DIR/tests/shim" -I"$NDK/sources/android/native_app_glue" \
     -DXR_USE_PLATFORM_ANDROID -DXR_USE_GRAPHICS_API_OPENGL_ES -DXR_USE_TIMESPEC -DOXRSYS_LAB_WRITE_PERIOD_MS=10 -DOXRSYS_BUILD=1 \
-    -DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=72 -DOXRSYS_ANDROID_APP_ID="\"$STOCK_ID.labtest\"" "$@" \
+    -DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=$RATE -DOXRSYS_ANDROID_APP_ID="\"$STOCK_ID.labtest\"" "$@" \
     -c "$path" -o "$OUT/$file.o" &
   pids+=($!)
 done

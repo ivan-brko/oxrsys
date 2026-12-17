@@ -69,6 +69,12 @@ while kill -0 "$GRADLE" 2>/dev/null; do
 done
 wait "$GRADLE" || { tail -40 "$OUT/gradle.log"; echo "ERROR: Gradle failed, see $OUT/gradle.log"; exit 1; }
 
+# The display rate that the native code of this package asks for at the start.
+CACHE="$(grep -l "^OXRSYS_ANDROID_APP_ID:STRING=$ID\$" "$CLIENT_DIR"/app/.cxx/*/*/arm64-v8a/CMakeCache.txt | xargs ls -t | head -1)"
+RATE="$(sed -n 's/^OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ:STRING=//p' "$CACHE")"
+WANT=72; [ "$MODE" = normal ] || WANT=$LAB_DISPLAY_RATE_HZ
+[ "$RATE" = "$WANT" ] || { echo "FAIL the package asks for $RATE Hz at the start, not $WANT Hz"; exit 1; }
+echo "ok   asks for $RATE Hz at the start"
 APK="$OUT/oxrsys-develop-lab-$MODE.apk"
 cp "$CLIENT_DIR/app/build/outputs/apk/optimizedRelease/app-optimizedRelease.apk" "$APK"
 echo "Ports seen:"; cut -d' ' -f3- "$LISTENERS" | sort | uniq -c
