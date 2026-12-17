@@ -158,6 +158,8 @@ private:
     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
     void SendLatencyReport();
     void RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown = false);
+    // Render thread: builds a new decoder when the current one has stopped working (DecoderHealth.h).
+    void RebuildDecoderIfDead(int64_t nowNs);
     float GetCurrentRefreshRateHz() const;
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
@@ -488,6 +490,9 @@ private:
     // Set when a piece of a keyframe could not be queued: ask again at once, without the cooldown.
     std::atomic<bool> keyframeSubmitFailed_{false};
     uint32_t decodedFrameCount_ = 0;
+    int64_t lastDecoderRebuildNs_ = 0; // render thread
+    int64_t lastDecoderDrawNs_ = 0;    // render thread: when RenderFrame last asked the decoder for a picture
+    uint32_t decoderRebuilds_ = 0;     // render thread, per connection
 
     struct ShellControllerInput
     {

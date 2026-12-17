@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Tests of the lab code that needs no headset and no other file of the Quest client.
 
+#include "DecoderHealth.h"
 #include "LabMotion.h"
 #include "LabOrder.h"
 #include "LabRecorder.h"
@@ -112,6 +113,24 @@ static void TestOrder()
     CHECK(Take(Replace(Good(), "created_s=1799999990", "created_s=1799999880")) == OrderResult::Accepted);
     CHECK(Take(Replace(Good(), "end_s=1800000300", "end_s=1800001490")) == OrderResult::Accepted);
 
+    // The optional eighth line puts a fault into the decoder. Without it there is none.
+    CHECK(order.decoderFault == DecoderFault::None);
+    Order faulty;
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\n", kBuiltIn, &faulty) == OrderResult::Accepted);
+    CHECK(faulty.decoderFault == DecoderFault::RefuseFirstInput);
+    faulty = {};
+    CHECK(Take(Good() + "decoder_fault=first_keyframe_without_parameters\n", kBuiltIn, &faulty) ==
+          OrderResult::Accepted);
+    CHECK(faulty.decoderFault == DecoderFault::FirstKeyframeWithoutParameters);
+    CHECK(Take(Good() + "decoder_fault=other\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\nx=1\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\ndecoder_fault=refuse_first_input\n") ==
+          OrderResult::Refused);
+    CHECK(Take(Replace(Good(), "end_s=1800000300\n", "decoder_fault=refuse_first_input\nend_s=1800000300\n")) ==
+          OrderResult::Refused);
+
     std::string reason;
     CHECK(TakeOrder((folder + "/no-such-file").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::None);
 
@@ -130,6 +149,44 @@ static void TestOrder()
     CHECK(symlink((folder + "/target").c_str(), (folder + "/link").c_str()) == 0);
     CHECK(TakeOrder((folder + "/link").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::Refused);
     CHECK(Exists(folder + "/target"));
+}
+
+// --- Decoder health -------------------------------------------------------------------------------------------------
+
+static void TestDecoderHealth()
+{
+    using namespace oxr::decoder_health;
+    constexpr int64_t ms = 1000000;
+    const int64_t now = 100000 * ms;
+    CHECK(Evaluate({}, now, 0, now) == Rebuild::No);
+
+    State failed;
+    failed.failed = true;
+    CHECK(Evaluate(failed, now, 0, 0) == Rebuild::Failed);
+    CHECK(Evaluate(failed, now, now - 999 * ms, now) == Rebuild::No); // at most one new decoder a second
+    CHECK(Evaluate(failed, now, now - 1000 * ms, now) == Rebuild::Failed);
+
+    State keyframe;
+    keyframe.keyframeWithoutOutputNs = now - 499 * ms;
+    CHECK(Evaluate(keyframe, now, 0, now) == Rebuild::No);
+    keyframe.keyframeWithoutOutputNs = now - 500 * ms;
+    CHECK(Evaluate(keyframe, now, 0, now) == Rebuild::NoPictureAfterKeyframe);
+    // Only while the app draws: else the full image reader stops the decoder, and that is no fault of the decoder.
+    CHECK(Evaluate(keyframe, now, 0, now - 200 * ms) == Rebuild::NoPictureAfterKeyframe);
+    CHECK(Evaluate(keyframe, now, 0, now - 201 * ms) == Rebuild::No);
+    CHECK(Evaluate(keyframe, now, 0, 0) == Rebuild::No);
+
+    // Refusals count from the first to the latest, without a buffer taken in between: one refusal long ago is no reason.
+    State refused;
+    refused.inputRefusedFirstNs = now - 5000 * ms;
+    refused.inputRefusedLastNs = now - 5000 * ms;
+    CHECK(Evaluate(refused, now, 0, now) == Rebuild::No);
+    refused.inputRefusedLastNs = refused.inputRefusedFirstNs + 999 * ms;
+    CHECK(Evaluate(refused, now, 0, now) == Rebuild::No);
+    refused.inputRefusedLastNs = refused.inputRefusedFirstNs + 1000 * ms;
+    CHECK(Evaluate(refused, now, 0, now) == Rebuild::InputRefused);
+
+    CHECK(std::string(Text(Rebuild::Failed)) == "it reported an error");
 }
 
 // --- Records --------------------------------------------------------------------------------------------------------
@@ -414,6 +471,7 @@ int main()
     char name[] = "/tmp/lab_test.XXXXXX";
     folder = mkdtemp(name);
     TestOrder();
+    TestDecoderHealth();
     TestPieces();
     TestRing();
     TestFrames();

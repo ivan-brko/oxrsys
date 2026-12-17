@@ -94,6 +94,13 @@ struct Options
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
     long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
+    // Decoders that stop working. Only the first codec of the process has these faults; a new one works.
+    long codec_error_at = 0;    // from the n-th input buffer asked for, every call returns AMEDIA_ERROR_UNKNOWN
+    long codec_stuck_at = 0;    // from the n-th input buffer asked for, nothing comes out any more
+    long codec_stuck_takes = 0; // and after that many more buffers taken, none is free any more
+    long strict_parameters = 0; // 1: a keyframe slice without both parameter sets in its buffer puts the codec into
+                                // its error state, as the Quest's decoder seems to do
+    long first_input_after_us = 0; // a new codec has its first input buffer only this long after start
 } options;
 
 static std::string folder;
@@ -513,7 +520,9 @@ static uint8_t inputBuffer[4096];
 
 static void WaitForPicture(int64_t presentationTimeUs)
 {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.lose_every ? 20 : 2000);
+    const bool faults = options.lose_every || options.codec_error_at || options.codec_stuck_at ||
+                        options.strict_parameters || options.first_input_after_us;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(faults ? 20 : 2000);
     std::unique_lock<std::mutex> lock(decoderMutex);
     decoderWake.wait_until(lock, until, [&] { return !pictures.empty() && pictures.back() >= presentationTimeUs; });
 }
@@ -537,7 +546,27 @@ struct AMediaCodec
     std::string name;
     AMediaFormat configured;
     bool refuses = false;
+    long number = 0;              // 1 for the first codec of the process
+    long asked = 0;               // input buffers asked for
+    long takenWhileStuck = 0;
+    bool failed = false;          // in its error state
+    bool stuck = false;
+    long errorReturns = 0;        // calls that returned an error
+    long inputs = 0;              // buffers with data queued
+    std::chrono::steady_clock::time_point started;
 };
+static long codecsMade = 0;
+
+static AMediaCodec* MakeCodec(std::string name, bool refuses)
+{
+    std::lock_guard<std::mutex> lock(decoderMutex);
+    auto* codec = new AMediaCodec{std::move(name), {}, refuses};
+    codec->number = ++codecsMade;
+    Log("FAKE codec %ld made", codec->number);
+    return codec;
+}
+
+static bool Faulty(const AMediaCodec* codec) { return codec->number == 1; }
 
 extern "C"
 {
@@ -553,11 +582,11 @@ const char* AMediaFormat_toString(AMediaFormat* format)
 }
 AMediaCodec* AMediaCodec_createDecoderByType(const char* mime)
 {
-    return new AMediaCodec{std::string("c2.fake.") + (strcmp(mime, "video/avc") == 0 ? "avc" : "hevc") + ".decoder", {}};
+    return MakeCodec(std::string("c2.fake.") + (strcmp(mime, "video/avc") == 0 ? "avc" : "hevc") + ".decoder", false);
 }
 AMediaCodec* AMediaCodec_createCodecByName(const char* name)
 {
-    return options.low_latency == 0 ? nullptr : new AMediaCodec{name, {}, options.low_latency == 2};
+    return options.low_latency == 0 ? nullptr : MakeCodec(name, options.low_latency == 2);
 }
 media_status_t AMediaCodec_getName(AMediaCodec* codec, char** name) { *name = strdup(codec->name.c_str()); return AMEDIA_OK; }
 void AMediaCodec_releaseName(AMediaCodec*, char* name) { free(name); }
@@ -567,20 +596,93 @@ media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* for
     codec->configured.values = format->values;
     return AMEDIA_OK;
 }
-media_status_t AMediaCodec_start(AMediaCodec*) { return AMEDIA_OK; }
+media_status_t AMediaCodec_start(AMediaCodec* codec) { codec->started = std::chrono::steady_clock::now(); return AMEDIA_OK; }
 media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
-media_status_t AMediaCodec_delete(AMediaCodec* codec) { delete codec; return AMEDIA_OK; }
+media_status_t AMediaCodec_delete(AMediaCodec* codec)
+{
+    {
+        std::lock_guard<std::mutex> lock(decoderMutex);
+        Log("FAKE codec %ld deleted after %ld error returns", codec->number, codec->errorReturns);
+    }
+    delete codec;
+    return AMEDIA_OK;
+}
 AMediaFormat* AMediaCodec_getInputFormat(AMediaCodec* codec) { return new AMediaFormat{codec->configured.values, ""}; }
 AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return new AMediaFormat{{{"mime", "string(video/raw)"}}, ""}; }
 uint8_t* AMediaCodec_getInputBuffer(AMediaCodec*, size_t, size_t* size) { *size = sizeof(inputBuffer); return inputBuffer; }
-ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
+ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec* codec, int64_t timeoutUs)
 {
     static long piece = 0;
+    {
+        std::lock_guard<std::mutex> lock(decoderMutex);
+        ++codec->asked;
+        if (Faulty(codec) && options.codec_error_at && codec->asked >= options.codec_error_at && !codec->failed)
+        {
+            codec->failed = true;
+            Log("FAKE codec %ld goes into its error state", codec->number);
+        }
+        if (Faulty(codec) && options.codec_stuck_at && codec->asked >= options.codec_stuck_at && !codec->stuck)
+        {
+            codec->stuck = true;
+            Log("FAKE codec %ld is stuck", codec->number);
+        }
+        if (codec->failed)
+        {
+            ++codec->errorReturns;
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        if (codec->stuck && codec->takenWhileStuck++ >= options.codec_stuck_takes)
+        {
+            return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+        }
+    }
+    if (options.first_input_after_us)
+    {
+        const auto ready = codec->started + std::chrono::microseconds(options.first_input_after_us);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < ready)
+        {
+            if (now + std::chrono::microseconds(timeoutUs) < ready)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(timeoutUs));
+                return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+            }
+            std::this_thread::sleep_until(ready);
+        }
+    }
     return options.lose_every != 0 && ++piece % options.lose_every == 0 ? -1 : 0;
 }
-media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t, size_t size, uint64_t timeUs, uint32_t)
+// Pieces are 64 bytes; byte 4 is the NAL header (type << 1), byte 5 says whether it is the last piece of the picture.
+static bool HasPiece(size_t size, uint8_t type)
+{
+    for (size_t at = 0; at + 64 <= size; at += 64)
+    {
+        if (inputBuffer[at + 4] == (type << 1)) return true;
+    }
+    return false;
+}
+media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* codec, size_t, off_t, size_t size, uint64_t timeUs, uint32_t)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
+    if (codec->failed)
+    {
+        ++codec->errorReturns;
+        return AMEDIA_ERROR_UNKNOWN;
+    }
+    if (options.strict_parameters && HasPiece(size, 19) && !(HasPiece(size, 32) && HasPiece(size, 33)))
+    {
+        codec->failed = true;
+        Log("FAKE codec %ld got a keyframe without its parameter sets and goes into its error state", codec->number);
+        return AMEDIA_OK; // as MediaCodec: the error shows in the next calls
+    }
+    if (size > 0 && codec->inputs++ == 0)
+    {
+        Log("FAKE codec %ld first input: %s", codec->number, HasPiece(size, 19) ? "keyframe" : "no keyframe");
+    }
+    if (codec->stuck)
+    {
+        return AMEDIA_OK; // taken, but nothing comes out
+    }
     // Every piece is 64 bytes, and the client may put several into one buffer: the last one says whether the picture
     // is complete.
     if (size >= 64 && inputBuffer[size - 64 + 5] != 0) // the last piece of a picture
@@ -590,9 +692,14 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t, size_t 
     }
     return AMEDIA_OK;
 }
-ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec*, AMediaCodecBufferInfo* info, int64_t timeoutUs)
+ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec* codec, AMediaCodecBufferInfo* info, int64_t timeoutUs)
 {
     std::unique_lock<std::mutex> lock(decoderMutex);
+    if (codec->failed)
+    {
+        ++codec->errorReturns; // at once, as a codec in its error state does
+        return AMEDIA_ERROR_UNKNOWN;
+    }
     if (!decoderWake.wait_for(lock, std::chrono::microseconds(timeoutUs), [] { return !decoded.empty(); }))
     {
         return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
@@ -1025,7 +1132,8 @@ int main(int count, char** arguments)
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency),
+        OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

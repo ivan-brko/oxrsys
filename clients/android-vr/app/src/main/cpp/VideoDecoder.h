@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "DecoderHealth.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -43,6 +45,11 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
                     protocol::VideoCodec codec);
     void Shutdown();
+    // A new codec with the size and codec of the current one, for a decoder that has stopped working. False if none
+    // runs or the new one cannot start; the old one is then still there.
+    bool Rebuild();
+    // What the decoder has done lately, for decoder_health::Evaluate. Any thread.
+    decoder_health::State Health() const;
 
     // Feed an encoded video NAL unit to the decoder. Pieces that are no picture (parameter sets, SEI) are held and go
     // in with the next slice of the same presentation time, in one input buffer; for them it returns true.
@@ -96,6 +103,11 @@ private:
     void RememberSubmittedFrame(int64_t presentationTimeUs, int64_t receiveTimeNs, int64_t submitTimeNs,
                                 bool alphaBlend);
     bool ConsumeSubmittedFrameMetadata(int64_t presentationTimeUs, PendingFrameMetadata* outMetadata);
+    // An input buffer was refused (code AMEDIACODEC_INFO_TRY_AGAIN_LATER), taken, or a call returned an error.
+    void NoteInputRefused(ssize_t code, int64_t nowNs);
+    void NoteInputTaken(int64_t nowNs);
+    void NoteError(const char* call, ssize_t code);
+    void ResetHealth();
 
     AMediaCodec* codec_ = nullptr;
     protocol::VideoCodec activeCodec_ = protocol::VideoCodec::H265;
@@ -106,6 +118,8 @@ private:
     std::atomic<bool> outputThreadRunning_{false};
     std::atomic<uint32_t> outputFramesReleasedSinceAcquire_{0};
 
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
     uint32_t maxWidth_ = 0;
     uint32_t maxHeight_ = 0;
     std::mutex metadataMutex_;
@@ -114,6 +128,14 @@ private:
 #if OXRSYS_LAB
     std::atomic<bool> labBufferLogged_{false};
 #endif
+    // Health of the current codec (decoder_health::State), and what the log has said about it
+    std::atomic<bool> failed_{false};
+    std::atomic<int64_t> keyframeWithoutOutputNs_{0};
+    std::atomic<int64_t> inputRefusedFirstNs_{0};
+    std::atomic<int64_t> inputRefusedLastNs_{0};
+    std::atomic<uint32_t> inputRefusals_{0};      // since the last input taken
+    std::atomic<uint32_t> errorsLogged_{0};
+    bool inputTakenOnce_ = false;                 // by this codec; before that the first buffer is waited for
     // Parameter sets and SEI waiting for the slice of their frame (SubmitNalUnit)
     std::vector<uint8_t> heldNals_;
     int64_t heldPresentationTimeUs_ = 0;

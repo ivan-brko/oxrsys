@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <media/NdkMediaFormat.h>
 #include <Protocol.h>
 #if OXRSYS_LAB
@@ -52,6 +53,13 @@ const char* CodecDisplayName(protocol::VideoCodec codec)
     }
 }
 
+// A freshly started codec offers its input buffers a little later (Codec2 hands them over asynchronously). In the
+// failed starts of 17 Dec 2026 the first dequeue, without waiting, found none. Until the first buffer of a codec is
+// taken, the client waits this long for one; after that it never waits.
+constexpr int64_t kFirstInputWaitUs = 10000;
+// After an error the output thread waits this long before it asks again, instead of spinning on a dead codec.
+constexpr auto kOutputErrorPause = std::chrono::milliseconds(2);
+
 int64_t SteadyClockNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -80,6 +88,29 @@ const char* LowLatencyComponent(protocol::VideoCodec codec)
 // In a lab run the client says once per decoder which component, keys and buffers are really used, so that one headset
 // run with the app's log tells it. Output only, nothing changes. Without an order a lab build logs as the normal app.
 bool LabLogs() { return lab::TheRun().IsActive(); }
+
+// The decoder fault of the order (LabOrder.h) happens once per process, not once per codec: a rebuilt decoder works.
+std::atomic<bool> labFaultDone{false};
+
+bool LabFault(lab::DecoderFault fault)
+{
+    return LabLogs() && lab::TheRun().DecoderFaultWanted() == fault && !labFaultDone.exchange(true);
+}
+
+// Drops the first NAL unit of Annex B data: the VPS of an H.265 keyframe, the SPS of an H.264 one.
+void DropFirstNal(std::vector<uint8_t>* data)
+{
+    for (size_t i = 3; i + 3 <= data->size(); ++i)
+    {
+        if ((*data)[i] == 0 && (*data)[i + 1] == 0 && (*data)[i + 2] == 1)
+        {
+            const size_t next = i > 0 && (*data)[i - 1] == 0 ? i - 1 : i;
+            data->erase(data->begin(), data->begin() + static_cast<std::ptrdiff_t>(next));
+            return;
+        }
+    }
+    data->clear();
+}
 
 void LabLogFormat(const char* what, AMediaFormat* format)
 {
@@ -348,9 +379,12 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     // Only tear down any active decoder after the replacement is configured and started.
     Shutdown();
 
+    width_ = width;
+    height_ = height;
     maxWidth_ = newMaxWidth;
     maxHeight_ = newMaxHeight;
     activeCodec_ = videoCodec;
+    ResetHealth();
     imageReader_ = newImageReader;
     outputWindow_ = newOutputWindow;
     codec_ = newCodec;
@@ -403,6 +437,81 @@ void VideoDecoder::Shutdown()
     heldNals_.clear();
 }
 
+bool VideoDecoder::Rebuild()
+{
+    if (codec_ == nullptr)
+    {
+        return false;
+    }
+    const uint32_t width = width_;
+    const uint32_t height = height_;
+    const uint32_t maxWidth = maxWidth_;
+    const uint32_t maxHeight = maxHeight_;
+    return Initialize(width, height, maxWidth, maxHeight, activeCodec_);
+}
+
+decoder_health::State VideoDecoder::Health() const
+{
+    decoder_health::State state;
+    state.failed = failed_.load();
+    state.keyframeWithoutOutputNs = keyframeWithoutOutputNs_.load();
+    state.inputRefusedFirstNs = inputRefusedFirstNs_.load();
+    state.inputRefusedLastNs = inputRefusedLastNs_.load();
+    return state;
+}
+
+void VideoDecoder::ResetHealth()
+{
+    failed_.store(false);
+    keyframeWithoutOutputNs_.store(0);
+    inputRefusedFirstNs_.store(0);
+    inputRefusedLastNs_.store(0);
+    inputRefusals_.store(0);
+    errorsLogged_.store(0);
+    inputTakenOnce_ = false;
+}
+
+void VideoDecoder::NoteInputRefused(ssize_t code, int64_t nowNs)
+{
+    if (code != AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+    {
+        NoteError("dequeueInputBuffer", code);
+    }
+    int64_t none = 0;
+    inputRefusedFirstNs_.compare_exchange_strong(none, nowNs);
+    inputRefusedLastNs_.store(nowNs);
+    inputRefusals_.fetch_add(1);
+}
+
+void VideoDecoder::NoteInputTaken(int64_t nowNs)
+{
+    const uint32_t refusals = inputRefusals_.exchange(0);
+    const int64_t firstNs = inputRefusedFirstNs_.exchange(0);
+    inputRefusedLastNs_.store(0);
+    inputTakenOnce_ = true;
+#if OXRSYS_LAB
+    if (refusals > 0 && LabLogs())
+    {
+        LOGI("LAB decoder input: %u buffers refused over %.1f ms before this one was taken", refusals,
+             (nowNs - firstNs) / 1.0e6);
+    }
+#else
+    (void)refusals;
+    (void)firstNs;
+    (void)nowNs;
+#endif
+}
+
+void VideoDecoder::NoteError(const char* call, ssize_t code)
+{
+    failed_.store(true);
+    // The raw code, so that a log tells an error state (media_status_t, for example -10000) from a full decoder (-1).
+    if (errorsLogged_.fetch_add(1) < 4)
+    {
+        LOGE("Decoder error: %s returned %zd", call, code);
+    }
+}
+
 bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
                                  int64_t receiveTimeNs, bool alphaBlend)
 {
@@ -428,18 +537,35 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         heldPresentationTimeUs_ = presentationTimeUs;
         return true;
     }
+#if OXRSYS_LAB
+    if (!heldNals_.empty() && LabFault(lab::DecoderFault::FirstKeyframeWithoutParameters))
+    {
+        DropFirstNal(&heldNals_);
+        LOGI("LAB decoder fault: the first keyframe goes in without its first parameter set");
+    }
+#endif
     const size_t heldSize = heldNals_.size();
     const size_t totalSize = heldSize + size;
 
-    // Get an input buffer (non-blocking)
-    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
+    // Get an input buffer: without waiting, apart from the first one of a codec.
+    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, inputTakenOnce_ ? 0 : kFirstInputWaitUs);
+#if OXRSYS_LAB
+    if (bufferIndex >= 0 && LabFault(lab::DecoderFault::RefuseFirstInput))
+    {
+        // The buffer is given back empty, as the decoder had none. queueInputBuffer is the only way to return it.
+        AMediaCodec_queueInputBuffer(codec_, static_cast<size_t>(bufferIndex), 0, 0, presentationTimeUs, 0);
+        LOGI("LAB decoder fault: the first input buffer is refused");
+        bufferIndex = AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+    }
+#endif
     if (bufferIndex < 0)
     {
         heldNals_.clear();
+        NoteInputRefused(bufferIndex, SteadyClockNowNs());
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);
 #endif
-        return false;  // No buffer available, try again next frame
+        return false;  // No buffer available (or an error), try again with the next keyframe
     }
 
     size_t bufferSize = 0;
@@ -467,12 +593,20 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);
+        NoteError("queueInputBuffer", status);
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::QueueRefused);
 #endif
         return false;
     }
     RememberSubmittedFrame(presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend);
+    NoteInputTaken(submitTimeNs);
+    if (heldSize > 0)
+    {
+        // A whole keyframe: parameter sets and slice. The oldest one without an output counts.
+        int64_t none = 0;
+        keyframeWithoutOutputNs_.compare_exchange_strong(none, submitTimeNs);
+    }
 #if OXRSYS_LAB
     lab::Records().PieceSubmitted(submitTimeNs);
 #endif
@@ -513,10 +647,18 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
             continue;
         }
 
-        if (bufferIndex < 0)
+        if (bufferIndex == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
         {
             break;  // No more output buffers available
         }
+        if (bufferIndex < 0)
+        {
+            // An error: the codec returns at once, so without the pause this thread would spin on a dead codec.
+            NoteError("dequeueOutputBuffer", bufferIndex);
+            std::this_thread::sleep_for(kOutputErrorPause);
+            break;
+        }
+        keyframeWithoutOutputNs_.store(0);
 
 #if OXRSYS_LAB
         lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());

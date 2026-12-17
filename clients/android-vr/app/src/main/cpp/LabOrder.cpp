@@ -83,7 +83,27 @@ const char* Check(std::string text, int64_t nowS, const BuiltInPath& builtIn, Or
     if (!TakeLine(&text, "format", &format) || !TakeLine(&text, "run_id", &order->runId) ||
         !TakeLine(&text, "path", &order->path) || !TakeLine(&text, "path_sha256", &order->pathSha256) ||
         !TakeLine(&text, "created_s", &createdS) || !TakeLine(&text, "warmup_s", &warmupS) ||
-        !TakeLine(&text, "end_s", &endS) || !text.empty())
+        !TakeLine(&text, "end_s", &endS))
+    {
+        return "not the seven lines";
+    }
+    std::string fault;
+    if (TakeLine(&text, "decoder_fault", &fault))
+    {
+        if (fault == "refuse_first_input")
+        {
+            order->decoderFault = DecoderFault::RefuseFirstInput;
+        }
+        else if (fault == "first_keyframe_without_parameters")
+        {
+            order->decoderFault = DecoderFault::FirstKeyframeWithoutParameters;
+        }
+        else
+        {
+            return "unknown decoder_fault";
+        }
+    }
+    if (!text.empty())
     {
         return "not the seven lines";
     }

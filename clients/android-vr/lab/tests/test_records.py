@@ -202,6 +202,89 @@ class Records(ClientTest):
         self.assertIn("Requested keyframe reasons=0x1 ", out.log)
         self.assertNotIn("Requested keyframe reasons=0x9 ", out.log)
 
+    # --- A decoder that stops working (DecoderHealth.h) -----------------------------------------------------------
+
+    def codecs(self, out):
+        """How many codecs were made, and the error returns of each deleted one."""
+        made = len(re.findall(r"FAKE codec \d+ made", out.log))
+        errors = {int(n): int(e) for n, e in re.findall(r"FAKE codec (\d+) deleted after (\d+) error returns", out.log)}
+        return made, errors
+
+    def pictures_at_the_end(self, out):
+        return sum(f["decoder_output_ns"] != 0 for f in out.records["frames"][-60:])
+
+    def test_decoder_error_rebuilds(self):
+        # From its 50th input buffer the first codec is in its error state: every call returns -10000 at once.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50)
+        self.assertRegex(out.log, r"Decoder error: (dequeueInputBuffer|dequeueOutputBuffer|queueInputBuffer) "
+                                  r"returned -10000")
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("Rebuilding the decoder: it reported an error", out.log)
+        made, errors = self.codecs(out)
+        self.assertEqual(made, 2)
+        # The output thread pauses after an error instead of spinning on the dead codec until it is replaced.
+        self.assertLess(errors[1], 200)
+        self.assertIn("FAKE codec 2 first input: keyframe", out.log)
+        rebuilt = out.log.index("Rebuilding the decoder: ")
+        self.assertIn("Requested keyframe reasons=0x4 detail=1", out.log[rebuilt:])
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_decoder_without_output_rebuilds(self):
+        # From its 50th input buffer the first codec takes everything and gives nothing.
+        out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_stuck_at=50, codec_stuck_takes=1000,
+                          real_time=1)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("Rebuilding the decoder: no picture 500 ms after a whole keyframe", out.log)
+        self.assertNotIn("Decoder error: ", out.log)
+        self.assertEqual(self.codecs(out)[0], 2)
+        # The new decoder has no reference pictures: the P frames before the next keyframe stay out.
+        self.assertIn("FAKE codec 2 first input: keyframe", out.log)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_decoder_refusing_input_rebuilds(self):
+        # From its 50th input buffer the first codec has no free buffer any more, and gives nothing.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_stuck_at=50, real_time=1)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("Rebuilding the decoder: it refused input for 1 s", out.log)
+        self.assertEqual(self.codecs(out)[0], 2)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_first_input_is_waited_for(self):
+        # A new codec offers its first input buffer 4 ms after its start. The first keyframe still goes in.
+        out = self.client(order_text(), refreshes=100, keyframe_every=10, first_input_after_us=4000)
+        first = out.records["frames"][0]
+        self.assertEqual((first["pieces"], first["fail_parameters"], first["fail_picture"]), (3, 0, 0))
+        self.assertNotEqual(first["decoder_output_ns"], 0)
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+
+    def test_ordered_decoder_faults(self):
+        # A whole keyframe is fine for a decoder that needs both parameter sets with the slice, and nothing is ordered.
+        out = self.client(order_text(), refreshes=150, keyframe_every=10, strict_parameters=1)
+        self.assertNotIn("LAB decoder fault", out.log)
+        self.assertNotIn("error state", out.log)
+        self.assertNotEqual(out.records["frames"][0]["decoder_output_ns"], 0)
+        self.assertEqual(self.codecs(out)[0], 1)
+
+        # The first input buffer is refused on order: that keyframe is lost, the next one shows a picture, no rebuild.
+        out = self.client(order_text() + "decoder_fault=refuse_first_input\n", refreshes=150, keyframe_every=10)
+        self.assertIn("LAB decoder fault ordered: refuse_first_input", out.log)
+        self.assertEqual(out.log.count("LAB decoder fault: the first input buffer is refused"), 1)
+        self.assertEqual(out.records["frames"][0]["fail_picture"], 1)  # NoInputBuffer
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+        # The failed starts of 17 Dec: the first keyframe goes in without its VPS and the decoder dies. Now it is
+        # replaced, and the picture comes.
+        out = self.client(order_text() + "decoder_fault=first_keyframe_without_parameters\n", refreshes=150,
+                          keyframe_every=10, strict_parameters=1)
+        self.assertEqual(out.log.count("LAB decoder fault: the first keyframe goes in without its first parameter set"),
+                         1)
+        self.assertIn("FAKE codec 1 got a keyframe without its parameter sets", out.log)
+        self.assertIn("Rebuilding the decoder: it reported an error", out.log)
+        self.assertEqual(self.codecs(out)[0], 2)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
     def test_refresh_without_drawing_and_failed_locate(self):
         out = self.client(order_text(), refreshes=300, no_render_at=100, locate_fails_at=200)
         self.assertNotIn(DISPLAY_0 + 100 * PERIOD, [s["id"] for s in out.records["samples"]])

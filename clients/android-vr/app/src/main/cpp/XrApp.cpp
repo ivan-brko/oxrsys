@@ -2679,6 +2679,9 @@ void XrApp::ResetConnection(const char* reason)
     decoderAwaitingKeyframe_.store(false);
     keyframeSubmitFailed_.store(false);
     decodedFrameCount_ = 0;
+    lastDecoderRebuildNs_ = 0;
+    lastDecoderDrawNs_ = 0;
+    decoderRebuilds_ = 0;
 }
 
 void XrApp::OnConnectionLost(const char* reason)
@@ -4108,6 +4111,34 @@ void XrApp::SendLatencyReport()
     lastLatencyReportTime_ = now;
 }
 
+void XrApp::RebuildDecoderIfDead(int64_t nowNs)
+{
+    decoder_health::Rebuild why = decoder_health::Rebuild::No;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (!videoDecoder_ || !videoDecoder_->IsInitialized())
+        {
+            return;
+        }
+        why = decoder_health::Evaluate(videoDecoder_->Health(), nowNs, lastDecoderRebuildNs_, lastDecoderDrawNs_);
+        if (why == decoder_health::Rebuild::No)
+        {
+            return;
+        }
+        lastDecoderRebuildNs_ = nowNs;
+        LOGW("Rebuilding the decoder: %s", decoder_health::Text(why));
+        if (!videoDecoder_->Rebuild())
+        {
+            LOGE("The new decoder did not start; the old one stays");
+            return;
+        }
+        // The new decoder has no reference pictures: nothing but a keyframe may go in.
+        decoderAwaitingKeyframe_.store(true);
+    }
+    ++decoderRebuilds_;
+    RequestKeyframe(protocol::KEYFRAME_REASON_STREAM_RECOVERY, decoderRebuilds_, true);
+}
+
 void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown)
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
@@ -4551,6 +4582,7 @@ void XrApp::RunFrame()
         case quest_link::VideoHealth::Healthy:
             break;
         }
+        RebuildDecoderIfDead(nowNs);
     }
 
     // Poll OpenXR events
@@ -4966,6 +4998,7 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
         if (videoDecoder_ && videoDecoder_->IsInitialized())
         {
             decoderReady = true;
+            lastDecoderDrawNs_ = SteadyClockNowNs();
             acquiredFrame = videoDecoder_->AcquireFrame(&frame, []() { glFinish(); });
             if (acquiredFrame && frame.hardwareBuffer != nullptr)
             {
