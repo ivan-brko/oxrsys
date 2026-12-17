@@ -4723,6 +4723,10 @@ void XrApp::RunFrame()
             }
         }
 #endif
+#if OXRSYS_LAB
+        // Experiment Q3: the packet is complete here, so it goes to the Mac before the picture is drawn, not after.
+        SendTracking(trackingPacket);
+#endif
 
         // Render to swapchains
         bool swapchainsReady = false;
@@ -4859,8 +4863,10 @@ void XrApp::RunFrame()
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
         }
 
+#if !OXRSYS_LAB
         // Send tracking data
         SendTracking(trackingPacket);
+#endif
     }
 #if OXRSYS_LAB_MOTION
     if (lab::TheRun().PathOn() && lab::TheRun().MustEnd())
