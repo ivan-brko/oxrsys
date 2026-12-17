@@ -200,11 +200,13 @@ private:
 // When a trip may renew the session. A new session starts fast even while another RealTime session stays open,
 // slows down again and trips again: renewing each time would loop every few seconds for as long as that other
 // session is open. So each renewal that is followed by another trip doubles the wait before the next one
-// (5, 10, 20, 40 s ... up to 5 min), and 60 s without a trip start again from no wait.
+// (5, 10, 20, 30, 30 ... s), and 60 s without a trip start again from no wait. The cap is short: between renewals
+// the encoder stays in its slow state, also after the other session has closed, and a renewal costs only
+// 10-50 ms and a keyframe.
 struct BackoffSettings
 {
     int64_t firstWaitNs = 5'000'000'000;
-    int64_t maxWaitNs = 300'000'000'000;
+    int64_t maxWaitNs = 30'000'000'000;
     int64_t calmNs = 60'000'000'000;
 };
 

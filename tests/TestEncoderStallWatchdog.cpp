@@ -267,25 +267,25 @@ TEST_CASE("Renewal backoff: the first trip renews at once, each stall that follo
     CHECK(backoff.WaitNs() == 0);
     // Trips every 1 s (a watchdog rearmed after each deferral trips again about every 2 s; 1 s is stricter).
     const std::vector<double> renewals = RenewalsUnderRepeatedStalls(backoff, 100 * kS, kS, 160 * kS);
-    // 0, then 5, 10, 20, 40, 80 s after each previous one.
-    CHECK(renewals == std::vector<double>{0, 5, 15, 35, 75, 155});
-    CHECK(backoff.Renewals() == 6);
-    CHECK(backoff.Deferred() == 160 - 6);
-    CHECK(backoff.WaitNs() == 160 * kS);
+    // 0, then 5, 10, 20, 30, 30 ... s after each previous one.
+    CHECK(renewals == std::vector<double>{0, 5, 15, 35, 65, 95, 125, 155});
+    CHECK(backoff.Renewals() == 8);
+    CHECK(backoff.Deferred() == 160 - 8);
+    CHECK(backoff.WaitNs() == 30 * kS);
 }
 
-TEST_CASE("Renewal backoff: the wait stops at 5 minutes", "[encoder][watchdog]")
+TEST_CASE("Renewal backoff: the wait stops at 30 s", "[encoder][watchdog]")
 {
     RenewalBackoff backoff;
-    const std::vector<double> renewals = RenewalsUnderRepeatedStalls(backoff, 0, kS, 2000 * kS);
-    REQUIRE(renewals.size() >= 9);
-    // 5, 10, 20, 40, 80, 160, 300, 300 ...
+    const std::vector<double> renewals = RenewalsUnderRepeatedStalls(backoff, 0, kS, 600 * kS);
+    REQUIRE(renewals.size() == 22); // 0, 5, 15, 35, then every 30 s to 575
+    // 5, 10, 20, 30, 30 ...
     for (size_t i = 1; i < renewals.size(); ++i)
     {
-        const double expected = std::min(5.0 * (1 << (i - 1)), 300.0);
+        const double expected = std::min(5.0 * (1 << (i - 1)), 30.0);
         CHECK(renewals[i] - renewals[i - 1] == expected);
     }
-    CHECK(backoff.WaitNs() == 300 * kS);
+    CHECK(backoff.WaitNs() == 30 * kS);
 }
 
 TEST_CASE("Renewal backoff: 60 s without a trip start again from no wait", "[encoder][watchdog]")
@@ -314,10 +314,10 @@ TEST_CASE("Renewal backoff: trips that were waited out keep it from calming down
     // A deferred trip every 30 s: never 60 s calm, so the wait keeps doubling.
     CHECK_FALSE(backoff.OnTrip(6 * kS));
     CHECK(backoff.OnTrip(36 * kS)); // wait 20
-    CHECK(backoff.OnTrip(66 * kS)); // wait 40
-    CHECK_FALSE(backoff.OnTrip(96 * kS));
-    CHECK(backoff.OnTrip(126 * kS)); // only 30 s after the deferred trip: wait 80
-    CHECK(backoff.WaitNs() == 80 * kS);
+    CHECK(backoff.OnTrip(66 * kS)); // wait 30 (the cap)
+    CHECK_FALSE(backoff.OnTrip(90 * kS));
+    CHECK(backoff.OnTrip(126 * kS)); // only 36 s after the deferred trip: still 30
+    CHECK(backoff.WaitNs() == 30 * kS);
     CHECK(backoff.OnTrip(186 * kS)); // 60 s since the last trip: calm, wait from the start again
     CHECK(backoff.WaitNs() == 5 * kS);
 }
