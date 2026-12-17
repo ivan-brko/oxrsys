@@ -65,6 +65,8 @@ FAULTS = [
     ("every failed piece counts as a failed keyframe", "records.Records.test_failed_p_frame_is_not_a_failed_keyframe",
      "XrApp.cpp",
      "            if (keyframe)\n            {\n                keyframeSubmitFailed_", "            {\n                keyframeSubmitFailed_"),
+    ("parameter sets in input buffers of their own", "records.Records.test_lost_pieces", "VideoDecoder.cpp",
+     "if (!IsPictureNal(data, size, activeCodec_))", "if (false)"),
     ("pieces thrown away before a keyframe not recorded", "records.Records.test_lost_pieces", "XrApp.cpp",
      "lab::Records().PieceFailed(lab::SubmitFailure::AwaitingKeyframe);", ""),
     ("reconnect reads its flag a second time", "records.Records.test_reconnect_is_recorded", "XrApp.cpp",

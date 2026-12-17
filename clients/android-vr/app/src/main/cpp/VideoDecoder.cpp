@@ -110,6 +110,28 @@ void LabLogComponent(AMediaCodec* codec, const char* how)
 }
 #endif
 
+// A slice of a picture (VCL NAL unit). Parameter sets, SEI and the like are not. Without a start code: a picture,
+// so that such data goes to the decoder at once, as before.
+bool IsPictureNal(const uint8_t* data, size_t size, protocol::VideoCodec codec)
+{
+    size_t start = 0;
+    while (start < size && start < 3 && data[start] == 0)
+    {
+        ++start;
+    }
+    if (start < 2 || start + 1 >= size || data[start] != 1)
+    {
+        return true;
+    }
+    const uint8_t header = data[start + 1];
+    if (codec == protocol::VideoCodec::H264)
+    {
+        const int type = header & 0x1F;
+        return type >= 1 && type <= 5;
+    }
+    return ((header >> 1) & 0x3F) < 32;
+}
+
 } // namespace
 
 VideoDecoder::~VideoDecoder()
@@ -378,6 +400,7 @@ void VideoDecoder::Shutdown()
         pendingFrames_.clear();
     }
     outputFramesReleasedSinceAcquire_.store(0);
+    heldNals_.clear();
 }
 
 bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
@@ -391,10 +414,28 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         return false;
     }
 
+    // A keyframe arrives as VPS, SPS, PPS, SEI and slice, one NAL unit each. Each in an input buffer of its own took
+    // five buffers at once, and the slice often found none left. Pieces that are no picture wait here and go in with
+    // the slice of the same frame, in one buffer, as one access unit. Those of a frame whose slice never came are
+    // dropped: every keyframe brings its own parameter sets.
+    if (!heldNals_.empty() && heldPresentationTimeUs_ != presentationTimeUs)
+    {
+        heldNals_.clear();
+    }
+    if (!IsPictureNal(data, size, activeCodec_))
+    {
+        heldNals_.insert(heldNals_.end(), data, data + size);
+        heldPresentationTimeUs_ = presentationTimeUs;
+        return true;
+    }
+    const size_t heldSize = heldNals_.size();
+    const size_t totalSize = heldSize + size;
+
     // Get an input buffer (non-blocking)
     ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (bufferIndex < 0)
     {
+        heldNals_.clear();
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);
 #endif
@@ -403,9 +444,10 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
 
     size_t bufferSize = 0;
     uint8_t* buffer = AMediaCodec_getInputBuffer(codec_, bufferIndex, &bufferSize);
-    if (buffer == nullptr || bufferSize < size)
+    if (buffer == nullptr || bufferSize < totalSize)
     {
-        LOGE("Input buffer too small: %zu < %zu", bufferSize, size);
+        LOGE("Input buffer too small: %zu < %zu", bufferSize, totalSize);
+        heldNals_.clear();
         AMediaCodec_queueInputBuffer(codec_, bufferIndex, 0, 0, presentationTimeUs, 0);
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::BufferTooSmall);
@@ -413,10 +455,15 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         return false;
     }
 
-    memcpy(buffer, data, size);
+    if (heldSize > 0)
+    {
+        memcpy(buffer, heldNals_.data(), heldSize);
+        heldNals_.clear();
+    }
+    memcpy(buffer + heldSize, data, size);
     int64_t submitTimeNs = SteadyClockNowNs();
     media_status_t status = AMediaCodec_queueInputBuffer(
-        codec_, bufferIndex, 0, size, presentationTimeUs, 0);
+        codec_, bufferIndex, 0, totalSize, presentationTimeUs, 0);
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);

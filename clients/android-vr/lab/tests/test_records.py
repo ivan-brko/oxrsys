@@ -156,7 +156,8 @@ class Records(ClientTest):
             self.assertEqual(first, picture != 0 and i not in repeats)
 
     def test_lost_pieces(self):
-        # After a piece that the decoder did not take, develop throws pieces away until the next keyframe.
+        # After a piece that the decoder did not take, develop throws pieces away until the next keyframe. The parameter
+        # sets of a keyframe go into the decoder together with its picture, in one input buffer.
         out = self.client(order_text(), refreshes=600, lose_every=8, keyframe_every=3)
         frames = out.records["frames"]
         taken, waiting = 0, False
@@ -164,7 +165,7 @@ class Records(ClientTest):
         for f in frames:
             keyframe = f["pieces"] == 3
             want = {"parameters": 0, "picture": 0}
-            for kind in ["parameters", "parameters", "picture"] if keyframe else ["picture", "picture"]:
+            for kind in ["picture"] if keyframe else ["picture", "picture"]:
                 if waiting and not keyframe:
                     failure = 4  # AwaitingKeyframe: the decoder is not asked
                 else:
@@ -178,7 +179,6 @@ class Records(ClientTest):
             self.assertEqual((f["fail_parameters"], f["fail_picture"], f["fail_other"]),
                              (want["parameters"], want["picture"], 0))
         self.assertTrue(all(count.values()))
-        self.assertTrue(any(f["fail_parameters"] for f in frames))
         # A keyframe that did not go in is asked for again at once, and the request says why (FRAME_LOSS |
         # KEYFRAME_FAILED): at most one such request per failed keyframe, none for a failed P frame.
         failed_keyframes = sum(f["pieces"] == 3 and (f["fail_parameters"] or f["fail_picture"]) for f in frames)
