@@ -38,6 +38,16 @@
 
 struct android_app;
 
+// Tracking samples per display refresh (ALVR polls at three times the refresh as well; ALVR is MIT licensed, the idea
+// only is taken). 1: the frame loop sends its one sample as before. More: a thread of its own sends the frame loop's
+// sample at once and then locates and sends the others, evenly spaced over the refresh, so that the Mac finds a fresh
+// sample whenever its own frame starts.
+#ifndef OXRSYS_TRACKING_SAMPLES_PER_REFRESH
+#define OXRSYS_TRACKING_SAMPLES_PER_REFRESH 3
+#endif
+static_assert(OXRSYS_TRACKING_SAMPLES_PER_REFRESH >= 1 && OXRSYS_TRACKING_SAMPLES_PER_REFRESH <= 8,
+              "tracking samples per refresh: 1 to 8");
+
 namespace oxr
 {
 
@@ -179,6 +189,46 @@ private:
     void UpdateReprojectionWarp(bool reusingFrame);
     protocol::TrackingPacket BuildTrackingPacket(XrTime predictedDisplayTime);
     void SendTracking(const protocol::TrackingPacket& packet);
+#if OXRSYS_LAB
+    bool SendTrackingPacket(const protocol::TrackingPacket& packet, lab::QuestSample* sample);
+#else
+    bool SendTrackingPacket(const protocol::TrackingPacket& packet);
+#endif
+
+    // The tracking thread (OXRSYS_TRACKING_SAMPLES_PER_REFRESH > 1). The frame loop hands over its sample of each
+    // refresh; the thread sends it and adds the others. It runs only while the session runs: it is stopped before
+    // OpenXR handles that it uses are destroyed.
+    struct TrackingRefresh
+    {
+        protocol::TrackingPacket packet = {}; // the frame loop's sample; buttons and the like for the others too
+        int64_t sampleNs = 0;                 // steady clock, just before the frame loop's xrLocateViews
+        int64_t leadNs = 0;                   // predicted display time minus sampleNs: the others predict as far
+        int64_t periodNs = 0;
+        uint64_t serial = 0;
+#if OXRSYS_LAB
+        lab::QuestSample sample = {};         // of the frame loop's sample
+#if OXRSYS_LAB_MOTION
+        bool pathOn = false;
+        int64_t pathStartNs = 0;              // display time of PathStart; 0: not yet
+#endif
+#endif
+    };
+    void PublishTrackingRefresh(const TrackingRefresh& refresh);
+    void StopTrackingThread();
+    void TrackingThreadMain();
+    // Locates head, controllers and hands for one more sample, predicted for target (OpenXR time).
+    bool LocateTrackingSample(XrTime target, protocol::TrackingPacket* packet, uint32_t* viewStateFlags,
+                              XrView views[2]);
+    std::thread trackingThread_;
+    std::mutex trackingThreadMutex_;
+    std::condition_variable trackingThreadWake_;
+    TrackingRefresh trackingRefresh_;     // guarded
+    bool trackingRefreshValid_ = false;   // guarded
+    bool trackingThreadStop_ = false;     // guarded
+    uint64_t trackingRefreshSerial_ = 0;  // frame loop
+    int64_t lastTrackingSampleId_ = 0;    // tracking thread
+    // trackingSender_ between the frame loop, which makes, connects and ends it, and the tracking thread.
+    std::mutex trackingSenderMutex_;
     void UpdateShellPose();
     void UpdateShellInteractions();
     bool SetShellPassthroughActive(bool active);
