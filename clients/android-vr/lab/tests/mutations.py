@@ -185,6 +185,8 @@ FAULTS = [
      "RequestEnd(ExitReason::TrackingLost);", ""),
     ("stop shows one more picture", "motion.Motion.test_safety_stops", "XrApp.cpp",
      "        layerCount = 0;\n        labInterval", "        labInterval"),
+    ("no operating rate", "records.Records.test_decoder_is_described_once", "VideoDecoder.cpp",
+     'AMediaFormat_setInt32(format, "operating-rate", kLabOperatingRate);', ""),
     ("decoder component not described", "records.Records.test_decoder_is_described_once", "VideoDecoder.cpp",
      'LabLogComponent(newCodec, "createDecoderByType");', ""),
     ("decoder described without an order", "records.Records.test_normal_start_without_order", "VideoDecoder.cpp",

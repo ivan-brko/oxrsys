@@ -73,6 +73,8 @@ class Records(ClientTest):
         text = dict(lines)
         self.assertEqual(text["LAB decoder component"], "c2.fake.hevc.decoder (createDecoderByType)")
         self.assertIn("low-latency: int32(1)", text["LAB decoder input format"])
+        for key, value in (("operating-rate", 32767), ("priority", 0)):
+            self.assertIn(f"{key}: int32({value})", text["LAB decoder format asked"])
         self.assertIn("usage=0x", text["LAB decoder first buffer"])
 
     def test_unknown_ids_and_fallback_poses(self):
