@@ -150,6 +150,12 @@ constexpr int64_t kPeriodNs = 11111111;
 constexpr int64_t kXrBase = 9000000000000;
 constexpr int64_t kXrMinusMonotonic = 777777777;
 static long refresh = 0;
+// The client's tracking thread (OXRSYS_TRACKING_SAMPLES_PER_REFRESH > 1) locates from a thread of its own. Its calls are
+// told apart from the frame loop's, and read the refresh under this lock.
+static std::thread::id frameThread;
+static std::mutex frameStateMutex;
+static bool OffFrameThread() { return frameThread != std::thread::id{} && std::this_thread::get_id() != frameThread; }
+static std::atomic<long> offThreadLocates{0};
 static int64_t periodNs = kPeriodNs;
 static int64_t displayTime = kXrBase;
 static int64_t DisplayTime() { return displayTime; }
@@ -773,7 +779,7 @@ static XrResult CreateHandTracker(XrSession, const XrHandTrackerCreateInfoEXT*, 
 static XrResult DestroyHandTracker(XrHandTrackerEXT) { return XR_SUCCESS; }
 static XrResult LocateHandJoints(XrHandTrackerEXT, const XrHandJointsLocateInfoEXT*, XrHandJointLocationsEXT* locations)
 {
-    ++jointsLocated;
+    jointsLocated += OffFrameThread() ? 0 : 1;
     locations->isActive = options.hands ? XR_TRUE : XR_FALSE;
     for (uint32_t i = 0; options.hands && i < locations->jointCount; ++i)
     {
@@ -891,8 +897,11 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
+    if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
     MacFrame();
+    std::unique_lock<std::mutex> frameStateLock(frameStateMutex);
     ++refresh;
+    frameStateLock.unlock();
     if (options.real_time) usleep(kPeriodNs / 1000);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
@@ -928,6 +937,23 @@ static bool IsUntracked()
 
 XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
 {
+    if (OffFrameThread())
+    {
+        // A sample between refreshes: the headset where it is now, as the frame loop would see it in this refresh.
+        Call call("locate", info->displayTime);
+        ++offThreadLocates;
+        std::lock_guard<std::mutex> lock(frameStateMutex);
+        lab::Pose head;
+        RealHead(&head);
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            views[eye].pose = ToXr(lab::Compose(head, {{eye == 0 ? -0.032 : 0.032, 0, 0}, {}}));
+            views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
+        }
+        state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+        *count = 2;
+        return XR_SUCCESS;
+    }
     ++viewsLocated;
     Call call("locate", info->displayTime);
     if (info->displayTime != DisplayTime() || (uintptr_t)info->space != XR_REFERENCE_SPACE_TYPE_STAGE + 10)
@@ -953,8 +979,11 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
 
 XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* location)
 {
-    ++spacesLocated;
-    if (time != DisplayTime())
+    const bool offThread = OffFrameThread();
+    std::unique_lock<std::mutex> lock(frameStateMutex, std::defer_lock);
+    if (offThread) lock.lock();
+    spacesLocated += offThread ? 0 : 1;
+    if (!offThread && time != DisplayTime())
     {
         Log("FAKE xrLocateSpace for another time");
     }

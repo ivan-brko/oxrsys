@@ -37,12 +37,12 @@ FAULTS = [
     ("repeated picture counts as new", "records.Records.test_repeated_picture", "XrApp.cpp",
      "labInterval.presentation_time_us != labShownPresentationTimeUs_", "true"),
     ("sample time after sending", "records.Records.test_one_run", "XrApp.cpp",
-     "labSample_.id = packet.timestampNs;", "labSample_.id = packet.timestampNs; labSample_.sample_ns = SteadyClockNowNs();"),
+     "sample->id = packet.timestampNs;", "sample->id = packet.timestampNs; sample->sample_ns = SteadyClockNowNs();"),
     ("sample time after xrLocateViews", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
      "        labSample_.view_state_flags =\n",
      "        labSample_.sample_ns = SteadyClockNowNs();\n        labSample_.view_state_flags =\n"),
     ("sent time after Send", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
-     "labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;", "labSample_.sent_ns = labSent ? SteadyClockNowNs() : 0;"),
+     "sample->sent_ns = labSent ? sample->sent_ns : 0;", "sample->sent_ns = labSent ? SteadyClockNowNs() : 0;"),
     ("decoder output after the real release", "records.Records.test_stamps_are_on_the_right_side_of_the_calls",
      "VideoDecoder.cpp", "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());\n#endif\n"
      "        // Release to surface (render = true) so AImageReader receives the frame\n"
@@ -191,6 +191,21 @@ FAULTS = [
      "bool LabLogs() { return lab::TheRun().IsActive(); }", "bool LabLogs() { return true; }"),
     ("stops without the path too", "motion.Motion.test_no_path_without_a_good_order", "LabRun.cpp",
      "else if (pathOn_ && tracked && HasMoved", "else if (tracked && HasMoved"),
+    ("one tracking sample per refresh", "tracking.Tracking.test_three_samples_per_refresh", "XrApp.cpp",
+     "constexpr int kSamples = OXRSYS_TRACKING_SAMPLES_PER_REFRESH;", "constexpr int kSamples = 1;"),
+    ("extra samples not predicted", "tracking.Tracking.test_three_samples_per_refresh", "XrApp.cpp",
+     "const XrTime target = sampleNs + refresh.leadNs;", "const XrTime target = sampleNs + refresh.leadNs / 2;"),
+    ("extra samples bunched", "tracking.Tracking.test_three_samples_per_refresh", "XrApp.cpp",
+     "refresh.periodNs * k / kSamples;", "refresh.periodNs * k / (2 * kSamples);"),
+    ("extra samples located for the frame loop's time", "tracking.Tracking.test_three_samples_per_refresh", "XrApp.cpp",
+     "LocateTrackingSample(target, &packet", "LocateTrackingSample(refresh.packet.timestampNs, &packet"),
+    ("extra samples not recorded", "tracking.Tracking.test_three_samples_per_refresh", "XrApp.cpp",
+     "            SendTrackingPacket(packet, &extra);\n",
+     "            if (trackingSender_) trackingSender_->Send(packet);\n"),
+    ("extra samples on the real head", "tracking.Tracking.test_path_drives_every_sample", "XrApp.cpp",
+     "                injector.Replace(&packet);\n", ""),
+    ("extra samples on the path one refresh late", "tracking.Tracking.test_path_drives_every_sample", "XrApp.cpp",
+     "target - refresh.pathStartNs;", "target - refresh.pathStartNs - refresh.periodNs;"),
 ]
 
 
@@ -213,8 +228,14 @@ def run(fault):
             variants = {"records": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"]},
                         "motion": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
                         "rates": {"FAKE_NORMAL": [], "FAKE_PLAIN": ["-DOXRSYS_LAB=1"],
-                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]}}[suite]
+                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
+                        "tracking": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"],
+                                     "FAKE_RECORDS": ["-DOXRSYS_LAB=1"]}}[suite]
             environment["FAKE_HEADSET"] = "-"
+            # build-host.sh runs LAB_JOBS compilers at once and four faults are tried at once: 4 in all.
+            environment.setdefault("LAB_JOBS", "1")
+            if suite == "tracking":
+                environment["TRACKING_SAMPLES"] = "3"
             builds = []
             for variable, options in variants.items():
                 builds.append([str(TESTS / "build-host.sh"), str(folder / variable)] + options)
