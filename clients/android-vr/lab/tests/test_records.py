@@ -155,6 +155,7 @@ class Records(ClientTest):
     def test_reconnect_is_recorded(self):
         out = self.client(order_text(), refreshes=1500, drop_at=300)
         self.assertGreaterEqual([e[0] for e in out.events].count("Connected"), 2)
+        self.assertEqual(out.log.count("Reconnecting to server..."), 1)  # once, by the client's own reconnect
         self.assertEqual(self.exit_reason(out), "SessionStopped")
 
     def test_ends(self):

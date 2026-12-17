@@ -4400,7 +4400,10 @@ void XrApp::RunFrame()
     }
 
 #if OXRSYS_LAB
-    if (needsReconnect_.load() || shellPendingNetworkReset_.load())
+    // Other threads set these flags. Each is read once, so that the lab run and the reconnect see the same value.
+    const bool labReconnect = needsReconnect_.exchange(false);
+    const bool labShellReset = shellPendingNetworkReset_.exchange(false);
+    if (labReconnect || labShellReset)
     {
 #if OXRSYS_LAB_MOTION
         // A moving path never outlives its connection: a person could have put the headset on in the meantime.
@@ -4414,9 +4417,14 @@ void XrApp::RunFrame()
     }
 #endif
     // Check if we need to reconnect (server restarted)
+#if OXRSYS_LAB
+    if (labReconnect)
+    {
+#else
     if (needsReconnect_.load())
     {
         needsReconnect_.store(false);
+#endif
         // Keep the reason on the shell through the reconnect, until video plays again.
         shellHint_ = quest_link::HintForConnectionLoss(lastConnectionLossReason_.exchange(nullptr),
                                                        serverName_);
@@ -4424,7 +4432,11 @@ void XrApp::RunFrame()
         ResetConnection("connection lost");
         StartNetworking();
     }
+#if OXRSYS_LAB
+    if (labShellReset)
+#else
     if (shellPendingNetworkReset_.exchange(false))
+#endif
     {
         SetShellStatusText("Resetting client");
         ResetConnection("local shell reset");
