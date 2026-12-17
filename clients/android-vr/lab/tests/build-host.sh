@@ -26,6 +26,8 @@ for file in "${FILES[@]}" fake_headset; do
     -DOXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=$RATE -DOXRSYS_ANDROID_APP_ID="\"$STOCK_ID.labtest\"" "$@" \
     -c "$path" -o "$OUT/$file.o" &
   pids+=($!)
+  # At most LAB_JOBS (4) compilers at once.
+  if [ ${#pids[@]} -ge "${LAB_JOBS:-4}" ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
 clang++ "$@" $(printf "$OUT/%s.o " "${FILES[@]}") "$OUT/fake_headset.o" -o "$OUT/fake_headset"
