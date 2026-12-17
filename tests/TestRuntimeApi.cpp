@@ -5647,7 +5647,9 @@ TEST_CASE("usb_only streams to a USB ADB client without any network socket",
 TEST_CASE("usb_only refuses to stream over any other transport", "[runtime][transport][usb-only]")
 {
     RuntimeConfigRestore restoreConfig;
-    for (const char* transport : {"wifi", "usb_ncm", "auto"})
+    // develop knows no "auto": an unknown transport falls back to "wifi", which is refused too.
+    for (const auto& [transport, used] : std::vector<std::pair<const char*, const char*>>{
+             {"wifi", "wifi"}, {"usb_ncm", "usb_ncm"}, {"auto", "wifi"}})
     {
         CAPTURE(transport);
         WriteRuntimeTransportConfig(transport, "usb_only = true\nwifi_peer_to_peer = true\n");
@@ -5655,7 +5657,7 @@ TEST_CASE("usb_only refuses to stream over any other transport", "[runtime][tran
         CHECK(NetworkSockets().empty());
         CHECK(RuntimeStatusText().find(std::string("\"last_error\": \"usb_only needs transport = \\\"usb_adb\\\", "
                                                    "but transport is \\\"") +
-                                       transport) != std::string::npos);
+                                       used + "\\\"") != std::string::npos);
         PumpTrackingFrame(context.session);
     }
     // A start that is allowed clears the error.
