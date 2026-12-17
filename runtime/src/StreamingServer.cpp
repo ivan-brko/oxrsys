@@ -988,8 +988,9 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         retiredEncoder_.reset();
     }
 
-    spdlog::info("StreamingServer: Stopped ({} encoder sessions renewed by the stall watchdog)",
-                 encoderRenewals_.load());
+    spdlog::info("StreamingServer: Stopped ({} encoder sessions renewed by the stall watchdog, {} stalls waited "
+                 "out by its backoff)",
+                 encoderRenewals_.load(), renewalBackoff_.Deferred());
     return true;
 }
 
@@ -3967,7 +3968,8 @@ void StreamingServer::RenewEncoder(uint32_t refreshHz)
     // (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
     // fast again. This runs on the encode thread between two frames: the old encoder drains before the new
     // one gets a frame, so its frames still in flight are sent first, as usual, and the new one starts with a
-    // keyframe. The drain runs outside encoderMutex_, so SubmitFrame does not wait for it.
+    // keyframe. The drain runs outside encoderMutex_, so SubmitFrame does not wait for it. renewalBackoff_
+    // spaces renewals out when the encoder keeps stalling again (another RealTime session that stays open).
     std::shared_ptr<VideoEncoder> current;
     bool retiredStillDraining = false;
     {
@@ -3986,6 +3988,22 @@ void StreamingServer::RenewEncoder(uint32_t refreshHz)
     if (retiredStillDraining)
     {
         spdlog::warn("StreamingServer: encoder renewal skipped: the previously renewed encoder is still draining");
+        current->RearmStallWatchdog();
+        return;
+    }
+    const int64_t nowNs = SteadyClockNowNs();
+    if (!renewalBackoff_.OnTrip(nowNs))
+    {
+        // Log the first deferral after each renewal, not every 2 s while the wait lasts.
+        if (renewalDeferralsLogged_ != renewalBackoff_.Renewals())
+        {
+            renewalDeferralsLogged_ = renewalBackoff_.Renewals();
+            spdlog::warn("StreamingServer: encoder stalled again {:.1f} s after the last renewal; next renewal "
+                         "allowed in {:.1f} s (wait {:.0f} s, {} renewals, {} trips deferred)",
+                         (nowNs - (renewalBackoff_.NextAllowedNs() - renewalBackoff_.WaitNs())) / 1e9,
+                         (renewalBackoff_.NextAllowedNs() - nowNs) / 1e9, renewalBackoff_.WaitNs() / 1e9,
+                         renewalBackoff_.Renewals(), renewalBackoff_.Deferred());
+        }
         current->RearmStallWatchdog();
         return;
     }
@@ -4027,8 +4045,10 @@ void StreamingServer::RenewEncoder(uint32_t refreshHz)
     current.reset();
     const uint32_t renewals = encoderRenewals_.fetch_add(1) + 1;
     oxrsys::encoder_watchdog::RenewalCount().fetch_add(1);
-    spdlog::warn("StreamingServer: renewed the encoder session (stall watchdog) in {:.1f} ms; {} renewals since start",
-                 std::chrono::duration<double, std::milli>(Clock::now() - started).count(), renewals);
+    spdlog::warn("StreamingServer: renewed the encoder session (stall watchdog) in {:.1f} ms; {} renewals since "
+                 "start, {} trips deferred; a stall within {:.0f} s waits for the next",
+                 std::chrono::duration<double, std::milli>(Clock::now() - started).count(), renewals,
+                 renewalBackoff_.Deferred(), renewalBackoff_.WaitNs() / 1e9);
 }
 
 void StreamingServer::VideoSendThread()

@@ -148,6 +148,57 @@ private:
     bool tripped_ = false;
 };
 
+// When a trip may renew the session. A new session starts fast even while another RealTime session stays open,
+// slows down again and trips again: renewing each time would loop every few seconds for as long as that other
+// session is open. So each renewal that is followed by another trip doubles the wait before the next one
+// (5, 10, 20, 40 s ... up to 5 min), and 60 s without a trip start again from no wait.
+struct BackoffSettings
+{
+    int64_t firstWaitNs = 5'000'000'000;
+    int64_t maxWaitNs = 300'000'000'000;
+    int64_t calmNs = 60'000'000'000;
+};
+
+class RenewalBackoff
+{
+public:
+    explicit RenewalBackoff(const BackoffSettings& settings = {}) : settings_(settings) {}
+
+    // A watchdog tripped at nowNs. True: renew now. False: too soon after the last renewal; the caller rearms
+    // the watchdog and asks again at its next trip.
+    bool OnTrip(int64_t nowNs)
+    {
+        if (lastTripNs_ >= 0 && nowNs - lastTripNs_ >= settings_.calmNs)
+        {
+            waitNs_ = 0;
+        }
+        lastTripNs_ = nowNs;
+        if (lastRenewalNs_ >= 0 && nowNs - lastRenewalNs_ < waitNs_)
+        {
+            ++deferred_;
+            return false;
+        }
+        waitNs_ = waitNs_ == 0 ? settings_.firstWaitNs : std::min(waitNs_ * 2, settings_.maxWaitNs);
+        lastRenewalNs_ = nowNs;
+        ++renewals_;
+        return true;
+    }
+
+    // The wait after the last renewal before the next one is allowed; 0 before the first.
+    int64_t WaitNs() const { return waitNs_; }
+    int64_t NextAllowedNs() const { return lastRenewalNs_ < 0 ? 0 : lastRenewalNs_ + waitNs_; }
+    uint32_t Renewals() const { return renewals_; }
+    uint32_t Deferred() const { return deferred_; }
+
+private:
+    BackoffSettings settings_;
+    int64_t lastTripNs_ = -1;
+    int64_t lastRenewalNs_ = -1;
+    int64_t waitNs_ = 0;
+    uint32_t renewals_ = 0;
+    uint32_t deferred_ = 0;
+};
+
 // Sessions renewed by the watchdog since the count was last taken (the lab session end line takes it).
 inline std::atomic<uint32_t>& RenewalCount()
 {

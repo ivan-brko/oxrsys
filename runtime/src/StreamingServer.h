@@ -711,6 +711,9 @@ private:
     std::shared_ptr<VideoEncoder> retiredEncoder_;
     std::atomic_bool encoderRenewRequested_{false};
     std::atomic<uint32_t> encoderRenewals_{0};
+    // Encode thread only: how soon a trip may renew again (EncoderStallWatchdog.h).
+    oxrsys::encoder_watchdog::RenewalBackoff renewalBackoff_;
+    uint32_t renewalDeferralsLogged_ = 0;
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
     // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
     std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;

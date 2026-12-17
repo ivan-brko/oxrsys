@@ -6,7 +6,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
+using oxrsys::encoder_watchdog::BackoffSettings;
+using oxrsys::encoder_watchdog::RenewalBackoff;
 using oxrsys::encoder_watchdog::Settings;
 using oxrsys::encoder_watchdog::StallWatchdog;
 
@@ -148,4 +151,85 @@ TEST_CASE("Stall watchdog trips again only 2 s after a rearm", "[encoder][watchd
     feed.Run(5'000 * kMs, [](int64_t) { return 35.0; });
     CHECK(feed.trips == 2);
     CHECK(feed.firstTripNs - rearmedAt >= 2000 * kMs);
+}
+
+namespace
+{
+constexpr int64_t kS = 1'000'000'000;
+
+// A stall that comes back every periodNs (a rival session that stays open): the times at which it renews.
+std::vector<double> RenewalsUnderRepeatedStalls(RenewalBackoff& backoff, int64_t startNs, int64_t periodNs,
+                                                int64_t durationNs)
+{
+    std::vector<double> renewals;
+    for (int64_t t = startNs; t < startNs + durationNs; t += periodNs)
+    {
+        if (backoff.OnTrip(t))
+        {
+            renewals.push_back(static_cast<double>(t - startNs) / kS);
+        }
+    }
+    return renewals;
+}
+} // namespace
+
+TEST_CASE("Renewal backoff: the first trip renews at once, each stall that follows doubles the wait", "[encoder][watchdog]")
+{
+    RenewalBackoff backoff;
+    CHECK(backoff.WaitNs() == 0);
+    // Trips every 1 s (a watchdog rearmed after each deferral trips again about every 2 s; 1 s is stricter).
+    const std::vector<double> renewals = RenewalsUnderRepeatedStalls(backoff, 100 * kS, kS, 160 * kS);
+    // 0, then 5, 10, 20, 40, 80 s after each previous one.
+    CHECK(renewals == std::vector<double>{0, 5, 15, 35, 75, 155});
+    CHECK(backoff.Renewals() == 6);
+    CHECK(backoff.Deferred() == 160 - 6);
+    CHECK(backoff.WaitNs() == 160 * kS);
+}
+
+TEST_CASE("Renewal backoff: the wait stops at 5 minutes", "[encoder][watchdog]")
+{
+    RenewalBackoff backoff;
+    const std::vector<double> renewals = RenewalsUnderRepeatedStalls(backoff, 0, kS, 2000 * kS);
+    REQUIRE(renewals.size() >= 9);
+    // 5, 10, 20, 40, 80, 160, 300, 300 ...
+    for (size_t i = 1; i < renewals.size(); ++i)
+    {
+        const double expected = std::min(5.0 * (1 << (i - 1)), 300.0);
+        CHECK(renewals[i] - renewals[i - 1] == expected);
+    }
+    CHECK(backoff.WaitNs() == 300 * kS);
+}
+
+TEST_CASE("Renewal backoff: 60 s without a trip start again from no wait", "[encoder][watchdog]")
+{
+    RenewalBackoff backoff;
+    CHECK(backoff.OnTrip(0));
+    CHECK(backoff.OnTrip(6 * kS));   // after 5 s: renew, wait 10 s
+    CHECK_FALSE(backoff.OnTrip(9 * kS));
+    CHECK(backoff.WaitNs() == 10 * kS);
+    // 59 s calm is not enough ...
+    CHECK(backoff.OnTrip(68 * kS)); // 62 s after the last renewal: allowed anyway, wait 20 s
+    CHECK(backoff.WaitNs() == 20 * kS);
+    // ... 60 s is.
+    CHECK(backoff.OnTrip(128 * kS));
+    CHECK(backoff.WaitNs() == 5 * kS);
+    CHECK_FALSE(backoff.OnTrip(130 * kS));
+    CHECK(backoff.Renewals() == 4);
+    CHECK(backoff.Deferred() == 2);
+}
+
+TEST_CASE("Renewal backoff: trips that were waited out keep it from calming down", "[encoder][watchdog]")
+{
+    RenewalBackoff backoff;
+    CHECK(backoff.OnTrip(0));
+    CHECK(backoff.OnTrip(5 * kS)); // wait now 10 s
+    // A deferred trip every 30 s: never 60 s calm, so the wait keeps doubling.
+    CHECK_FALSE(backoff.OnTrip(6 * kS));
+    CHECK(backoff.OnTrip(36 * kS)); // wait 20
+    CHECK(backoff.OnTrip(66 * kS)); // wait 40
+    CHECK_FALSE(backoff.OnTrip(96 * kS));
+    CHECK(backoff.OnTrip(126 * kS)); // only 30 s after the deferred trip: wait 80
+    CHECK(backoff.WaitNs() == 80 * kS);
+    CHECK(backoff.OnTrip(186 * kS)); // 60 s since the last trip: calm, wait from the start again
+    CHECK(backoff.WaitNs() == 5 * kS);
 }
