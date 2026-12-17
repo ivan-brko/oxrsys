@@ -2954,7 +2954,7 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
     const bool trip = stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
     if (!hadBaseline && stallWatchdog_.HasBaseline())
     {
-        spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal above {:.2f} ms for 2 s",
+        spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are above {:.2f} ms",
                      stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
     }
     else if (stallWatchdog_.Off() && !hadBaseline && !stallWatchdogOffLogged_)
@@ -2964,7 +2964,7 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
     }
     if (trip)
     {
-        spdlog::warn("VideoEncoder: stall watchdog: callback time above {:.2f} ms (early {:.2f} ms) for 2 s; "
+        spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms (early {:.2f} ms); "
                      "last {:.2f} ms",
                      stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(), metrics.callbackLatencyMs);
     }

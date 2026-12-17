@@ -3,7 +3,7 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
+#include <deque>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,8 +12,8 @@
 // With kVTCompressionPropertyKey_RealTime left unset (encoder_realtime = "unset"), the hardware encoder
 // keeps its early speed, unless another RealTime session on the Mac puts it into a slow state, which then
 // lasts as long as the session. A new session starts fast again. StallWatchdog decides when to renew the
-// session: when the encoder's callback time stays above twice its early level for 2 s. It reads no clock;
-// the caller passes the time each frame finished.
+// session: when at least 80 % of the frames of the last 2 s took longer than max(1.5 x the early level,
+// early level + 4 ms). It reads no clock; the caller passes the time each frame finished.
 namespace oxrsys::encoder_watchdog
 {
 struct Settings
@@ -24,10 +24,16 @@ struct Settings
     int64_t baselineEndNs = 2'000'000'000;
     // With fewer frames in that time there is no early level, and the watchdog stays off for this session.
     size_t minBaselineFrames = 30;
-    double factor = 2.0;
-    // Lower bound of the threshold, so that a very fast early level does not make jitter count as slow.
-    double minThresholdMs = 5.0;
-    int64_t sustainNs = 2'000'000'000;
+    // Threshold: max(factor x early, early + marginMs). The margin keeps the jitter of a fast early level
+    // (a busy CPU delays the callback thread by a few ms) below it; the factor catches the "speed" preset's
+    // slow state, about 2.1 x its early level.
+    double factor = 1.5;
+    double marginMs = 4.0;
+    // Trip when at least aboveFraction of the frames finished in the last windowNs were above the
+    // threshold, and there were at least minWindowFrames of them.
+    int64_t windowNs = 2'000'000'000;
+    double aboveFraction = 0.8;
+    size_t minWindowFrames = 30;
     // A pause in the frames longer than this starts the 2 s again: what happened in it is not known.
     int64_t maxGapNs = 500'000'000;
 };
@@ -35,14 +41,10 @@ struct Settings
 class StallWatchdog
 {
 public:
-    // Frames compared with the threshold: the median of the last kWindow callback times, so that a single
-    // fast frame does not restart the 2 s, and a single slow one (a keyframe) does not start them.
-    static constexpr size_t kWindow = 9;
-
     explicit StallWatchdog(const Settings& settings = {}) : settings_(settings) {}
 
-    // One frame that the encoder finished and did not drop. Returns true once, for the frame at which the
-    // callback time has been above the threshold for settings.sustainNs.
+    // One frame that the encoder finished and did not drop. Returns true once, for the frame at which
+    // the last settings.windowNs have been slow enough.
     bool Observe(int64_t nowNs, double callbackMs)
     {
         if (tripped_ || off_)
@@ -80,23 +82,20 @@ public:
             Restart();
         }
         lastNs_ = nowNs;
-        window_[windowNext_] = callbackMs;
-        windowNext_ = (windowNext_ + 1) % kWindow;
-        windowCount_ = std::min(windowCount_ + 1, kWindow);
-        if (windowCount_ < kWindow)
+        if (windowStartNs_ < 0)
         {
-            return false;
+            windowStartNs_ = nowNs;
         }
-        if (Median(std::vector<double>(window_.begin(), window_.end())) <= ThresholdMs())
+        const bool above = callbackMs > ThresholdMs();
+        window_.push_back({nowNs, above});
+        aboveCount_ += above ? 1 : 0;
+        while (!window_.empty() && window_.front().nowNs <= nowNs - settings_.windowNs)
         {
-            aboveSinceNs_ = -1;
-            return false;
+            aboveCount_ -= window_.front().above ? 1 : 0;
+            window_.pop_front();
         }
-        if (aboveSinceNs_ < 0)
-        {
-            aboveSinceNs_ = nowNs;
-        }
-        if (nowNs - aboveSinceNs_ < settings_.sustainNs)
+        if (nowNs - windowStartNs_ < settings_.windowNs || window_.size() < settings_.minWindowFrames ||
+            static_cast<double>(aboveCount_) < settings_.aboveFraction * static_cast<double>(window_.size()))
         {
             return false;
         }
@@ -104,7 +103,7 @@ public:
         return true;
     }
 
-    // After a renewal that did not happen: the same early level, and another settings.sustainNs above it
+    // After a renewal that did not happen: the same early level, and another settings.windowNs of slow frames
     // before the next trip.
     void Rearm()
     {
@@ -116,9 +115,18 @@ public:
     bool Off() const { return off_; }
     bool Tripped() const { return tripped_; }
     double BaselineMs() const { return baselineMs_; }
-    double ThresholdMs() const { return std::max(baselineMs_ * settings_.factor, settings_.minThresholdMs); }
+    double ThresholdMs() const
+    {
+        return std::max(baselineMs_ * settings_.factor, baselineMs_ + settings_.marginMs);
+    }
 
 private:
+    struct Frame
+    {
+        int64_t nowNs = 0;
+        bool above = false;
+    };
+
     static double Median(std::vector<double> values)
     {
         const size_t middle = values.size() / 2;
@@ -128,10 +136,10 @@ private:
 
     void Restart()
     {
-        aboveSinceNs_ = -1;
+        window_.clear();
+        aboveCount_ = 0;
+        windowStartNs_ = -1;
         lastNs_ = -1;
-        windowCount_ = 0;
-        windowNext_ = 0;
     }
 
     Settings settings_;
@@ -140,11 +148,10 @@ private:
     bool hasBaseline_ = false;
     bool off_ = false;
     double baselineMs_ = 0.0;
-    std::array<double, kWindow> window_{};
-    size_t windowCount_ = 0;
-    size_t windowNext_ = 0;
+    std::deque<Frame> window_;
+    size_t aboveCount_ = 0;
+    int64_t windowStartNs_ = -1;
     int64_t lastNs_ = -1;
-    int64_t aboveSinceNs_ = -1;
     bool tripped_ = false;
 };
 

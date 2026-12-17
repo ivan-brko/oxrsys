@@ -3964,8 +3964,8 @@ void StreamingServer::ClearVideoSendQueue()
 
 void StreamingServer::RenewEncoder(uint32_t refreshHz)
 {
-    // The watchdog of the current encoder found its callback time above twice its early level for 2 s
-    // (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
+    // The watchdog of the current encoder found most of its frames of the last 2 s well above its early
+    // callback time (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
     // fast again. This runs on the encode thread between two frames: the old encoder drains before the new
     // one gets a frame, so its frames still in flight are sent first, as usual, and the new one starts with a
     // keyframe. The drain runs outside encoderMutex_, so SubmitFrame does not wait for it. renewalBackoff_

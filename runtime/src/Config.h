@@ -26,8 +26,8 @@ struct ConfigValues
     std::string videoCodec = "h265"; // "h265", "h264", "auto"
     std::string encoderPreset = "balanced"; // "quality", "balanced", "speed"
     // encoder_realtime: "true" sets kVTCompressionPropertyKey_RealTime on the compression session (in-process
-    // and helper); "unset" leaves it unset, and a watchdog renews the session when its encode time stays
-    // above twice its early level for 2 s (EncoderStallWatchdog.h). Never false: that stalls a busy Mac.
+    // and helper); "unset" leaves it unset, and a watchdog renews the session when 80 % of its frames of 2 s
+    // are above max(1.5 x early level, early + 4 ms) (EncoderStallWatchdog.h). Never false: that stalls a busy Mac.
     std::string encoderRealtime = "true";
     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
