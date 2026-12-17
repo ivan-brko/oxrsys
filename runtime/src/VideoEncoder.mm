@@ -2973,13 +2973,16 @@ bool VideoEncoder::InitializeFrom(const SessionSettings& settings, const Graphic
 
 bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
 {
-    if (!realTimeUnset_ || metrics.frameDropped || metrics.encodeDoneNs == 0)
+    // encodeDoneNs is 0 for a frame dropped before encode (no slot, no snapshot ...): not the encoder's doing.
+    // A frame dropped with encodeDoneNs set went through the encoder and failed there.
+    if (!realTimeUnset_ || metrics.encodeDoneNs == 0)
     {
         return false;
     }
     std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
     const bool hadBaseline = stallWatchdog_.HasBaseline();
-    const bool trip = stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
+    const bool trip = metrics.frameDropped ? stallWatchdog_.ObserveFailed(metrics.encodeDoneNs)
+                                           : stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
     if (!hadBaseline && stallWatchdog_.HasBaseline())
     {
         spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are above {:.2f} ms",
@@ -2997,9 +3000,10 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
     }
     if (trip)
     {
-        spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms (early {:.2f} ms); "
-                     "last {:.2f} ms",
-                     stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(), metrics.callbackLatencyMs);
+        spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms or failed (early {:.2f} "
+                     "ms); last {}",
+                     stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(),
+                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs));
     }
     return trip;
 }

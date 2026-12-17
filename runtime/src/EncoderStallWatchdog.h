@@ -16,7 +16,8 @@
 // keeps its early speed, unless another RealTime session on the Mac puts it into a slow state, which then
 // lasts as long as the session. A new session starts fast again. StallWatchdog decides when to renew the
 // session: when at least 80 % of the frames of the last 2 s took longer than max(1.5 x the early level,
-// early level + 4 ms). It reads no clock; the caller passes the time each frame finished.
+// early level + 4 ms) or failed in the encoder. It reads no clock; the caller passes the time each frame
+// finished or failed.
 namespace oxrsys::encoder_watchdog
 {
 struct Settings
@@ -34,8 +35,10 @@ struct Settings
     // slow state, about 2.1 x its early level.
     double factor = 1.5;
     double marginMs = 4.0;
-    // Trip when at least aboveFraction of the frames finished in the last windowNs were above the
-    // threshold, and there were at least minWindowFrames of them.
+    // Trip when at least aboveFraction of the frames submitted to the encoder that finished or failed in the
+    // last windowNs were above the threshold or failed, and there were at least minWindowFrames of them.
+    // A frame the encoder failed counts as above: in its worst slow state most frames fail, and those that
+    // finish are too few to judge by.
     int64_t windowNs = 2'000'000'000;
     double aboveFraction = 0.8;
     size_t minWindowFrames = 30;
@@ -50,68 +53,11 @@ public:
 
     // One frame that the encoder finished and did not drop. Returns true once, for the frame at which
     // the last settings.windowNs have been slow enough.
-    bool Observe(int64_t nowNs, double callbackMs)
-    {
-        if (tripped_)
-        {
-            return false;
-        }
-        if (spanEndNs_ < 0)
-        {
-            spanStartNs_ = nowNs + settings_.baselineStartNs;
-            spanEndNs_ = nowNs + settings_.baselineEndNs;
-        }
-        if (!hasBaseline_)
-        {
-            if (nowNs < spanEndNs_)
-            {
-                if (nowNs >= spanStartNs_)
-                {
-                    baselineFrames_.push_back(callbackMs);
-                }
-                return false;
-            }
-            if (baselineFrames_.size() < settings_.minBaselineFrames)
-            {
-                // Measure again from this frame on.
-                ++baselineRetries_;
-                baselineFrames_.clear();
-                spanStartNs_ = nowNs;
-                spanEndNs_ = nowNs + settings_.baselineRetrySpanNs;
-                baselineFrames_.push_back(callbackMs);
-                return false;
-            }
-            baselineMs_ = Median(baselineFrames_);
-            baselineFrames_.clear();
-            baselineFrames_.shrink_to_fit();
-            hasBaseline_ = true;
-        }
-
-        if (lastNs_ >= 0 && nowNs - lastNs_ > settings_.maxGapNs)
-        {
-            Restart();
-        }
-        lastNs_ = nowNs;
-        if (windowStartNs_ < 0)
-        {
-            windowStartNs_ = nowNs;
-        }
-        const bool above = callbackMs > ThresholdMs();
-        window_.push_back({nowNs, above});
-        aboveCount_ += above ? 1 : 0;
-        while (!window_.empty() && window_.front().nowNs <= nowNs - settings_.windowNs)
-        {
-            aboveCount_ -= window_.front().above ? 1 : 0;
-            window_.pop_front();
-        }
-        if (nowNs - windowStartNs_ < settings_.windowNs || window_.size() < settings_.minWindowFrames ||
-            static_cast<double>(aboveCount_) < settings_.aboveFraction * static_cast<double>(window_.size()))
-        {
-            return false;
-        }
-        tripped_ = true;
-        return true;
-    }
+    bool Observe(int64_t nowNs, double callbackMs) { return Frame(nowNs, callbackMs, false); }
+    // One frame that was submitted to the encoder and failed there (dropped by the encoder, or an error in
+    // its callback). Not for frames dropped before encode. Counts as above the threshold; not part of
+    // the early level.
+    bool ObserveFailed(int64_t nowNs) { return Frame(nowNs, 0.0, true); }
 
     // After a renewal that did not happen: the same early level, and another settings.windowNs of slow frames
     // before the next trip.
@@ -132,11 +78,77 @@ public:
     }
 
 private:
-    struct Frame
+    struct WindowFrame
     {
         int64_t nowNs = 0;
         bool above = false;
     };
+
+    bool Frame(int64_t nowNs, double callbackMs, bool failed)
+    {
+        if (tripped_)
+        {
+            return false;
+        }
+        if (spanEndNs_ < 0)
+        {
+            spanStartNs_ = nowNs + settings_.baselineStartNs;
+            spanEndNs_ = nowNs + settings_.baselineEndNs;
+        }
+        if (!hasBaseline_)
+        {
+            if (nowNs < spanEndNs_)
+            {
+                if (nowNs >= spanStartNs_ && !failed)
+                {
+                    baselineFrames_.push_back(callbackMs);
+                }
+                return false;
+            }
+            if (baselineFrames_.size() < settings_.minBaselineFrames)
+            {
+                // Measure again from this frame on.
+                ++baselineRetries_;
+                baselineFrames_.clear();
+                spanStartNs_ = nowNs;
+                spanEndNs_ = nowNs + settings_.baselineRetrySpanNs;
+                if (!failed)
+                {
+                    baselineFrames_.push_back(callbackMs);
+                }
+                return false;
+            }
+            baselineMs_ = Median(baselineFrames_);
+            baselineFrames_.clear();
+            baselineFrames_.shrink_to_fit();
+            hasBaseline_ = true;
+        }
+
+        if (lastNs_ >= 0 && nowNs - lastNs_ > settings_.maxGapNs)
+        {
+            Restart();
+        }
+        lastNs_ = nowNs;
+        if (windowStartNs_ < 0)
+        {
+            windowStartNs_ = nowNs;
+        }
+        const bool above = failed || callbackMs > ThresholdMs();
+        window_.push_back({nowNs, above});
+        aboveCount_ += above ? 1 : 0;
+        while (!window_.empty() && window_.front().nowNs <= nowNs - settings_.windowNs)
+        {
+            aboveCount_ -= window_.front().above ? 1 : 0;
+            window_.pop_front();
+        }
+        if (nowNs - windowStartNs_ < settings_.windowNs || window_.size() < settings_.minWindowFrames ||
+            static_cast<double>(aboveCount_) < settings_.aboveFraction * static_cast<double>(window_.size()))
+        {
+            return false;
+        }
+        tripped_ = true;
+        return true;
+    }
 
     static double Median(std::vector<double> values)
     {
@@ -160,7 +172,7 @@ private:
     std::vector<double> baselineFrames_;
     bool hasBaseline_ = false;
     double baselineMs_ = 0.0;
-    std::deque<Frame> window_;
+    std::deque<WindowFrame> window_;
     size_t aboveCount_ = 0;
     int64_t windowStartNs_ = -1;
     int64_t lastNs_ = -1;

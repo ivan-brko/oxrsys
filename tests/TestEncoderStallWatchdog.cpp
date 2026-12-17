@@ -20,6 +20,7 @@ namespace
 {
 constexpr int64_t kMs = 1'000'000;
 constexpr int64_t kPeriodNs = 11'111'111; // 90 Hz
+constexpr double kFailed = -1.0;            // Feed: the encoder failed this frame
 
 struct Feed
 {
@@ -35,7 +36,8 @@ struct Feed
         const int64_t end = nowNs + durationNs;
         for (; nowNs < end; nowNs += periodNs)
         {
-            if (watchdog.Observe(nowNs, callbackMs(frames * kPeriodNs)))
+            const double ms = callbackMs(frames * kPeriodNs);
+            if (ms == kFailed ? watchdog.ObserveFailed(nowNs) : watchdog.Observe(nowNs, ms))
             {
                 ++trips;
                 if (firstTripNs < 0)
@@ -391,4 +393,63 @@ TEST_CASE("A retired encoder drains without the encoder mutex held", "[encoder][
     CHECK(slot == nullptr);
     CHECK(encoder->shutdownCalls == 2);
     CHECK_FALSE(encoder->guardHeldDuringShutdown);
+}
+
+TEST_CASE("Stall watchdog trips when most frames fail in the encoder (6 4K rivals: 81 of 90 failed)", "[encoder][watchdog]")
+{
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    Feed feed;
+    feed.Run(4'000 * kMs, [](int64_t) { return 9.2; });
+    const int64_t slowFrom = feed.nowNs;
+    // 9 of 10 frames fail; those that finish take 340 ms. Finished frames alone: 18 in 2 s, fewer than 30.
+    feed.Run(10'000 * kMs, [&](int64_t) { return unit(rng) < 0.9 ? kFailed : 340.0; });
+    CHECK(feed.trips == 1);
+    CHECK(feed.firstTripNs - slowFrom <= 2'100 * kMs);
+}
+
+TEST_CASE("Stall watchdog: failed frames count as above, a few of them do not trip", "[encoder][watchdog]")
+{
+    for (unsigned seed : {1u, 2u, 3u})
+    {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        std::normal_distribution<double> calm(9.2, 0.8);
+        Feed feed;
+        feed.Run(4'000 * kMs, [&](int64_t) { return calm(rng); });
+        // 10 % failed (rate control at a scene cut, say), the rest at the early level.
+        feed.Run(60'000 * kMs, [&](int64_t) { return unit(rng) < 0.1 ? kFailed : calm(rng); });
+        CHECK(feed.trips == 0);
+        // The balanced slow state beside one rival: a third failed, the rest at 44 ms.
+        feed.Run(4'000 * kMs, [&](int64_t) { return unit(rng) < 0.33 ? kFailed : 44.0; });
+        CHECK(feed.trips == 1);
+    }
+}
+
+TEST_CASE("Stall watchdog: failed frames are not part of the early level, but count for the 30 frames of the window",
+          "[encoder][watchdog]")
+{
+    Feed feed;
+    // Every other frame fails at the start: the early level is that of the finished ones.
+    feed.Run(3'000 * kMs, [](int64_t t) { return (t / kPeriodNs) % 2 == 0 ? kFailed : 9.4; });
+    REQUIRE(feed.watchdog.HasBaseline());
+    CHECK(feed.watchdog.BaselineMs() == 9.4);
+    CHECK(feed.trips == 0); // 50 % above, not 80 %
+    feed.Run(3'000 * kMs, [](int64_t) { return 9.4; });
+
+    // 12 frames a second, all failed: 24 submitted in 2 s, fewer than 30.
+    feed.Run(10'000 * kMs, [](int64_t) { return kFailed; }, 1'000 * kMs / 12);
+    CHECK(feed.trips == 0);
+    // 20 a second: 40 submitted, all failed.
+    feed.Run(3'000 * kMs, [](int64_t) { return kFailed; }, 1'000 * kMs / 20);
+    CHECK(feed.trips == 1);
+}
+
+TEST_CASE("Stall watchdog: only failed frames in the early span give no early level", "[encoder][watchdog]")
+{
+    Feed feed;
+    feed.Run(5'000 * kMs, [](int64_t) { return kFailed; });
+    CHECK_FALSE(feed.watchdog.HasBaseline());
+    CHECK(feed.watchdog.BaselineRetries() >= 2);
+    CHECK(feed.trips == 0);
 }
