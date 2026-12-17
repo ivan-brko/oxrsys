@@ -9,7 +9,9 @@
 // damaged frame (up to 10 times a second), and every forced IDR is a large frame that can
 // cause more loss. One IDR answers all requests that arrive while it is pending and shortly
 // after it is sent; a request after that window forces a new one, so real recovery is never
-// starved. Not thread-safe: StreamingServer guards it with a mutex.
+// starved. A client whose decoder could not take the keyframe says so (KEYFRAME_REASON_KEYFRAME_FAILED):
+// the keyframe just sent is then no answer, and only a pending one still is.
+// Not thread-safe: StreamingServer guards it with a mutex.
 namespace oxrsys
 {
 
@@ -24,14 +26,16 @@ constexpr int64_t kKeyframePendingTimeoutNs =
 class KeyframeRequestCoalescer
 {
 public:
-    // A client asked for a keyframe. Returns true when an IDR should be forced.
-    bool OnRequest(int64_t nowNs)
+    // A client asked for a keyframe. Returns true when an IDR should be forced. keyframeFailed: the
+    // client could not use the last keyframe it received.
+    bool OnRequest(int64_t nowNs, bool keyframeFailed = false)
     {
         if (pending_ && nowNs - pendingSinceNs_ < kKeyframePendingTimeoutNs)
         {
             return false;
         }
-        if (!pending_ && lastSentNs_ != 0 && nowNs - lastSentNs_ < kKeyframeCoalesceWindowNs)
+        if (!keyframeFailed && !pending_ && lastSentNs_ != 0 &&
+            nowNs - lastSentNs_ < kKeyframeCoalesceWindowNs)
         {
             return false;
         }
