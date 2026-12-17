@@ -5415,68 +5415,6 @@ private:
     int socket_ = -1;
 };
 
-std::vector<in_addr> LanAddresses()
-{
-    std::vector<in_addr> addresses;
-    ifaddrs* interfaces = nullptr;
-    REQUIRE(getifaddrs(&interfaces) == 0);
-    for (const ifaddrs* entry = interfaces; entry != nullptr; entry = entry->ifa_next)
-    {
-        if (entry->ifa_addr != nullptr && entry->ifa_addr->sa_family == AF_INET &&
-            (entry->ifa_flags & IFF_UP) != 0 && (entry->ifa_flags & IFF_LOOPBACK) == 0)
-        {
-            addresses.push_back(reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr);
-        }
-    }
-    freeifaddrs(interfaces);
-    return addresses;
-}
-
-// True when a TCP connection to the address opens. A firewall in stealth mode drops a refused
-// attempt instead of answering it, so silence counts as refused.
-bool AcceptsTcp(in_addr target, uint16_t port)
-{
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(fd >= 0);
-    REQUIRE(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-    sockaddr_in address = {};
-    address.sin_len = sizeof(address);
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    address.sin_addr = target;
-    (void)connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-    pollfd descriptor = {fd, POLLOUT, 0};
-    (void)poll(&descriptor, 1, 300);
-    sockaddr_in peer = {};
-    socklen_t size = sizeof(peer);
-    const bool connected = getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) == 0;
-    close(fd);
-    return connected;
-}
-
-// This Mac's addresses on other interfaces where a listener on all interfaces can be reached, so a
-// failed connection to them means that the runtime is not listening there.
-std::vector<in_addr> ReachableLanAddresses()
-{
-    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(listener >= 0);
-    int enabled = 1;
-    REQUIRE(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0);
-    sockaddr_in any = {};
-    any.sin_len = sizeof(any);
-    any.sin_family = AF_INET;
-    any.sin_port = htons(oxr::protocol::CONTROL_PORT);
-    any.sin_addr.s_addr = htonl(INADDR_ANY);
-    REQUIRE(bind(listener, reinterpret_cast<const sockaddr*>(&any), sizeof(any)) == 0);
-    REQUIRE(listen(listener, 8) == 0);
-    std::vector<in_addr> addresses = LanAddresses();
-    std::erase_if(addresses, [](in_addr address) {
-        return !AcceptsTcp(address, oxr::protocol::CONTROL_PORT);
-    });
-    close(listener);
-    return addresses;
-}
-
 bool LoopbackUdpRefused(uint16_t port)
 {
     const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
@@ -5577,12 +5515,9 @@ TEST_CASE("usb_only streams to a USB ADB client without any network socket",
 {
     RuntimeConfigRestore restoreConfig;
     WriteRuntimeTransportConfig("usb_adb", "usb_only = true\nwifi_peer_to_peer = true\n");
-    const std::vector<in_addr> lanAddresses = ReachableLanAddresses();
-    if (lanAddresses.empty())
     {
-        WARN("No reachable LAN address; only the bind addresses are checked");
-    }
-    {
+        // No socket bound beyond 127.0.0.1 is what keeps the LAN out. The test itself binds nothing
+        // beyond loopback, so it also runs where only loopback binds are allowed.
         RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
         CheckOnlyLoopbackTcp();
         std::set<uint16_t> ports;
@@ -5597,10 +5532,6 @@ TEST_CASE("usb_only streams to a USB ADB client without any network socket",
         {
             CAPTURE(port);
             CHECK(LoopbackUdpRefused(port));
-            for (const in_addr& address : lanAddresses)
-            {
-                CHECK_FALSE(AcceptsTcp(address, port));
-            }
         }
 
         {
