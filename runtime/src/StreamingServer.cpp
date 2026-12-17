@@ -651,6 +651,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         RuntimeStatus::SetLastError(error);
         return false;
     }
+    RuntimeStatus::SetLastError("");
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&
