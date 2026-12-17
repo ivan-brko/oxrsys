@@ -5,6 +5,7 @@ Poses are tuples of seven numbers: x y z, then quaternion x y z w.
 """
 
 import struct
+from bisect import bisect_left
 from pathlib import Path
 from statistics import median
 
@@ -50,8 +51,9 @@ ENUMS = {
     "SampleMatch": {"Exact": 1, "TieBroken": 2, "Ambiguous": 3, "Unmatched": 4},
     "FrameOutcome": {"Sent": 1, "Replaced": 2, "SendDropped": 3, "EncodeFailed": 4, "SendFailed": 5},
 }
-MAX_CLOCK_OFFSET_CHANGE_NS = 1_000_000  # more between the first and the last ClockOffset event: the run is invalid
+MAX_CLOCK_OFFSET_CHANGE_NS = 1_000_000  # used twice in clock_offset_faults
 END_GAP_NS = 100_000_000  # 9 refreshes. More between the last record and the end of the run: records are missing
+FULL_TRACKING = 15  # all four bits of QuestSample.view_state_flags: position and orientation valid and tracked
 UNKNOWN_POSE = (0.0,) * 7
 
 
@@ -163,33 +165,68 @@ def quest_end_ns(events):
                  if e["type"] == EVENTS["Exit"] and e["value"] == EXIT_REASONS["EndTime"]), None)
 
 
+def reconnects(quest_events):
+    """(before, after) the start, which is PathStart, or MeasureStart without one. Those before are normal, one after
+    makes the run invalid. Without any start all count as before."""
+    kinds = [e["type"] for e in sorted(quest_events, key=lambda e: e["seq"])]
+    start = next((kinds.index(EVENTS[name]) for name in ("PathStart", "MeasureStart") if EVENTS[name] in kinds),
+                 len(kinds))
+    before = kinds[:start].count(EVENTS["Connected"])
+    return max(before - 1, 0), kinds[start:].count(EVENTS["Connected"])
+
+
 def mac_end_ns(quest_frames):
     """The Mac knows no Exit event. Its files must reach the last frame that arrived at the Quest, whose presentation
     time is a Mac time. None if no frame arrived."""
     return max((f["presentation_time_us"] * 1000 for f in quest_frames), default=None)
 
 
+def _offset_points(events):
+    """[(monotonic ns, offset ns)] of all ClockOffset events, in the order of time. Empty if one end is missing."""
+    points = sorted({e["time_ns"]: e["value"] for e in events if e["type"] == EVENTS["ClockOffset"]}.items())
+    return points if len(points) > 1 else []
+
+
+def _on_line(t, a, b):
+    return a[1] + (b[1] - a[1]) * (t - a[0]) // (b[0] - a[0])
+
+
 def clock_offset_change_ns(events):
-    """Last minus first ClockOffset value. None if either is missing: then, and if it is more than
-    MAX_CLOCK_OFFSET_CHANGE_NS up or down, the run is invalid."""
-    points = sorted((e["time_ns"], e["value"]) for e in events if e["type"] == EVENTS["ClockOffset"])
-    if len(points) < 2 or points[0][0] == points[-1][0]:
-        return None
-    return points[-1][1] - points[0][1]
+    """Last minus first ClockOffset value. None if either is missing."""
+    points = _offset_points(events)
+    return points[-1][1] - points[0][1] if points else None
+
+
+def clock_offset_faults(events):
+    """Why the clock offset makes the run invalid, as texts. Empty if it does not. Rules: order.md."""
+    points, limit = _offset_points(events), MAX_CLOCK_OFFSET_CHANGE_NS
+    if not points:
+        return ["a ClockOffset event is missing"]
+    out, values = [], [v for _, v in points]
+    if max(values) - min(values) > limit:
+        out.append(f"the clock offset differs by {(max(values) - min(values)) / 1e6} ms between its extremes")
+    off = max((abs(v - _on_line(t, a, b)) for a, (t, v), b in zip(points, points[1:], points[2:])), default=0)
+    if off > limit:
+        out.append(f"a ClockOffset event is {off / 1e6} ms off the line between its neighbours")
+    return out
 
 
 def clock_offset(events):
     """Function: monotonic ns on the Quest -> OpenXR time minus monotonic time, ns, there. None if it is unknown.
 
-    OpenXR time = t + offset(t). Needs the ClockOffset event of the start and the one of the end. With None, every
-    difference between display_ns and a monotonic time is unknown, and the run is invalid. See also
-    clock_offset_change_ns.
+    OpenXR time = t + offset(t), in a straight line from each ClockOffset event to the next. Needs the one of the start
+    and the one of the end. With None, every difference between display_ns and a monotonic time is unknown, and the run
+    is invalid. See also clock_offset_faults.
     """
-    points = sorted((e["time_ns"], e["value"]) for e in events if e["type"] == EVENTS["ClockOffset"])
-    if clock_offset_change_ns(events) is None:
+    points = _offset_points(events)
+    if not points:
         return None
-    (t0, v0), (t1, v1) = points[0], points[-1]
-    return lambda t: v0 + (v1 - v0) * (t - t0) // (t1 - t0)
+    times = [t for t, _ in points]
+
+    def offset(t):
+        i = min(max(bisect_left(times, t), 1), len(points) - 1)
+        return _on_line(t, points[i - 1], points[i])
+    return offset
 
 
 def refresh_numbers(intervals):

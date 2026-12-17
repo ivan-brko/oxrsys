@@ -227,6 +227,7 @@ class Records(ClientTest):
         out = self.client(order_text(), refreshes=13000, offset_jump_at=8000)
         offsets = [e[2] - XR_MINUS_MONOTONIC for e in out.events if e[0] == "ClockOffset"]
         self.assertEqual(offsets, [0, 0, 0] + [5_000_000] * (len(offsets) - 3))
+        self.assertTrue(lab_records.clock_offset_faults(out.records["events"]))  # the bench sees it too
 
 
 if __name__ == "__main__":

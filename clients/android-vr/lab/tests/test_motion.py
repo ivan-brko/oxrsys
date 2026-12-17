@@ -5,7 +5,7 @@ import re
 import unittest
 
 import path_reference as ref
-from client import DISPLAY_0, PERIOD, ClientTest, order_text
+from client import DISPLAY_0, PERIOD, ClientTest, lab_records, order_text
 
 SHA = "3bd6fa6e570edeace162a5bdc76299500659ca95bacf5daa8614efdc899aa29c"
 AIM = ref.about("x", -45)
@@ -241,6 +241,7 @@ class Motion(ClientTest):
         self.assertEqual(out.log.count("Reconnecting to server..."), 2)
         connected = [e for e in out.events if e[0] == "Connected"]
         self.assertEqual(len(connected), 3)
+        self.assertEqual(lab_records.reconnects(out.records["events"]), (2, 0))  # normal, as the contract counts them
         self.assertEqual(connected[0][2], 0)
         for before, after in zip(connected, connected[1:]):  # the value is the time of the drop
             self.assertTrue(before[1] < after[2] <= after[1])

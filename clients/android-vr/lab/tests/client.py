@@ -67,6 +67,7 @@ class ClientTest(unittest.TestCase):
         if out.records["intervals"]:
             self.assertGreater(out.events[-2][1], out.records["intervals"][-1]["end_ns"])
         self.assertEqual(lab_records.clock_offset_change_ns(out.records["events"]), 0)
+        self.assertEqual(lab_records.clock_offset_faults(out.records["events"]), [])
         # The activity is closed and everything shut down before the process ends.
         order = [out.log.index(text) for text in ("FAKE ANativeActivity_finish", "XrApp shut down", "LAB run ended")]
         self.assertEqual(order, sorted(order))
