@@ -346,10 +346,11 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         std::fill(repeats_.begin(), repeats_.end(), 0);
         std::fill(skipped_.begin(), skipped_.end(), 0);
         lastMismatchNs_ = 0;
-        // Another headset: a fresh start, also after a give-up.
-        ResetGuard();
-        gaveUpUntilNs_ = 0;
-        retryWaitNs_ = settings_.retryAfterNs;
+        // Another headset, or the same one again: its reports count anew, but nothing of the guard is renewed (no new
+        // budget, no early retry), or a peer could reconnect its way past the bound. Only the lock in progress ends.
+        lockedSinceNs_ = 0;
+        worseSinceNs_ = 0;
+        raiseOnTrial_ = false;
     }
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);

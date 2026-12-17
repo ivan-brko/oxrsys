@@ -23,11 +23,13 @@
 //   no_lock  it moved more than 3/4 of a period since it was last locked for 2 s: reaching any phase needs at most half;
 //   slide    locked, it still moved more than 3 ms in 2 s or 5 ms in 10 s. Simulated real headsets (150 ppm, a long
 //            decoder tail, 20 % of the reports lost) moved at most 1.7 and 2.9 ms; a stuck stamp near the target 5.5 and 25;
-//   budget   the move since the anchor (grid seeded, new connection) would exceed one period + 200 ppm of the time since.
+//   budget   the move since the anchor (the grid was seeded) would exceed one period + 200 ppm of the time since.
 // It tries again after 30 s, then after 60, 120, up to 300 s, and back to 30 s once it has been locked for 60 s.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
+// A new connection does not renew any of this (anchor, give-up and its wait, the no_lock reference): a peer that
+// reconnects gets no fresh budget. Only a grid seeded anew (by the Mac: start, other period, a hitch) moves the anchor.
 
 #pragma once
 
@@ -161,8 +163,8 @@ public:
     // Pacing thread: the grid was seeded anew (first frame, another period, a hitch). What is known is about the old grid.
     void ResetGrid();
 
-    // Any thread: a new connection. Its headset wakes at another phase, so the reports so far count no more. The grid
-    // and its moves stay.
+    // Any thread: a new connection. Its headset wakes at another phase, so the reports so far count no more. The grid,
+    // its moves, the budget's anchor and a give-up with its retry wait stay.
     void ForgetReports() { forgetReports_.store(true, std::memory_order_release); }
 
     // Pacing thread.

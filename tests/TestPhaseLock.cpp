@@ -46,6 +46,7 @@ struct Scenario
     uint32_t seed = 1;
     int64_t stuckReportNs = -1;      // >= 0: every report says this, whatever the grid does (a stuck stamp)
     int64_t usableAfterOutputNs = 0; // a picture can be picked up only this long after its output stamp (review 1, F2)
+    double reconnectEverySeconds = 0; // > 0: a new connection this often (ForgetReports, as on every Connected)
 };
 
 struct Result
@@ -118,6 +119,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         return s.firstQuestWake + static_cast<int64_t>(std::llround(questPeriod * static_cast<double>(k)));
     };
     bool resetDone = false;
+    int64_t nextReconnect = s.reconnectEverySeconds > 0 ? static_cast<int64_t>(s.reconnectEverySeconds * 1e9) : -1;
 
     while (deadline < end)
     {
@@ -195,6 +197,11 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
             deadline += kPeriod / 3; // the new grid has another phase
         }
 
+        if (nextReconnect >= 0 && frameStart >= nextReconnect)
+        {
+            controller.ForgetReports();
+            nextReconnect += static_cast<int64_t>(s.reconnectEverySeconds * 1e9);
+        }
         const int64_t step = controller.OnFrame(frameStart, kPeriod);
         r.steps.push_back(step);
         r.frameTimes.push_back(deadline);
@@ -594,10 +601,13 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
             held += state == State::GaveUp ? 1 : 0;
         }
         CHECK(static_cast<double>(held) > 0.9 * static_cast<double>(r.states.size()));
-        // A new connection starts afresh.
-        controller.ForgetReports();
-        controller.OnFrame(r.frameTimes.back() + kPeriod, kPeriod);
-        CHECK(controller.CurrentState() != State::GaveUp);
+        // A new connection does not end a give-up (review 2, R1): only the retry does.
+        if (r.states.back() == State::GaveUp)
+        {
+            controller.ForgetReports();
+            controller.OnFrame(r.frameTimes.back() + kPeriod, kPeriod);
+            CHECK(controller.CurrentState() == State::GaveUp);
+        }
     }
 }
 
@@ -622,6 +632,33 @@ TEST_CASE("Phase lock does not give up on a real headset with a long decoder tai
             Simulate(s, controller);
             INFO("seed " << seed << " drift " << ppm);
             CHECK(controller.GiveUps() == 0);
+        }
+    }
+}
+
+// Review 2, R1: a new connection used to renew the budget and the retry wait, so a stuck stamp that reconnects every 2 s
+// moved the grid by about 5 s in 1200 s (4150 ppm). The bound must hold across connections.
+TEST_CASE("Phase lock keeps its bound for a peer that reconnects", "[phase-lock]")
+{
+    for (double every : {2.0, 5.0, 20.0})
+    {
+        for (int64_t stuck : {6'000'000LL, 1'900'000LL, -500'000LL})
+        {
+            Scenario s;
+            s.stuckReportNs = stuck;
+            s.reconnectEverySeconds = every;
+            s.seconds = 1200.0;
+            Controller controller;
+            const Result r = Simulate(s, controller);
+            INFO("reconnect every " << every << " s, stuck at " << stuck << ": offset " << controller.OffsetNs()
+                                    << ", gave up " << controller.GiveUps());
+            for (size_t i = 0; i < r.offsets.size(); ++i)
+            {
+                const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(r.frameTimes[i]);
+                REQUIRE(std::fabs(static_cast<double>(r.offsets[i])) <= allowed + 100'000);
+            }
+            // As without reconnects: well below the bound (a 6 ms stuck stamp: about 60 ms in 1200 s).
+            CHECK(std::fabs(static_cast<double>(controller.OffsetNs())) / 1200e9 * 1e6 < 100.0);
         }
     }
 }
@@ -705,6 +742,18 @@ TEST_CASE("Phase lock give-up figures for the README", "[.][phase-lock-guard-rep
                static_cast<double>(stuck) / 1e6, controller.GiveUps(), GiveUpReasonName(stats.lastGiveUp),
                static_cast<double>(controller.OffsetNs()) / 1e6,
                std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6, static_cast<double>(largest) / 1e6);
+    }
+    for (double every : {2.0, 5.0, 20.0})
+    {
+        Scenario s;
+        s.stuckReportNs = 6'000'000;
+        s.reconnectEverySeconds = every;
+        s.seconds = 1200.0;
+        Controller controller;
+        Simulate(s, controller);
+        printf("stuck at +6.00 ms, reconnecting every %4.0f s: gave up %u times, moved %+6.2f ms in 1200 s (%5.1f ppm)\n",
+               every, controller.GiveUps(), static_cast<double>(controller.OffsetNs()) / 1e6,
+               std::fabs(static_cast<double>(controller.OffsetNs())) / 1200e9 * 1e6);
     }
     int runs = 0, falseGiveUps = 0;
     std::mt19937 rng(7);
