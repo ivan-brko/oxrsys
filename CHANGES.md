@@ -18,7 +18,8 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   `peer_to_peer_link` state) for Vision Pro, with automatic fallback to the Mac's LAN address.
 - Added `streaming.usb_only` (default `false`): with `transport = "usb_adb"` the runtime opens only
   its USB ADB TCP listeners on `127.0.0.1`, with no Wi-Fi failover, discovery beacon, or UDP socket.
-  Streaming refuses to start when another transport is selected.
+  Streaming refuses to start when another transport is selected. Without a readable settings file
+  it is on, so the default `wifi` transport does not start.
 - Connection reliability across the runtime, Home, and all headset clients:
   - The runtime times out a silent headset from its control thread, even while the application
     submits no frames, and a new USB client replaces a half-open ADB stream.

@@ -287,10 +287,12 @@ Home preserves them when saving edits):
 - `streaming.encoder_helper_path` (default empty) overrides where the helper binary is found. Empty
   means `oxrsys-encoder-helper` next to the runtime dylib. The `OXRSYS_ENCODER_HELPER_PATH`
   environment variable takes precedence over both.
-- `streaming.usb_only` (default `false`) keeps the runtime off the network: with
-  `streaming.transport = "usb_adb"` it listens only on `127.0.0.1` for ADB reverse, without WiFi
-  failover or discovery. With any other transport, including one Home selects, streaming refuses to
-  start. See [Protocol](../protocol.md).
+- `streaming.usb_only` (default `false` in a settings file; `true` when no settings file can be
+  read) keeps the runtime off the network: with `streaming.transport = "usb_adb"` it listens only on
+  `127.0.0.1` for ADB reverse, without WiFi failover or discovery. With any other transport,
+  including one Home selects, streaming refuses to start. Without a readable settings file the
+  default transport `wifi` therefore does not start, and the log names the missing file. See
+  [Protocol](../protocol.md).
 - `streaming.wifi_peer_to_peer` (default `false`) enables the opt-in WiFi peer-to-peer (AWDL)
   Bonjour `_oxrsys-p2p._udp` relay when `streaming.transport = "wifi"`. Runtime status publishes its
   state in `peer_to_peer_link` (`"off"`, `"advertising"`, or `"connected:<interface>"`).
