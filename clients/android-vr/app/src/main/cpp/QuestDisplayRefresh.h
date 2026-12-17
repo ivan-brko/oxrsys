@@ -25,4 +25,11 @@ inline bool IsSettled(uint32_t requestedHz, uint32_t activeHz, int64_t waitedMs)
     return requestedHz == 0 || activeHz == requestedHz || waitedMs >= SettleTimeoutMs;
 }
 
+// A request for the rate that this session already asked for, pending or reached, is not sent again: it would start
+// the wait for the switch anew, and on the server's announce that could push the switch past the end of the wait.
+inline bool NeedsRequest(uint32_t alreadyRequestedHz, bool sameSession, uint32_t wantedHz)
+{
+    return !sameSession || alreadyRequestedHz != wantedHz;
+}
+
 } // namespace oxr::quest_refresh

@@ -32,3 +32,13 @@ TEST_CASE("Quest display refresh rates are compared as whole hertz", "[quest][re
     REQUIRE(quest_refresh::RoundToHz(89.95f) == 90);
     REQUIRE(quest_refresh::RoundToHz(0.0f) == 1);
 }
+
+TEST_CASE("Quest does not ask again for a display refresh that it already asked for", "[quest][refresh]")
+{
+    // The server's announce asks for the rate that the session asked for at its start.
+    REQUIRE_FALSE(quest_refresh::NeedsRequest(90, true, 90));
+    REQUIRE(quest_refresh::NeedsRequest(72, true, 90));
+    REQUIRE(quest_refresh::NeedsRequest(0, true, 90));
+    // A new session asks again.
+    REQUIRE(quest_refresh::NeedsRequest(90, false, 90));
+}

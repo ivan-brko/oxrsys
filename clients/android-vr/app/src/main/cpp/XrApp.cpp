@@ -1589,6 +1589,13 @@ bool XrApp::CreateSession()
 
 bool XrApp::InitializeDisplayRefreshRate(float preferredRefreshRateHz)
 {
+    if (!quest_refresh::NeedsRequest(requestedRefreshRateHz_,
+                                     session_ != XR_NULL_HANDLE && refreshRequestSession_ == session_,
+                                     quest_refresh::RoundToHz(preferredRefreshRateHz)))
+    {
+        LOGI("Display refresh rate %.1fHz already requested; not asking again", preferredRefreshRateHz);
+        return true;
+    }
     requestedRefreshRateHz_ = 0;
     if (!displayRefreshRateAvailable_ || session_ == XR_NULL_HANDLE)
     {
@@ -1657,6 +1664,7 @@ bool XrApp::InitializeDisplayRefreshRate(float preferredRefreshRateHz)
     LOGI("Requested display refresh rate: %.1fHz", preferredRefreshRateHz);
     requestedRefreshRateHz_ = quest_refresh::RoundToHz(preferredRefreshRateHz);
     refreshRequestTime_ = std::chrono::steady_clock::now();
+    refreshRequestSession_ = session_;
 
     RefreshCurrentDisplayRate("after refresh request", false);
 
@@ -6668,6 +6676,8 @@ void XrApp::Shutdown()
     {
         xrDestroySession(session_);
         session_ = XR_NULL_HANDLE;
+        refreshRequestSession_ = XR_NULL_HANDLE;
+        requestedRefreshRateHz_ = 0;
     }
     if (instance_ != XR_NULL_HANDLE)
     {

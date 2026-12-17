@@ -67,6 +67,8 @@ FAULTS = [
     ("shell reset reads its flag a second time",
      "motion.Motion.test_real_controllers_do_not_press_the_buttons_of_the_local_shell", "XrApp.cpp",
      "    if (labShellReset)\n", "    if (shellPendingNetworkReset_.exchange(false))\n"),
+    ("a rate already asked for is asked for again", "rates.Rates.test_lab_builds_start_at_90_hz",
+     "QuestDisplayRefresh.h", "return !sameSession || alreadyRequestedHz != wantedHz;", "return true;"),
     ("pause does not end the run", "records.Records.test_ends", "main.cpp",
      "lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);", ""),
     ("main loop sleeps before the end time", "records.Records.test_end_time_without_any_picture", "main.cpp",
@@ -196,13 +198,20 @@ def run(fault):
             check = [str(folder / "lab_test")]
         else:
             suite, case = test.split(".", 1)
-            options = {"records": ["-DOXRSYS_LAB=1"], "motion": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]}[suite]
-            build = [str(TESTS / "build-host.sh"), str(folder / "host")] + options
-            environment["FAKE_HEADSET"] = str(folder / "host/fake_headset")
+            variants = {"records": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"]},
+                        "motion": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
+                        "rates": {"FAKE_NORMAL": [], "FAKE_PLAIN": ["-DOXRSYS_LAB=1"],
+                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]}}[suite]
+            environment["FAKE_HEADSET"] = "-"
+            builds = []
+            for variable, options in variants.items():
+                builds.append([str(TESTS / "build-host.sh"), str(folder / variable)] + options)
+                environment[variable] = str(folder / variable / "fake_headset")
             check = [sys.executable, str(TESTS / f"test_{suite}.py")] + case.split()
-        built = subprocess.run(build, env=environment, capture_output=True, text=True)
-        if built.returncode != 0:
-            return f"BAD  {name}: does not compile\n{built.stderr[-2000:]}"
+        for build in builds if test != "parts" else [build]:
+            built = subprocess.run(build, env=environment, capture_output=True, text=True)
+            if built.returncode != 0:
+                return f"BAD  {name}: does not compile\n{built.stderr[-2000:]}"
         done = subprocess.run(check, env=environment, capture_output=True, text=True)
         return f"{'BAD  not found: ' if done.returncode == 0 else 'ok   found: '}{name}"
 

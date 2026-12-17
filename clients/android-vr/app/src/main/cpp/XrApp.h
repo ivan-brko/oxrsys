@@ -370,6 +370,7 @@ private:
     uint32_t clientRefreshRateHz_ = 90;
     uint32_t requestedRefreshRateHz_ = 0; // 0 = no refresh change requested
     std::chrono::steady_clock::time_point refreshRequestTime_;
+    XrSession refreshRequestSession_ = XR_NULL_HANDLE; // the session that requestedRefreshRateHz_ belongs to
     // Set when the sockets are ready and only ClientConnect is missing. RunFrame() sends it once
     // the requested display refresh is active, because the server keeps that rate for the session.
     std::atomic<bool> clientConnectPending_{false};
