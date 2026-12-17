@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -237,6 +240,26 @@ public:
 private:
     std::atomic<uint64_t> generation_{0};
 };
+
+// Drains the encoder kept in slot (a renewal's old encoder whose drain timed out) without holding mutex, which
+// guards slot and which SubmitFrame takes on the app's frame thread. The encoder is moved out under mutex and
+// drained outside it; if the drain times out again it goes back into slot. True when nothing is left to drain.
+template <class Encoder>
+bool DrainRetiredEncoder(std::mutex& mutex, std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeout)
+{
+    std::shared_ptr<Encoder> retired;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        retired = std::move(slot);
+    }
+    if (retired == nullptr || retired->Shutdown(timeout))
+    {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    slot = std::move(retired);
+    return false;
+}
 
 // Sessions renewed by the watchdog since the count was last taken (the lab session end line takes it).
 inline std::atomic<uint32_t>& RenewalCount()

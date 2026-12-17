@@ -987,12 +987,11 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
             return false;
         }
         encoder_.reset();
-        if (retiredEncoder_ != nullptr && !retiredEncoder_->Shutdown(timeout))
-        {
-            spdlog::warn("StreamingServer: renewed encoder drain incomplete; Stop can be retried");
-            return false;
-        }
-        retiredEncoder_.reset();
+    }
+    if (!oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex_, retiredEncoder_, timeout))
+    {
+        spdlog::warn("StreamingServer: renewed encoder drain incomplete; Stop can be retried");
+        return false;
     }
 
     spdlog::info("StreamingServer: Stopped ({} encoder sessions renewed by the stall watchdog, {} stalls waited "
@@ -3976,15 +3975,11 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration, uint32_t refres
     // one gets a frame, so its frames still in flight are sent first, as usual, and the new one starts with a
     // keyframe. The drain runs outside encoderMutex_, so SubmitFrame does not wait for it. renewalBackoff_
     // spaces renewals out when the encoder keeps stalling again (another RealTime session that stays open).
+    const bool retiredStillDraining = !oxrsys::encoder_watchdog::DrainRetiredEncoder(
+        encoderMutex_, retiredEncoder_, std::chrono::milliseconds(500));
     std::shared_ptr<VideoEncoder> current;
-    bool retiredStillDraining = false;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
-        if (retiredEncoder_ != nullptr && retiredEncoder_->Shutdown())
-        {
-            retiredEncoder_.reset();
-        }
-        retiredStillDraining = retiredEncoder_ != nullptr;
         current = encoder_;
     }
     if (current == nullptr || state_.load() != State::Connected)

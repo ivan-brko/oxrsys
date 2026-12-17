@@ -347,3 +347,48 @@ TEST_CASE("Renewal request: an encoder swap clears a pending request", "[encoder
     CHECK(request.TakeAny() == 4);
     CHECK(request.TakeAny() == 0);
 }
+
+namespace
+{
+struct FakeEncoder
+{
+    std::mutex* guard = nullptr;
+    int drainsLeft = 0;  // Shutdown times out this many times
+    int shutdownCalls = 0;
+    bool guardHeldDuringShutdown = false;
+
+    bool Shutdown(std::chrono::nanoseconds)
+    {
+        ++shutdownCalls;
+        if (guard->try_lock())
+        {
+            guard->unlock();
+        }
+        else
+        {
+            guardHeldDuringShutdown = true;
+        }
+        return drainsLeft-- <= 0;
+    }
+};
+} // namespace
+
+TEST_CASE("A retired encoder drains without the encoder mutex held", "[encoder][watchdog]")
+{
+    std::mutex encoderMutex;
+    std::shared_ptr<FakeEncoder> slot;
+    CHECK(oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex, slot, std::chrono::milliseconds(1)));
+
+    auto encoder = std::make_shared<FakeEncoder>();
+    encoder->guard = &encoderMutex;
+    encoder->drainsLeft = 1;
+    slot = encoder;
+    // Times out: back into the slot.
+    CHECK_FALSE(oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex, slot, std::chrono::milliseconds(1)));
+    CHECK(slot == encoder);
+    // Drains: the slot is empty.
+    CHECK(oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex, slot, std::chrono::milliseconds(1)));
+    CHECK(slot == nullptr);
+    CHECK(encoder->shutdownCalls == 2);
+    CHECK_FALSE(encoder->guardHeldDuringShutdown);
+}
