@@ -18,6 +18,7 @@
 #include "GraphicsTypes.h"
 #include "BoundedDrain.h"
 #include "EncoderPathPolicy.h"
+#include "EncoderStallWatchdog.h"
 #include "SnapshotWaitPolicy.h"
 #include <Protocol.h>
 
@@ -180,6 +181,14 @@ public:
     }
     uint32_t GetInFlightFrameCount() const { return inFlightFrameCount_.load(); }
 
+    // encoder_realtime = "unset" (EncoderStallWatchdog.h): the owner passes every frame this encoder finished.
+    // Returns true once, when the callback time has stayed above twice its early level for 2 s and the
+    // session should be renewed. Always false with RealTime set.
+    bool ObserveStallWatchdog(const FrameMetrics& metrics);
+    // The renewal did not happen: keep watching this session.
+    void RearmStallWatchdog();
+    bool RealTimeUnset() const { return realTimeUnset_; }
+
 private:
     bool EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
                          bool stereo, bool eyesSideBySide);
@@ -268,6 +277,10 @@ private:
     bool packedAlpha_ = false;
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
+    bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
+    std::mutex stallWatchdogMutex_;
+    oxrsys::encoder_watchdog::StallWatchdog stallWatchdog_;
+    bool stallWatchdogOffLogged_ = false;
     std::atomic<bool> inProcessTenBitActive_{false};
     std::atomic<bool> helperTenBitActive_{false};
 

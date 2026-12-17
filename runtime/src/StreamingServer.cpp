@@ -980,9 +980,16 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
             return false;
         }
         encoder_.reset();
+        if (retiredEncoder_ != nullptr && !retiredEncoder_->Shutdown(timeout))
+        {
+            spdlog::warn("StreamingServer: renewed encoder drain incomplete; Stop can be retried");
+            return false;
+        }
+        retiredEncoder_.reset();
     }
 
-    spdlog::info("StreamingServer: Stopped");
+    spdlog::info("StreamingServer: Stopped ({} encoder sessions renewed by the stall watchdog)",
+                 encoderRenewals_.load());
     return true;
 }
 
@@ -1699,6 +1706,11 @@ void StreamingServer::EncodeThread()
         uint32_t keyframeFrames = std::max(config.keyframeIntervalSec * currentRefreshHz, 1u);
         bool forceKeyframe = frame.frameIndex < 5 || (frame.frameIndex % keyframeFrames == 0);
 
+        if (encoderRenewRequested_.exchange(false))
+        {
+            RenewEncoder(currentRefreshHz);
+        }
+
         if (frame.alphaBlend)
         {
             appSubmittedAlphaBlendFrame_.store(true);
@@ -1849,6 +1861,10 @@ void StreamingServer::EncodeThread()
                 {
                     Recorder::Get().Finish(labToken, lab::FrameOutcome::SendDropped);
                     return;
+                }
+                if (encoder->ObserveStallWatchdog(metrics))
+                {
+                    server->encoderRenewRequested_.store(true);
                 }
 
                 if (!metrics.frameDropped && !encodedFrame->nals.empty())
@@ -3031,6 +3047,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
     }
     clientSupportsControlReplies_.store(false);
     lastVideoSentNs_.store(0);
+    encoderRenewRequested_.store(false);
     bool hadClient = false;
     bool wasUsbClient = false;
     {
@@ -3942,6 +3959,76 @@ void StreamingServer::ClearVideoSendQueue()
     }
     videoSendQueue_.clear();
     videoSendNewerFrameQueued_.store(false);
+}
+
+void StreamingServer::RenewEncoder(uint32_t refreshHz)
+{
+    // The watchdog of the current encoder found its callback time above twice its early level for 2 s
+    // (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
+    // fast again. This runs on the encode thread between two frames: the old encoder drains before the new
+    // one gets a frame, so its frames still in flight are sent first, as usual, and the new one starts with a
+    // keyframe. The drain runs outside encoderMutex_, so SubmitFrame does not wait for it.
+    std::shared_ptr<VideoEncoder> current;
+    bool retiredStillDraining = false;
+    {
+        std::lock_guard<std::mutex> lock(encoderMutex_);
+        if (retiredEncoder_ != nullptr && retiredEncoder_->Shutdown())
+        {
+            retiredEncoder_.reset();
+        }
+        retiredStillDraining = retiredEncoder_ != nullptr;
+        current = encoder_;
+    }
+    if (current == nullptr || state_.load() != State::Connected)
+    {
+        return;
+    }
+    if (retiredStillDraining)
+    {
+        spdlog::warn("StreamingServer: encoder renewal skipped: the previously renewed encoder is still draining");
+        current->RearmStallWatchdog();
+        return;
+    }
+
+    const StreamLayoutState layoutState = GetStreamLayoutState();
+    auto renewed = std::make_shared<VideoEncoder>();
+    const bool useFoveatedEncoding =
+        layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
+    VideoEncoder::FoveationSettings foveationSettings =
+        BuildEncoderFoveationSettings(useFoveatedEncoding, layoutState.foveation.layout);
+    foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
+    renewed->SetFoveationSettings(foveationSettings);
+    renewed->SetTenBitEncoding(tenBitEncodingRequested_.load());
+    renewed->SetPackedAlpha(current->UsesPackedAlpha());
+    const auto started = Clock::now();
+    if (!renewed->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, refreshHz,
+                             currentBitrateMbps_.load(), graphicsContext_, current->GetCodec()))
+    {
+        spdlog::warn("StreamingServer: encoder renewal failed: the new encoder did not initialize; keeping the old one");
+        current->RearmStallWatchdog();
+        return;
+    }
+    renewed->ForceKeyframe();
+    {
+        std::lock_guard<std::mutex> lock(encoderMutex_);
+        if (encoder_ != current || state_.load() != State::Connected)
+        {
+            return; // replaced or disconnected meanwhile; the new encoder is dropped unused
+        }
+        encoder_ = renewed;
+    }
+    tenBitEncodingActive_.store(renewed->IsTenBitActive());
+    if (!current->Shutdown())
+    {
+        std::lock_guard<std::mutex> lock(encoderMutex_);
+        retiredEncoder_ = std::move(current);
+        spdlog::warn("StreamingServer: the encoder replaced by a renewal is still draining");
+    }
+    current.reset();
+    const uint32_t renewals = encoderRenewals_.fetch_add(1) + 1;
+    oxrsys::encoder_watchdog::RenewalCount().fetch_add(1);
+    spdlog::warn("StreamingServer: renewed the encoder session (stall watchdog) in {:.1f} ms; {} renewals since start",
+                 std::chrono::duration<double, std::milli>(Clock::now() - started).count(), renewals);
 }
 
 void StreamingServer::VideoSendThread()

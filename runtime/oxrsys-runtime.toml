@@ -68,6 +68,11 @@ video_codec = "h265"
 # quality  = best visual quality, slightly higher latency
 encoder_preset = "balanced"
 
+# kVTCompressionPropertyKey_RealTime of the encoder session: "true" (default) sets it; "unset" leaves it
+# unset, and the session is renewed (with a keyframe) when its encode time stays above twice its early
+# level for 2 s. It is never set to false.
+encoder_realtime = "true"
+
 # Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
 # H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false

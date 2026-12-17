@@ -55,6 +55,7 @@ public:
         // substitutes a codec the client did not agree to.
         Codec codec = Codec::H265;
         Profile profile = Profile::Main;
+        bool realTimeUnset = false; // encoder_realtime = "unset"
         std::string helperPath;
     };
 

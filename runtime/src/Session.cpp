@@ -14,6 +14,7 @@
 #include "LabCommit.h"
 #include "RuntimePlatform.h"
 #include "StreamingServer.h"
+#include "EncoderStallWatchdog.h"
 #include "LinkServer.h"
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -965,9 +966,11 @@ void Session::LogLabCounts()
     }
     spdlog::info("LabRecorder: session end: {} frames submitted to a client, {} without a right hand for their "
                  "displayTime (the app asked for the hand {} times in all), {} with more than one xrLocateViews, "
-                 "samples: {} tie_broken {} ambiguous {} unmatched {} unknown",
+                 "samples: {} tie_broken {} ambiguous {} unmatched {} unknown, {} encoder sessions renewed by the "
+                 "stall watchdog",
                  counts.frames, counts.handUnknown, handsGiven, counts.locatedAgain, counts.tieBroken,
-                 counts.ambiguous, counts.unmatched, counts.unknown);
+                 counts.ambiguous, counts.unmatched, counts.unknown,
+                 oxrsys::encoder_watchdog::RenewalCount().exchange(0));
 }
 
 void Session::RecordHand(XrTime displayTime, const XrPosef& pose, uint32_t poseVersion)

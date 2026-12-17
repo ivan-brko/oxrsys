@@ -94,6 +94,7 @@ struct HelperState
     PresetCode preset = PresetCode::Balanced;
     CodecCode codec = CodecCode::H265;
     ProfileCode profile = ProfileCode::Main;
+    bool realTimeUnset = false;
 
     IOSurfaceRef surfaces[kMaxSlots] = {};
     CVPixelBufferRef pixelBuffers[kMaxSlots] = {};
@@ -468,7 +469,9 @@ InitStatus CreateSession()
         return InitStatus::SessionCreateFailed;
     }
 
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // encoder_realtime = "unset" leaves RealTime unset, as the in-process session does; never false.
+    if (!g.realTimeUnset)
+        VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 
     // The same BT.709 colour contract as the in-process session, from the one
@@ -634,10 +637,12 @@ int main(int argc, char** argv)
         g.preset = init.preset;
         g.codec = init.codec;
         g.profile = init.profile;
+        g.realTimeUnset = (init.flags & kInitFlagRealTimeUnset) != 0;
     }
-    LOGI("Init: %s/%s %ux%u @%ufps %uMbps key=%us slots=%u preset=%u", CodecName(g.codec),
+    LOGI("Init: %s/%s %ux%u @%ufps %uMbps key=%us slots=%u preset=%u realtime=%s", CodecName(g.codec),
          g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,
-         g.bitrateMbps, g.keyframeIntervalSec, g.slotCount, (uint32_t)g.preset);
+         g.bitrateMbps, g.keyframeIntervalSec, g.slotCount, (uint32_t)g.preset,
+         g.realTimeUnset ? "unset" : "true");
 
     // 2. Mach rendezvous: receive the compose surfaces (zero-copy).
     InitStatus status = InitStatus::Ok;

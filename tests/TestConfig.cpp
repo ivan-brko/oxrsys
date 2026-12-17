@@ -52,6 +52,7 @@ refresh_rate_hz = 120
 keyframe_interval_sec = 4
 video_codec = "h264"
 encoder_preset = "quality"
+encoder_realtime = "unset"
 encoder_10bit = true
 encoder_helper = true
 encoder_helper_path = "/opt/oxrsys/oxrsys-encoder-helper"
@@ -88,6 +89,7 @@ quest_logcat = yes
     CHECK(values.keyframeIntervalSec == 4);
     CHECK(values.videoCodec == "h264");
     CHECK(values.encoderPreset == "quality");
+    CHECK(values.encoderRealtime == "unset");
     CHECK(values.encoder10Bit == true);
     CHECK(values.encoderHelperMode == "true");
     CHECK(values.encoderHelperPath == "/opt/oxrsys/oxrsys-encoder-helper");
@@ -121,6 +123,7 @@ refresh_rate_hz = 144
 keyframe_interval_sec = 0
 video_codec = "vp9"
 encoder_preset = "turbo"
+encoder_realtime = false
 foveated_encoding_preset = "extreme"
 client_foveation_preset = "ultra"
 client_reprojection = "warp_all_the_time"
@@ -138,6 +141,7 @@ occlusion_mode = "magic"
     defaults.keyframeIntervalSec = 3;
     defaults.videoCodec = "h265";
     defaults.encoderPreset = "speed";
+    defaults.encoderRealtime = "unset";
     defaults.foveatedEncodingPreset = "light";
     defaults.clientFoveationPreset = "medium";
     defaults.clientUpscaling = true;
@@ -159,6 +163,7 @@ occlusion_mode = "magic"
     CHECK(values.keyframeIntervalSec == 3);
     CHECK(values.videoCodec == "h265");
     CHECK(values.encoderPreset == "speed");
+    CHECK(values.encoderRealtime == "unset");
     CHECK(values.foveatedEncodingPreset == "light");
     CHECK(values.clientFoveationPreset == "medium");
     CHECK(values.clientUpscaling == true);
@@ -732,5 +737,26 @@ dynamic_resolution_min_scale = 0.50
         const ConfigValues values = ParseConfigToml(input);
         CHECK(values.resolutionScale == 0.75f);
         CHECK(values.dynamicResolutionMinScale == 0.50f);
+    }
+}
+
+TEST_CASE("Config encoder_realtime is true by default, takes unset, and never false", "[config]")
+{
+    CHECK(ConfigValues{}.encoderRealtime == "true");
+
+    std::istringstream unset("[streaming]\nencoder_realtime = \"unset\"\n");
+    CHECK(ParseConfigToml(unset).encoderRealtime == "unset");
+
+    ConfigValues unsetDefaults;
+    unsetDefaults.encoderRealtime = "unset";
+    std::istringstream setTrue("[streaming]\nencoder_realtime = true\n");
+    CHECK(ParseConfigToml(setTrue, unsetDefaults).encoderRealtime == "true");
+
+    for (const char* refused : {"\"false\"", "false", "\"no\"", "\"\"", "0"})
+    {
+        std::istringstream input(std::string("[streaming]\nencoder_realtime = ") + refused + "\n");
+        CHECK(ParseConfigToml(input, unsetDefaults).encoderRealtime == "unset");
+        std::istringstream again(std::string("[streaming]\nencoder_realtime = ") + refused + "\n");
+        CHECK(ParseConfigToml(again).encoderRealtime == "true");
     }
 }

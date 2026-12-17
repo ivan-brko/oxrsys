@@ -463,6 +463,8 @@ private:
     void BroadcastThread();
     void ControlThread();
     void EncodeThread();
+    // encoder_realtime = "unset": replaces the encoder whose stall watchdog tripped (encode thread only).
+    void RenewEncoder(uint32_t refreshHz);
     void VideoSendThread();
     void TcpControlThread();
     void TcpVideoThread();
@@ -705,6 +707,10 @@ private:
 
     // Sub-components
     std::shared_ptr<VideoEncoder> encoder_;
+    // An encoder replaced by RenewEncoder whose drain timed out: kept (under encoderMutex_) until it drains.
+    std::shared_ptr<VideoEncoder> retiredEncoder_;
+    std::atomic_bool encoderRenewRequested_{false};
+    std::atomic<uint32_t> encoderRenewals_{0};
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
     // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
     std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;
