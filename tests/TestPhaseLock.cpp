@@ -45,6 +45,7 @@ struct Scenario
     int64_t firstQuestWake = 3'700'000;
     uint32_t seed = 1;
     int64_t stuckReportNs = -1;      // >= 0: every report says this, whatever the grid does (a stuck stamp)
+    double stuckFromSeconds = 0;     // the stamp sticks from this time on
     int64_t usableAfterOutputNs = 0; // a picture can be picked up only this long after its output stamp (review 1, F2)
     double reconnectEverySeconds = 0; // > 0: a new connection this often (ForgetReports, as on every Connected)
 };
@@ -62,6 +63,7 @@ struct Result
     int64_t repeatsSince = 0;
     std::vector<State> states;
     std::vector<int64_t> offsets;         // the controller's offset after each frame
+    std::vector<bool> adaptationIdle;     // the controller's AdaptationIdle() after each frame
     Controller* controller = nullptr;
 };
 
@@ -173,7 +175,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
                     // The headset measures on its own clock: the drift changes 11 ms by 0.4 us, kept for honesty.
                     report.decodedBeforeWakeNs = static_cast<int64_t>(
                         std::llround(static_cast<double>(wake - shown.decodedAt) / (1.0 + s.driftPpm * 1e-6)));
-                    if (s.stuckReportNs >= 0)
+                    if (s.stuckReportNs >= 0 && t >= s.stuckFromSeconds)
                     {
                         report.decodedBeforeWakeNs = s.stuckReportNs;
                     }
@@ -207,6 +209,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         r.frameTimes.push_back(deadline);
         r.states.push_back(controller.CurrentState());
         r.offsets.push_back(controller.OffsetNs());
+        r.adaptationIdle.push_back(controller.AdaptationIdle());
 
         // The picture of this frame: submitted 2 ms after the start, decoded after the pipeline.
         double delay = static_cast<double>(s.pipelineNs) + jitter(rng);
@@ -477,6 +480,68 @@ TEST_CASE("Phase lock gives up when even the highest target repeats more than no
         held += state == State::GaveUp ? 1 : 0;
     }
     CHECK(held > 0);
+}
+
+// Review 2, R3: a retry must start clean. A "worse" timer or a raise block left from before the give-up made the retry
+// give up again at once. With a short retry wait (5 s, inside the 60 s raise block) every retry must still get its
+// 10 s of grace.
+TEST_CASE("Phase lock retries with a clean slate after giving up", "[phase-lock]")
+{
+    Scenario s;
+    s.jitterMs = 0.6;
+    s.usableAfterOutputNs = 7'000'000;
+    s.seconds = 300.0;
+    Settings settings;
+    settings.retryAfterNs = 5'000'000'000;
+    settings.maxRetryAfterNs = 5'000'000'000;
+    Controller controller(settings);
+    const Result r = Simulate(s, controller);
+    REQUIRE(controller.GiveUps() >= 3);
+    // From each retry (GaveUp ends) to the next give-up: at least worseAfterNs.
+    int64_t retryAt = -1;
+    size_t retries = 0;
+    for (size_t i = 1; i < r.states.size(); ++i)
+    {
+        if (r.states[i - 1] == State::GaveUp && r.states[i] != State::GaveUp)
+        {
+            retryAt = r.frameTimes[i];
+        }
+        else if (r.states[i - 1] != State::GaveUp && r.states[i] == State::GaveUp && retryAt >= 0)
+        {
+            ++retries;
+            INFO("retry at " << retryAt << " gave up at " << r.frameTimes[i]);
+            CHECK(r.frameTimes[i] - retryAt >= settings.worseAfterNs);
+            retryAt = -1;
+        }
+    }
+    CHECK(retries >= 2);
+    // Given up, nothing of the adaptation is left running.
+    for (size_t i = 0; i < r.states.size(); ++i)
+    {
+        if (r.states[i] == State::GaveUp)
+        {
+            REQUIRE(r.adaptationIdle[i]);
+        }
+    }
+    // The same for a give-up of the guard after a raise that did not pay: a long decoder tail first, so that raises
+    // are tried and blocked, then the stamp sticks.
+    Scenario tail;
+    tail.jitterMs = 1.0;
+    tail.tailShare = 0.15;
+    tail.tailMeanMs = 3.0;
+    tail.stuckReportNs = 6'000'000;
+    tail.stuckFromSeconds = 90.0;
+    tail.seconds = 200.0;
+    Controller other;
+    const Result t = Simulate(tail, other);
+    REQUIRE(other.GiveUps() >= 1);
+    for (size_t i = 0; i < t.states.size(); ++i)
+    {
+        if (t.states[i] == State::GaveUp)
+        {
+            REQUIRE(t.adaptationIdle[i]);
+        }
+    }
 }
 
 TEST_CASE("Phase lock ignores a headset at another display rate", "[phase-lock]")

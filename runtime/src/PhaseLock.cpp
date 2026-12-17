@@ -101,6 +101,10 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    // The retry starts clean: no "worse" timer, no raise on trial or blocked from before.
+    worseSinceNs_ = 0;
+    raiseOnTrial_ = false;
+    raiseBlockedUntilNs_ = 0;
     state_ = State::GaveUp;
 }
 

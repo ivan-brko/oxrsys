@@ -173,6 +173,8 @@ public:
     int64_t TargetNs() const { return targetNs_; }
     int64_t OffsetNs() const { return offsetNs_; }
     uint32_t GiveUps() const { return giveUps_; }
+    // No raise on trial or blocked, no "worse" timer running: true in GaveUp, so that a retry starts clean (tests).
+    bool AdaptationIdle() const { return !raiseOnTrial_ && worseSinceNs_ == 0 && raiseBlockedUntilNs_ == 0; }
 
 private:
     struct HistoryEntry
