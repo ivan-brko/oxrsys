@@ -4044,9 +4044,20 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration, uint32_t refres
     tenBitEncodingActive_.store(renewed->IsTenBitActive());
     if (!current->Shutdown())
     {
+        // Its late frames would follow the new keyframe and reference pictures the client no longer has.
+        // Cut its callbacks off, as the other swap paths do before their drain; its frames then end as
+        // SendDropped (one record each). The new encoder's frames take the fresh access.
         std::lock_guard<std::mutex> lock(encoderMutex_);
+        if (state_.load() == State::Connected)
+        {
+            RenewCallbackAccess();
+        }
+        else
+        {
+            InvalidateCallbackAccess();
+        }
         retiredEncoder_ = std::move(current);
-        spdlog::warn("StreamingServer: the encoder replaced by a renewal is still draining");
+        spdlog::warn("StreamingServer: the encoder replaced by a renewal is still draining; its callbacks are cut off");
     }
     current.reset();
     const uint32_t renewals = encoderRenewals_.fetch_add(1) + 1;
