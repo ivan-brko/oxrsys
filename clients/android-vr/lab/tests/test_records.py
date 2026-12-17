@@ -179,6 +179,19 @@ class Records(ClientTest):
                              (want["parameters"], want["picture"], 0))
         self.assertTrue(all(count.values()))
         self.assertTrue(any(f["fail_parameters"] for f in frames))
+        # A keyframe that did not go in is asked for again at once, and the request says why (FRAME_LOSS |
+        # KEYFRAME_FAILED): at most one such request per failed keyframe, none for a failed P frame.
+        failed_keyframes = sum(f["pieces"] == 3 and (f["fail_parameters"] or f["fail_picture"]) for f in frames)
+        asked = out.log.count("Requested keyframe reasons=0x9 ")
+        self.assertGreater(asked, 0)
+        self.assertLessEqual(asked, failed_keyframes)
+
+    def test_failed_p_frame_is_not_a_failed_keyframe(self):
+        # Only the first frame is a keyframe; the 7th piece (a P frame) finds no input buffer. The client then waits
+        # for a keyframe and asks with FRAME_LOSS every 150 ms, never with KEYFRAME_FAILED.
+        out = self.client(order_text(), refreshes=300, lose_every=7, keyframe_every=100000)
+        self.assertIn("Requested keyframe reasons=0x1 ", out.log)
+        self.assertNotIn("Requested keyframe reasons=0x9 ", out.log)
 
     def test_refresh_without_drawing_and_failed_locate(self):
         out = self.client(order_text(), refreshes=300, no_render_at=100, locate_fails_at=200)
