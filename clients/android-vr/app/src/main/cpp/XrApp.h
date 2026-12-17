@@ -157,6 +157,7 @@ private:
     void ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& update);
     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
     void SendLatencyReport();
+    void SendFrameTiming();
     void RequestKeyframe(uint32_t reasonFlags, uint32_t detail);
     float GetCurrentRefreshRateHz() const;
     void OnNalUnitReceived(const uint8_t* data, size_t size,
@@ -429,6 +430,12 @@ private:
     int64_t lastFrameReceiveTimeNs_ = 0;
     int64_t lastFrameSubmitTimeNs_ = 0;
     int64_t lastFrameAcquireTimeNs_ = 0;
+    // Phase lock of the Mac's frames (FrameTiming): frame thread only.
+    int64_t frameWakeNs_ = 0;                 // return of this refresh's xrWaitFrame
+    uint32_t refreshesSinceNewPicture_ = 0;   // drawn refreshes since the last new picture, this one included
+    uint32_t frameTimingSequence_ = 0;        // per connection
+    bool frameTimingPending_ = false;
+    protocol::FrameTiming pendingFrameTiming_ = {};
     int64_t lastReportedAcquireTimeNs_ = 0;
     uint32_t skippedDecodedFrames_ = 0;
     struct PresentedVideoFrame

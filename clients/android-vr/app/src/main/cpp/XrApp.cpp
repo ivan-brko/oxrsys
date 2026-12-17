@@ -2469,6 +2469,9 @@ void XrApp::StartNetworking()
     lastFrameSubmitTimeNs_ = 0;
     lastFrameAcquireTimeNs_ = 0;
     lastReportedAcquireTimeNs_ = 0;
+    refreshesSinceNewPicture_ = 0;
+    frameTimingSequence_ = 0;
+    frameTimingPending_ = false;
     skippedDecodedFrames_ = 0;
     decoderEncodedWidth_ = 0;
     decoderEncodedHeight_ = 0;
@@ -4029,6 +4032,28 @@ void XrApp::SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint
     }
 }
 
+// One FrameTiming per newly shown picture, for the Mac's phase lock (Protocol.h). A Mac that does not know it drops it.
+void XrApp::SendFrameTiming()
+{
+    if (!frameTimingPending_)
+    {
+        return;
+    }
+    frameTimingPending_ = false;
+    const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+    if (usbAdb)
+    {
+        if (HasControlTcpSocket())
+        {
+            SendControlTcpRecord(protocol::TcpRecordType::Control, &pendingFrameTiming_, sizeof(pendingFrameTiming_));
+        }
+    }
+    else if (controlSocket_ >= 0)
+    {
+        send(controlSocket_, &pendingFrameTiming_, sizeof(pendingFrameTiming_), MSG_DONTWAIT);
+    }
+}
+
 void XrApp::SendLatencyReport()
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
@@ -4583,6 +4608,7 @@ void XrApp::RunFrame()
     XrFrameWaitInfo waitInfo = {XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState frameState = {XR_TYPE_FRAME_STATE};
     XrResult waitResult = xrWaitFrame(session_, &waitInfo, &frameState);
+    frameWakeNs_ = SteadyClockNowNs();
     if (XR_FAILED(waitResult))
     {
         LOGE("xrWaitFrame failed: %d", waitResult);
@@ -4726,6 +4752,7 @@ void XrApp::RunFrame()
 
         // Render to swapchains
         bool swapchainsReady = false;
+        refreshesSinceNewPicture_ = std::min<uint32_t>(refreshesSinceNewPicture_ + 1, 0xffff);
         const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
         bool submitPassthroughLayer = false;
         if (renderedVideo)
@@ -4934,6 +4961,7 @@ void XrApp::RunFrame()
     }
 
     SendLatencyReport();
+    SendFrameTiming();
 }
 
 bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
@@ -5114,6 +5142,26 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         }
                         presentedVideoFrame_.valid = true;
                         presentedVideoFrame_.texture = videoTexture_;
+                        // For the Mac's phase lock: how long before this refresh's wake-up the picture came
+                        // out of the decoder. Sent after xrEndFrame.
+                        if (frame.localDecoderOutputTimeNs > 0 && frameWakeNs_ > 0 &&
+                            predictedDisplayPeriodNs_ > 0)
+                        {
+                            const int64_t beforeWakeNs = frameWakeNs_ - frame.localDecoderOutputTimeNs;
+                            if (beforeWakeNs > -1000000000LL && beforeWakeNs < 1000000000LL)
+                            {
+                                pendingFrameTiming_ = {};
+                                pendingFrameTiming_.refreshes =
+                                    static_cast<uint16_t>(std::max<uint32_t>(refreshesSinceNewPicture_, 1));
+                                pendingFrameTiming_.displayPeriodNs = static_cast<uint32_t>(
+                                    std::min<int64_t>(predictedDisplayPeriodNs_, 0xffffffffLL));
+                                pendingFrameTiming_.presentationTimeNs = frame.presentationTimeUs * 1000;
+                                pendingFrameTiming_.decodedBeforeWakeNs = static_cast<int32_t>(beforeWakeNs);
+                                pendingFrameTiming_.sequence = frameTimingSequence_++;
+                                frameTimingPending_ = true;
+                            }
+                        }
+                        refreshesSinceNewPicture_ = 0;
                         presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;
                         presentedVideoFrame_.localReceiveTimeNs = frame.localReceiveTimeNs;
                         presentedVideoFrame_.localSubmitTimeNs = frame.localSubmitTimeNs;

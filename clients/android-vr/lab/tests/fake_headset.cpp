@@ -5,7 +5,8 @@
 //
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
 // Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
-// calls.csv (when it made the calls that the records have time stamps for).
+// calls.csv (when it made the calls that the records have time stamps for), timing.csv (the FrameTiming reports for
+// the Mac's phase lock).
 
 #include <Protocol.h>
 #include <android/hardware_buffer.h>
@@ -100,6 +101,7 @@ static FILE* logFile;
 static FILE* packetFile;
 static FILE* endFile;
 static FILE* callFile;
+static FILE* timingFile;
 static std::mutex logMutex;
 
 static void Log(const char* format, ...)
@@ -118,6 +120,7 @@ static void FlushFiles()
     fflush(packetFile);
     fflush(endFile);
     fflush(callFile);
+    fflush(timingFile);
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
@@ -457,8 +460,60 @@ static bool IsSilent()
 }
 
 // One picture, drawn with the newest tracking sample exactly as it was sent.
+// The control records of the client. Only FrameTiming is kept: sequence, refreshes, period, presentation time, decoded
+// before the wake-up, and the size of the payload.
+static void ReadControl()
+{
+    const auto found = macSockets.find(protocol::CONTROL_PORT);
+    if (found == macSockets.end())
+    {
+        return;
+    }
+    static std::vector<uint8_t> bytes;
+    static int lastSocket = -1;
+    if (found->second != lastSocket)
+    {
+        bytes.clear();
+        lastSocket = found->second;
+    }
+    uint8_t buffer[65536];
+    ssize_t got;
+    while ((got = recv(found->second, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0)
+    {
+        bytes.insert(bytes.end(), buffer, buffer + got);
+    }
+    while (bytes.size() >= sizeof(protocol::TcpRecordHeader))
+    {
+        protocol::TcpRecordHeader header;
+        memcpy(&header, bytes.data(), sizeof(header));
+        const size_t whole = sizeof(header) + header.payloadSize;
+        if (header.magic != protocol::TCP_RECORD_MAGIC || header.payloadSize > 65536)
+        {
+            Log("FAKE bad control record");
+            bytes.clear();
+            return;
+        }
+        if (bytes.size() < whole)
+        {
+            return;
+        }
+        const uint8_t* payload = bytes.data() + sizeof(header);
+        if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= protocol::FRAME_TIMING_BASE_SIZE &&
+            payload[0] == static_cast<uint8_t>(protocol::ControlType::FrameTiming))
+        {
+            protocol::FrameTiming timing;
+            memcpy(&timing, payload, sizeof(timing));
+            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u\n", timing.sequence, timing.refreshes,
+                    timing.displayPeriodNs, timing.presentationTimeNs, timing.decodedBeforeWakeNs, header.payloadSize,
+                    timing.version);
+        }
+        bytes.erase(bytes.begin(), bytes.begin() + whole);
+    }
+}
+
 static void MacFrame()
 {
+    ReadControl();
     protocol::TrackingPacket packet;
     if (!ReadTracking(&packet) || macSockets.count(protocol::VIDEO_PORT) == 0 ||
         IsSilent())
@@ -1024,6 +1079,7 @@ int main(int count, char** arguments)
     }
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
+    timingFile = fopen((folder + "/timing.csv").c_str(), "w");
     callFile = fopen((folder + "/calls.csv").c_str(), "w");
     endFile = fopen((folder + "/ends.csv").c_str(), "w");
 

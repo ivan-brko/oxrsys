@@ -62,6 +62,7 @@ public:
         int64_t localReceiveTimeNs = 0;
         int64_t localSubmitTimeNs = 0;
         int64_t localAcquireTimeNs = 0;
+        int64_t localDecoderOutputTimeNs = 0; // when the output thread got the picture from the decoder; 0 unknown
         uint32_t skippedFramesBeforeAcquire = 0;
         bool alphaBlend = false;
     };
@@ -85,6 +86,7 @@ private:
         int64_t presentationTimeUs = 0;
         int64_t receiveTimeNs = 0;
         int64_t submitTimeNs = 0;
+        int64_t outputTimeNs = 0;
         bool alphaBlend = false;
     };
 
@@ -94,6 +96,7 @@ private:
     void RememberSubmittedFrame(int64_t presentationTimeUs, int64_t receiveTimeNs, int64_t submitTimeNs,
                                 bool alphaBlend);
     bool ConsumeSubmittedFrameMetadata(int64_t presentationTimeUs, PendingFrameMetadata* outMetadata);
+    void NoteDecoderOutput(int64_t presentationTimeUs, int64_t outputTimeNs);
 
     AMediaCodec* codec_ = nullptr;
     protocol::VideoCodec activeCodec_ = protocol::VideoCodec::H265;

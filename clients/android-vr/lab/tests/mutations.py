@@ -30,8 +30,8 @@ FAULTS = [
     ("id of the picture before", "records.Records.test_unknown_ids_and_fallback_poses", "LabRecorder.cpp",
      "sample.presentationTimeUs == presentationTimeUs", "sample.presentationTimeUs >= presentationTimeUs - 12000"),
     ("decoder output after release", "records.Records.test_one_run", "VideoDecoder.cpp",
-     "DecoderOutput(info.presentationTimeUs, SteadyClockNowNs())",
-     "DecoderOutput(info.presentationTimeUs, SteadyClockNowNs() + 20000000)"),
+     "lab::Records().DecoderOutput(info.presentationTimeUs, outputTimeNs)",
+     "lab::Records().DecoderOutput(info.presentationTimeUs, outputTimeNs + 20000000)"),
     ("fallback not recorded", "records.Records.test_unknown_ids_and_fallback_poses", "XrApp.cpp",
      "labRenderPoseFallback_ ? lab::PoseSource::Fallback", "false ? lab::PoseSource::Fallback"),
     ("repeated picture counts as new", "records.Records.test_repeated_picture", "XrApp.cpp",
@@ -44,7 +44,7 @@ FAULTS = [
     ("sent time after Send", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
      "labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;", "labSample_.sent_ns = labSent ? SteadyClockNowNs() : 0;"),
     ("decoder output after the real release", "records.Records.test_stamps_are_on_the_right_side_of_the_calls",
-     "VideoDecoder.cpp", "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());\n#endif\n"
+     "VideoDecoder.cpp", "        lab::Records().DecoderOutput(info.presentationTimeUs, outputTimeNs);\n#endif\n"
      "        // Release to surface (render = true) so AImageReader receives the frame\n"
      "        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);",
      "#endif\n        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);\n"
@@ -191,6 +191,16 @@ FAULTS = [
      "bool LabLogs() { return lab::TheRun().IsActive(); }", "bool LabLogs() { return true; }"),
     ("stops without the path too", "motion.Motion.test_no_path_without_a_good_order", "LabRun.cpp",
      "else if (pathOn_ && tracked && HasMoved", "else if (tracked && HasMoved"),
+    ("frame timing measured from the pick-up", "timing.Timing.test_one_report_per_new_picture_matches_the_records",
+     "XrApp.cpp", "frameWakeNs_ - frame.localDecoderOutputTimeNs", "frame.localAcquireTimeNs - frame.localDecoderOutputTimeNs"),
+    ("frame timing counts no repeats", "timing.Timing.test_one_report_per_new_picture_matches_the_records", "XrApp.cpp",
+     "        refreshesSinceNewPicture_ = std::min<uint32_t>(refreshesSinceNewPicture_ + 1, 0xffff);\n", ""),
+    ("frame timing sequence goes on over a reconnect", "timing.Timing.test_a_new_connection_counts_from_zero",
+     "XrApp.cpp", "    frameTimingSequence_ = 0;\n", ""),
+    ("frame timing in microseconds", "timing.Timing.test_one_report_per_new_picture_matches_the_records", "XrApp.cpp",
+     "frame.presentationTimeUs * 1000;", "frame.presentationTimeUs;"),
+    ("frame timing only in lab builds", "timing.Timing.test_the_normal_build_reports_too", "VideoDecoder.cpp",
+     "        NoteDecoderOutput(info.presentationTimeUs, outputTimeNs);\n", ""),
 ]
 
 
@@ -213,8 +223,11 @@ def run(fault):
             variants = {"records": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"]},
                         "motion": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
                         "rates": {"FAKE_NORMAL": [], "FAKE_PLAIN": ["-DOXRSYS_LAB=1"],
-                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]}}[suite]
+                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
+                        "timing": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"], "FAKE_NORMAL": []}}[suite]
             environment["FAKE_HEADSET"] = "-"
+            # build-host.sh runs LAB_JOBS compilers at once and four faults are tried at once: 4 in all.
+            environment.setdefault("LAB_JOBS", "1")
             builds = []
             for variable, options in variants.items():
                 builds.append([str(TESTS / "build-host.sh"), str(folder / variable)] + options)
