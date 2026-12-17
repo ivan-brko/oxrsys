@@ -602,6 +602,8 @@ std::shared_ptr<StreamingServer::CallbackAccess> StreamingServer::RenewCallbackA
         callbackAccess_ = next;
     }
     InvalidateCallbackAccess(previous);
+    // As in InvalidateCallbackAccess(): reconnect, reconfigure and packed alpha come through here.
+    encoderRenewRequest_.Clear();
     return next;
 }
 
@@ -614,6 +616,11 @@ void StreamingServer::InvalidateCallbackAccess()
         callbackAccess_.reset();
     }
     InvalidateCallbackAccess(previous);
+    // Every encoder swap comes through here or RenewCallbackAccess() (disconnect and stop here; reconnect,
+    // reconfigure and packed alpha there). No callback
+    // of the old encoder can ask for a renewal any more (it holds access->mutex while it asks), so a request
+    // still pending is the old encoder's: drop it.
+    encoderRenewRequest_.Clear();
 }
 
 void StreamingServer::InvalidateCallbackAccess(const std::shared_ptr<CallbackAccess>& access)
@@ -1707,9 +1714,9 @@ void StreamingServer::EncodeThread()
         uint32_t keyframeFrames = std::max(config.keyframeIntervalSec * currentRefreshHz, 1u);
         bool forceKeyframe = frame.frameIndex < 5 || (frame.frameIndex % keyframeFrames == 0);
 
-        if (encoderRenewRequested_.exchange(false))
+        if (const uint64_t requestedGeneration = encoderRenewRequest_.TakeAny())
         {
-            RenewEncoder(currentRefreshHz);
+            RenewEncoder(requestedGeneration, currentRefreshHz);
         }
 
         if (frame.alphaBlend)
@@ -1865,7 +1872,7 @@ void StreamingServer::EncodeThread()
                 }
                 if (encoder->ObserveStallWatchdog(metrics))
                 {
-                    server->encoderRenewRequested_.store(true);
+                    server->encoderRenewRequest_.Request(encoder->Generation());
                 }
 
                 if (!metrics.frameDropped && !encodedFrame->nals.empty())
@@ -3048,7 +3055,6 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
     }
     clientSupportsControlReplies_.store(false);
     lastVideoSentNs_.store(0);
-    encoderRenewRequested_.store(false);
     bool hadClient = false;
     bool wasUsbClient = false;
     {
@@ -3962,7 +3968,7 @@ void StreamingServer::ClearVideoSendQueue()
     videoSendNewerFrameQueued_.store(false);
 }
 
-void StreamingServer::RenewEncoder(uint32_t refreshHz)
+void StreamingServer::RenewEncoder(uint64_t requestedGeneration, uint32_t refreshHz)
 {
     // The watchdog of the current encoder found most of its frames of the last 2 s well above its early
     // callback time (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
@@ -3983,6 +3989,11 @@ void StreamingServer::RenewEncoder(uint32_t refreshHz)
     }
     if (current == nullptr || state_.load() != State::Connected)
     {
+        return;
+    }
+    if (current->Generation() != requestedGeneration)
+    {
+        spdlog::info("StreamingServer: dropped a renewal request of an encoder that was already replaced");
         return;
     }
     if (retiredStillDraining)

@@ -319,3 +319,31 @@ TEST_CASE("Renewal backoff: trips that were waited out keep it from calming down
     CHECK(backoff.OnTrip(186 * kS)); // 60 s since the last trip: calm, wait from the start again
     CHECK(backoff.WaitNs() == 5 * kS);
 }
+
+TEST_CASE("Renewal request: only the encoder whose watchdog tripped is renewed", "[encoder][watchdog]")
+{
+    oxrsys::encoder_watchdog::RenewRequest request;
+    CHECK_FALSE(request.Pending());
+    CHECK_FALSE(request.Take(7));
+
+    request.Request(7);
+    CHECK(request.Take(7));
+    CHECK_FALSE(request.Take(7)); // once
+
+    // A late callback of encoder 7 asks after encoder 8 replaced it: 8 is not renewed, and the request is gone.
+    request.Request(7);
+    CHECK_FALSE(request.Take(8));
+    CHECK_FALSE(request.Pending());
+}
+
+TEST_CASE("Renewal request: an encoder swap clears a pending request", "[encoder][watchdog]")
+{
+    oxrsys::encoder_watchdog::RenewRequest request;
+    request.Request(3);
+    request.Clear(); // what InvalidateCallbackAccess does on every swap
+    CHECK_FALSE(request.Pending());
+    CHECK(request.TakeAny() == 0);
+    request.Request(4);
+    CHECK(request.TakeAny() == 4);
+    CHECK(request.TakeAny() == 0);
+}

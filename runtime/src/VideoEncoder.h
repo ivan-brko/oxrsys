@@ -188,6 +188,8 @@ public:
     // The renewal did not happen: keep watching this session.
     void RearmStallWatchdog();
     bool RealTimeUnset() const { return realTimeUnset_; }
+    // Unique per VideoEncoder object in this process, never 0.
+    uint64_t Generation() const { return generation_; }
 
 private:
     bool EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
@@ -278,6 +280,12 @@ private:
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
     bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
+    const uint64_t generation_ = NextGeneration();
+    static uint64_t NextGeneration()
+    {
+        static std::atomic<uint64_t> next{0};
+        return ++next;
+    }
     std::mutex stallWatchdogMutex_;
     oxrsys::encoder_watchdog::StallWatchdog stallWatchdog_;
     uint32_t stallWatchdogRetriesLogged_ = 0;

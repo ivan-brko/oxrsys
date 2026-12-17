@@ -215,6 +215,29 @@ private:
     uint32_t deferred_ = 0;
 };
 
+// A renewal asked for by a VideoToolbox callback, for the encoder generation whose watchdog tripped. The encode
+// thread takes it only for the encoder that is current: a request that a callback of a replaced encoder made
+// (it may run after the swap) never renews its successor. Every swap also clears it, after it has cut off the
+// old encoder's callbacks.
+class RenewRequest
+{
+public:
+    void Request(uint64_t generation) { generation_.store(generation); }
+    // True once, when a request for currentGeneration is pending. Any other request is dropped.
+    bool Take(uint64_t currentGeneration)
+    {
+        const uint64_t requested = generation_.exchange(0);
+        return requested != 0 && requested == currentGeneration;
+    }
+    // Takes whatever is pending, whichever encoder it was for (0: none).
+    uint64_t TakeAny() { return generation_.exchange(0); }
+    void Clear() { generation_.store(0); }
+    bool Pending() const { return generation_.load() != 0; }
+
+private:
+    std::atomic<uint64_t> generation_{0};
+};
+
 // Sessions renewed by the watchdog since the count was last taken (the lab session end line takes it).
 inline std::atomic<uint32_t>& RenewalCount()
 {
