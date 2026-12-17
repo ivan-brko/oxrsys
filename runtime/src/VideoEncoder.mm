@@ -1252,7 +1252,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     {
         std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
         stallWatchdog_ = oxrsys::encoder_watchdog::StallWatchdog();
-        stallWatchdogOffLogged_ = false;
+        stallWatchdogRetriesLogged_ = 0;
     }
     if (!realTimeUnset_)
     {
@@ -2957,10 +2957,15 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
         spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are above {:.2f} ms",
                      stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
     }
-    else if (stallWatchdog_.Off() && !hadBaseline && !stallWatchdogOffLogged_)
+    else if (stallWatchdog_.BaselineRetries() != stallWatchdogRetriesLogged_)
     {
-        stallWatchdogOffLogged_ = true;
-        spdlog::info("VideoEncoder: stall watchdog off for this session: too few frames in its first 2 s");
+        stallWatchdogRetriesLogged_ = stallWatchdog_.BaselineRetries();
+        if (stallWatchdogRetriesLogged_ == 1 || stallWatchdogRetriesLogged_ % 20 == 0)
+        {
+            spdlog::info("VideoEncoder: stall watchdog: too few frames for the early level ({} tries); measuring "
+                         "again over the next 1.5 s",
+                         stallWatchdogRetriesLogged_);
+        }
     }
     if (trip)
     {

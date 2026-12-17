@@ -22,8 +22,10 @@ struct Settings
     // the session's first one. The first half second (forced keyframes, warm-up) does not count.
     int64_t baselineStartNs = 500'000'000;
     int64_t baselineEndNs = 2'000'000'000;
-    // With fewer frames in that time there is no early level, and the watchdog stays off for this session.
+    // With fewer frames in that time (an app still loading), the early level is measured again over the next
+    // baselineRetrySpanNs, and so on until a span has enough frames; until then nothing trips.
     size_t minBaselineFrames = 30;
+    int64_t baselineRetrySpanNs = 1'500'000'000;
     // Threshold: max(factor x early, early + marginMs). The margin keeps the jitter of a fast early level
     // (a busy CPU delays the callback thread by a few ms) below it; the factor catches the "speed" preset's
     // slow state, about 2.1 x its early level.
@@ -47,20 +49,20 @@ public:
     // the last settings.windowNs have been slow enough.
     bool Observe(int64_t nowNs, double callbackMs)
     {
-        if (tripped_ || off_)
+        if (tripped_)
         {
             return false;
         }
-        if (firstNs_ < 0)
+        if (spanEndNs_ < 0)
         {
-            firstNs_ = nowNs;
+            spanStartNs_ = nowNs + settings_.baselineStartNs;
+            spanEndNs_ = nowNs + settings_.baselineEndNs;
         }
-        const int64_t sinceFirst = nowNs - firstNs_;
         if (!hasBaseline_)
         {
-            if (sinceFirst < settings_.baselineEndNs)
+            if (nowNs < spanEndNs_)
             {
-                if (sinceFirst >= settings_.baselineStartNs)
+                if (nowNs >= spanStartNs_)
                 {
                     baselineFrames_.push_back(callbackMs);
                 }
@@ -68,7 +70,12 @@ public:
             }
             if (baselineFrames_.size() < settings_.minBaselineFrames)
             {
-                off_ = true;
+                // Measure again from this frame on.
+                ++baselineRetries_;
+                baselineFrames_.clear();
+                spanStartNs_ = nowNs;
+                spanEndNs_ = nowNs + settings_.baselineRetrySpanNs;
+                baselineFrames_.push_back(callbackMs);
                 return false;
             }
             baselineMs_ = Median(baselineFrames_);
@@ -112,7 +119,8 @@ public:
     }
 
     bool HasBaseline() const { return hasBaseline_; }
-    bool Off() const { return off_; }
+    // Spans that had too few frames for an early level.
+    uint32_t BaselineRetries() const { return baselineRetries_; }
     bool Tripped() const { return tripped_; }
     double BaselineMs() const { return baselineMs_; }
     double ThresholdMs() const
@@ -143,10 +151,11 @@ private:
     }
 
     Settings settings_;
-    int64_t firstNs_ = -1;
+    int64_t spanStartNs_ = -1;
+    int64_t spanEndNs_ = -1;
+    uint32_t baselineRetries_ = 0;
     std::vector<double> baselineFrames_;
     bool hasBaseline_ = false;
-    bool off_ = false;
     double baselineMs_ = 0.0;
     std::deque<Frame> window_;
     size_t aboveCount_ = 0;

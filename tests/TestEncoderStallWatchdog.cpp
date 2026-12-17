@@ -194,14 +194,30 @@ TEST_CASE("Stall watchdog needs 30 frames in its 2 s", "[encoder][watchdog]")
     CHECK(feed.trips == 1);
 }
 
-TEST_CASE("Stall watchdog stays off without enough early frames", "[encoder][watchdog]")
+TEST_CASE("Stall watchdog measures the early level later when the first 2 s have too few frames", "[encoder][watchdog]")
 {
     Feed feed;
-    // 10 frames a second: 15 frames between 0.5 s and 2 s, fewer than 30.
-    feed.Run(3'000 * kMs, [](int64_t) { return 9.4; }, 100 * kMs);
-    CHECK(feed.watchdog.Off());
+    // An app still loading: 10 frames a second, 15 frames between 0.5 s and 2 s (fewer than 30), slow ones.
+    feed.Run(5'000 * kMs, [](int64_t) { return 30.0; }, 100 * kMs);
     CHECK_FALSE(feed.watchdog.HasBaseline());
-    feed.Run(10'000 * kMs, [](int64_t) { return 100.0; });
+    CHECK(feed.watchdog.BaselineRetries() >= 2);
+    CHECK(feed.trips == 0);
+    // Then 90 Hz: the next 1.5 s span measures the early level, and a later slow state trips.
+    feed.Run(2'000 * kMs, [](int64_t) { return 9.4; });
+    REQUIRE(feed.watchdog.HasBaseline());
+    CHECK(feed.watchdog.BaselineMs() == 9.4);
+    feed.Run(10'000 * kMs, [](int64_t) { return 9.4; });
+    CHECK(feed.trips == 0);
+    feed.Run(3'000 * kMs, [](int64_t) { return 35.0; });
+    CHECK(feed.trips == 1);
+}
+
+TEST_CASE("Stall watchdog never trips before it has an early level", "[encoder][watchdog]")
+{
+    Feed feed;
+    feed.Run(60'000 * kMs, [](int64_t) { return 100.0; }, 100 * kMs);
+    CHECK_FALSE(feed.watchdog.HasBaseline());
+    CHECK(feed.watchdog.BaselineRetries() == 39); // 2 s, then a new try every 1.5 s
     CHECK(feed.trips == 0);
 }
 

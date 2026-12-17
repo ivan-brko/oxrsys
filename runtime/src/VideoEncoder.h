@@ -280,7 +280,7 @@ private:
     bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
     std::mutex stallWatchdogMutex_;
     oxrsys::encoder_watchdog::StallWatchdog stallWatchdog_;
-    bool stallWatchdogOffLogged_ = false;
+    uint32_t stallWatchdogRetriesLogged_ = 0;
     std::atomic<bool> inProcessTenBitActive_{false};
     std::atomic<bool> helperTenBitActive_{false};
 
