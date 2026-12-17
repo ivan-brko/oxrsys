@@ -47,6 +47,7 @@ public:
     };
 
     InputManager();
+    ~InputManager();
 
     // Set the tracking receiver to read poses from (streaming client)
     void SetTrackingReceiver(TrackingReceiver* receiver);

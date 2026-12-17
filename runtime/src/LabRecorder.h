@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -211,7 +212,11 @@ public:
     void Finish(uint64_t token, ::lab::FrameOutcome outcome);
 
     // Rare, so this one takes a lock, which the writer thread holds only to copy waiting events.
+    // A Connected event also writes the LOCAL origin in use, if there is one: a reconnect that the session does not
+    // see, between two frames or while the app submits none, keeps the old origin, and the records must say so.
     void AddEvent(::lab::EventType type, int64_t timeNs, int64_t value = 0, const ::lab::PoseF& pose = {});
+    // The LOCAL origin in use, or none while the next streamed pose will set it. Writes a LocalOrigin event for an origin.
+    void SetLocalOrigin(const std::optional<::lab::PoseF>& origin, int64_t timeNs);
 
 private:
     static constexpr uint8_t kOpen = 0xff;
@@ -229,6 +234,7 @@ private:
 
     Recorder() = default;
 
+    void AddEventLocked(::lab::EventType type, int64_t timeNs, int64_t value, const ::lab::PoseF& pose);
     bool OpenFiles(const std::string& folder, const char* commit);
     void CloseFiles();
     void WriterThread();
@@ -246,6 +252,7 @@ private:
     std::mutex eventMutex_;
     std::vector<::lab::Event> events_;
     uint32_t nextEvent_ = 0;
+    std::optional<::lab::PoseF> localOrigin_; // kept also while nothing is recorded
 
     std::mutex sessionMutex_;
     int sessions_ = 0;

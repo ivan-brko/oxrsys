@@ -425,6 +425,54 @@ TEST_CASE("Input manager keeps the samples behind its poses", "[lab][input]")
     }
 }
 
+TEST_CASE("Every reconnect is followed by the LOCAL origin in use", "[lab][input]")
+{
+    LabFolder folder;
+    Recorder::Get().Start("test-commit");
+    REQUIRE(Recorder::Get().Recording());
+    const auto connected = [] { Recorder::Get().AddEvent(lab::EventType::Connected, NowNs()); }; // as the server does
+    {
+        TrackingReceiver receiver;
+        InputManager input;
+        connected(); // the first connection: no origin yet, the first pose sets it
+        input.SetTrackingReceiver(&receiver);
+        oxr::protocol::TrackingPacket packet = {};
+        packet.headPosition[0] = 0.25f;
+        packet.headOrientation[3] = 1.0f;
+        packet.timestampNs = 101;
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        input.Update(0.0f);
+
+        // A reconnect while the app submits no frames: the session never sees the disconnect, the old origin stays.
+        connected();
+
+        // A disconnect that the session sees: the next streamed pose sets a new origin.
+        input.SetTrackingReceiver(nullptr);
+        receiver.Reset();
+        connected();
+        input.SetTrackingReceiver(&receiver);
+        packet.headPosition[0] = -0.5f;
+        packet.timestampNs = 102;
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        input.Update(0.0f);
+    }
+    connected(); // the session has ended, and its origin with it
+    Recorder::Get().Stop();
+
+    const std::vector<lab::Event> events = folder.Events();
+    std::vector<std::pair<lab::EventType, float>> seen;
+    for (const lab::Event& event : events)
+    {
+        seen.emplace_back(event.type, event.pose.position[0]);
+    }
+    using T = lab::EventType;
+    CHECK(seen == std::vector<std::pair<lab::EventType, float>>{
+                      {T::Connected, 0.0f}, {T::LocalOrigin, 0.25f},
+                      {T::Connected, 0.0f}, {T::LocalOrigin, 0.25f},
+                      {T::Connected, 0.0f}, {T::LocalOrigin, -0.5f},
+                      {T::Connected, 0.0f}});
+}
+
 TEST_CASE("Lab records are written in order with their late values", "[lab]")
 {
     LabFolder folder;

@@ -341,6 +341,11 @@ InputManager::InputManager()
 {
 }
 
+InputManager::~InputManager()
+{
+    oxrsys::lab_records::Recorder::Get().SetLocalOrigin(std::nullopt, 0); // the origin ends with its session
+}
+
 void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
 {
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
@@ -358,6 +363,7 @@ void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
         controllerProfile_ = 0;
         touchState_ = 0;
         StoreLabSamples({});
+        oxrsys::lab_records::Recorder::Get().SetLocalOrigin(std::nullopt, 0); // set again by the next streamed pose
     }
     else if (localReferenceCaptured_)
     {
@@ -381,14 +387,11 @@ void InputManager::StoreLabSamples(const LabSamples& samples)
 
 void InputManager::RecordLocalOrigin() const
 {
-    auto& recorder = oxrsys::lab_records::Recorder::Get();
-    if (recorder.Recording())
-    {
-        recorder.AddEvent(lab::EventType::LocalOrigin,
-                          std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()).count(),
-                          0, oxrsys::lab_records::ToRecord(GetReferenceSpacePose(XR_REFERENCE_SPACE_TYPE_LOCAL)));
-    }
+    // Kept by the recorder also while nothing is recorded: a later Connected event repeats it.
+    oxrsys::lab_records::Recorder::Get().SetLocalOrigin(
+        oxrsys::lab_records::ToRecord(GetReferenceSpacePose(XR_REFERENCE_SPACE_TYPE_LOCAL)),
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void InputManager::SetStreamingClientName(const std::string& clientName)

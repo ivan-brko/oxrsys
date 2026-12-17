@@ -360,6 +360,26 @@ void Recorder::Finish(uint64_t token, ::lab::FrameOutcome outcome)
 
 void Recorder::AddEvent(::lab::EventType type, int64_t timeNs, int64_t value, const ::lab::PoseF& pose)
 {
+    std::lock_guard<std::mutex> lock(eventMutex_);
+    AddEventLocked(type, timeNs, value, pose);
+    if (type == ::lab::EventType::Connected && localOrigin_)
+    {
+        AddEventLocked(::lab::EventType::LocalOrigin, timeNs, 0, *localOrigin_);
+    }
+}
+
+void Recorder::SetLocalOrigin(const std::optional<::lab::PoseF>& origin, int64_t timeNs)
+{
+    std::lock_guard<std::mutex> lock(eventMutex_);
+    localOrigin_ = origin;
+    if (origin)
+    {
+        AddEventLocked(::lab::EventType::LocalOrigin, timeNs, 0, *origin);
+    }
+}
+
+void Recorder::AddEventLocked(::lab::EventType type, int64_t timeNs, int64_t value, const ::lab::PoseF& pose)
+{
     if (!Recording())
     {
         return;
@@ -369,7 +389,6 @@ void Recorder::AddEvent(::lab::EventType type, int64_t timeNs, int64_t value, co
     event.value = value;
     event.pose = pose;
     event.type = type;
-    std::lock_guard<std::mutex> lock(eventMutex_);
     event.seq = nextEvent_++;
     if (events_.size() < kEvents)
     {
