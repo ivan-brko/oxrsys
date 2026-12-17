@@ -252,6 +252,7 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
         init.preset = (PresetCode)config.preset;
         init.codec = (CodecCode)config.codec;
         init.profile = (ProfileCode)config.profile;
+        init.flags = config.lowLatency ? kInitFlagLowLatency : 0u;
         const std::vector<uint8_t> p = SerializeInit(init);
         if (!SendFramed((uint16_t)MsgType::Init, p))
         {

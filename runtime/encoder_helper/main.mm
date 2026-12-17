@@ -22,6 +22,7 @@
 #define OXRSYS_ENC_IPC_WANT_MACH 1
 #include "EncoderHelperIpc.h"
 #include "EncoderSessionColor.h"
+#include "EncoderSessionHardware.h"
 
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -94,6 +95,7 @@ struct HelperState
     PresetCode preset = PresetCode::Balanced;
     CodecCode codec = CodecCode::H265;
     ProfileCode profile = ProfileCode::Main;
+    bool lowLatency = false; // Init flag: encoder_low_latency
 
     IOSurfaceRef surfaces[kMaxSlots] = {};
     CVPixelBufferRef pixelBuffers[kMaxSlots] = {};
@@ -437,11 +439,12 @@ CMVideoCodecType CodecType(CodecCode codec)
 
 // Mirrors VideoToolboxProfileLevel() in runtime/src/VideoEncoder.mm — the helper
 // must request exactly the profile the runtime negotiated, never a substitute.
-CFStringRef ProfileLevel(CodecCode codec, ProfileCode profile)
+CFStringRef ProfileLevel(CodecCode codec, ProfileCode profile, bool lowLatency)
 {
     if (codec == CodecCode::H264)
     {
-        return kVTProfileLevel_H264_Main_AutoLevel;
+        // Low-latency rate control takes only High profiles.
+        return lowLatency ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel;
     }
     return profile == ProfileCode::Main10 ? kVTProfileLevel_HEVC_Main10_AutoLevel
                                           : kVTProfileLevel_HEVC_Main_AutoLevel;
@@ -451,16 +454,31 @@ InitStatus CreateSession()
 {
     @autoreleasepool
     {
-    NSDictionary* spec = @{
+    // The same low-latency rate control as the in-process session, with the same fallback.
+    NSMutableDictionary* spec = [NSMutableDictionary dictionaryWithDictionary:@{
         (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
         (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
-    };
+    }];
+    if (g.lowLatency)
+    {
+        spec[(NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    }
 
     VTCompressionSessionRef s = nullptr;
     OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, g.width, g.height,
                                              CodecType(g.codec),
                                              (__bridge CFDictionaryRef)spec, nullptr,
                                              kCFAllocatorDefault, CompressionCallback, nullptr, &s);
+    bool lowLatencyRateControl = g.lowLatency && st == noErr;
+    if (g.lowLatency && st != noErr)
+    {
+        LOGI("%s low-latency rate control unavailable (%d); using the standard rate control",
+             CodecName(g.codec), (int)st);
+        [spec removeObjectForKey:(NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl];
+        st = VTCompressionSessionCreate(kCFAllocatorDefault, g.width, g.height, CodecType(g.codec),
+                                        (__bridge CFDictionaryRef)spec, nullptr,
+                                        kCFAllocatorDefault, CompressionCallback, nullptr, &s);
+    }
     if (st != noErr || s == nullptr)
     {
         LOGE("VTCompressionSessionCreate(%s, RequireHardware=YES) failed: %d",
@@ -482,7 +500,7 @@ InitStatus CreateSession()
              (int)color.primaries, (int)color.transferFunction, (int)color.yCbCrMatrix);
     }
     const OSStatus profileStatus = VTSessionSetProperty(
-        s, kVTCompressionPropertyKey_ProfileLevel, ProfileLevel(g.codec, g.profile));
+        s, kVTCompressionPropertyKey_ProfileLevel, ProfileLevel(g.codec, g.profile, lowLatencyRateControl));
     if (profileStatus != noErr)
     {
         // Same contract as the in-process path: an unavailable profile is a
@@ -490,6 +508,19 @@ InitStatus CreateSession()
         LOGW("profile for %s/%s unavailable (%d) — falling back to the encoder default",
              CodecName(g.codec), g.profile == ProfileCode::Main10 ? "Main10" : "Main",
              (int)profileStatus);
+    }
+
+    if (lowLatencyRateControl)
+    {
+        // Apple: spatial adaptive QP "must be disabled when low latency rate control is enabled".
+        OSStatus aqStatus = noErr;
+        if (@available(macOS 15.0, *))
+        {
+            aqStatus = VTSessionSetProperty(s, kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
+                                            (__bridge CFNumberRef) @(kVTQPModulationLevel_Disable));
+        }
+        LOGI("%s low-latency rate control enabled (spatial adaptive QP disabled: %d)", CodecName(g.codec),
+             (int)aqStatus);
     }
 
     if (g.preset == PresetCode::Speed)
@@ -519,19 +550,16 @@ InitStatus CreateSession()
     VTCompressionSessionPrepareToEncodeFrames(s);
     g.session = s;
 
-    // Confirm the hardware encoder was actually selected.
-    bool usingHardware = false;
-    CFBooleanRef hwRef = nullptr;
-    if (VTSessionCopyProperty(s, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                              kCFAllocatorDefault, &hwRef) == noErr &&
-        hwRef != nullptr)
-    {
-        usingHardware = CFBooleanGetValue(hwRef);
-        CFRelease(hwRef);
-    }
-    LOGI("VT session created %s/%s %ux%u @%ufps %uMbps hardware=%s", CodecName(g.codec),
-         g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,
-         g.bitrateMbps, usingHardware ? "YES" : "NO");
+    // Confirm the hardware encoder was actually selected. The low-latency encoder does not answer
+    // UsingHardwareAcceleratedVideoEncoder; its EncoderID tells (EncoderSessionHardware.h).
+    const oxrsys::encoder_hardware::SessionEncoder encoder =
+        oxrsys::encoder_hardware::IdentifySessionEncoder(s, CodecType(g.codec), lowLatencyRateControl);
+    const bool usingHardware = encoder.hardware;
+    LOGI("VT session created %s/%s %ux%u @%ufps %uMbps hardware=%s encoder=%s "
+         "(UsingHardwareAcceleratedVideoEncoder: %s) low-latency=%s",
+         CodecName(g.codec), g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,
+         g.bitrateMbps, usingHardware ? "YES" : "NO", encoder.encoderId.c_str(),
+         oxrsys::encoder_hardware::DescribeUsingHardware(encoder.usingHardware), lowLatencyRateControl ? "on" : "off");
     return usingHardware ? InitStatus::Ok : InitStatus::HardwareUnavailable;
     }
 }
@@ -634,10 +662,11 @@ int main(int argc, char** argv)
         g.preset = init.preset;
         g.codec = init.codec;
         g.profile = init.profile;
+        g.lowLatency = (init.flags & kInitFlagLowLatency) != 0;
     }
-    LOGI("Init: %s/%s %ux%u @%ufps %uMbps key=%us slots=%u preset=%u", CodecName(g.codec),
+    LOGI("Init: %s/%s %ux%u @%ufps %uMbps key=%us slots=%u preset=%u low-latency=%s", CodecName(g.codec),
          g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,
-         g.bitrateMbps, g.keyframeIntervalSec, g.slotCount, (uint32_t)g.preset);
+         g.bitrateMbps, g.keyframeIntervalSec, g.slotCount, (uint32_t)g.preset, g.lowLatency ? "asked" : "off");
 
     // 2. Mach rendezvous: receive the compose surfaces (zero-copy).
     InitStatus status = InitStatus::Ok;

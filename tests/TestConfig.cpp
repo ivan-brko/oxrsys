@@ -52,6 +52,7 @@ refresh_rate_hz = 120
 keyframe_interval_sec = 4
 video_codec = "h264"
 encoder_preset = "quality"
+encoder_low_latency = true
 encoder_10bit = true
 encoder_helper = true
 encoder_helper_path = "/opt/oxrsys/oxrsys-encoder-helper"
@@ -88,6 +89,7 @@ quest_logcat = yes
     CHECK(values.keyframeIntervalSec == 4);
     CHECK(values.videoCodec == "h264");
     CHECK(values.encoderPreset == "quality");
+    CHECK(values.encoderLowLatency == true);
     CHECK(values.encoder10Bit == true);
     CHECK(values.encoderHelperMode == "true");
     CHECK(values.encoderHelperPath == "/opt/oxrsys/oxrsys-encoder-helper");
@@ -733,4 +735,17 @@ dynamic_resolution_min_scale = 0.50
         CHECK(values.resolutionScale == 0.75f);
         CHECK(values.dynamicResolutionMinScale == 0.50f);
     }
+}
+
+TEST_CASE("Config encoder_low_latency is off by default", "[config]")
+{
+    CHECK_FALSE(ConfigValues{}.encoderLowLatency);
+    std::istringstream empty("[streaming]\nencoder_preset = \"balanced\"\n");
+    CHECK_FALSE(ParseConfigToml(empty).encoderLowLatency);
+    std::istringstream on("[streaming]\nencoder_low_latency = true\n");
+    CHECK(ParseConfigToml(on).encoderLowLatency);
+    ConfigValues onDefaults;
+    onDefaults.encoderLowLatency = true;
+    std::istringstream off("[streaming]\nencoder_low_latency = false\n");
+    CHECK_FALSE(ParseConfigToml(off, onDefaults).encoderLowLatency);
 }

@@ -55,6 +55,7 @@ public:
         // substitutes a codec the client did not agree to.
         Codec codec = Codec::H265;
         Profile profile = Profile::Main;
+        bool lowLatency = false; // encoder_low_latency
         std::string helperPath;
     };
 

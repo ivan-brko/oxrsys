@@ -68,6 +68,10 @@ video_codec = "h265"
 # quality  = best visual quality, slightly higher latency
 encoder_preset = "balanced"
 
+# Low-latency rate control of VideoToolbox (its ".rtvc" encoder): no look-ahead, frames return about one
+# encode time after submission. H.264 then uses the High profile. Off by default.
+encoder_low_latency = false
+
 # Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
 # H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false

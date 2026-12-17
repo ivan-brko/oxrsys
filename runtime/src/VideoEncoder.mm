@@ -5,6 +5,7 @@
 #import "EncoderHelperClient.h"
 #import "EncoderPathPolicy.h"
 #import "EncoderSessionColor.h"
+#import "EncoderSessionHardware.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
 
@@ -513,31 +514,20 @@ bool HardwareEncoderAvailableInProcess(CMVideoCodecType codecType, uint32_t widt
     return ProbeHardwareSession(codecType, width, height);
 }
 
-bool QuerySessionUsesHardware(VTCompressionSessionRef session)
+// UsingHardwareAcceleratedVideoEncoder, and with low-latency rate control also the session's EncoderID
+// (EncoderSessionHardware.h).
+bool SessionUsesHardware(VTCompressionSessionRef session, CMVideoCodecType codecType, bool lowLatency)
 {
-    if (session == nullptr)
-    {
-        return false;
-    }
-    CFBooleanRef hardwareRef = nullptr;
-    if (VTSessionCopyProperty(session,
-                              kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                              kCFAllocatorDefault, &hardwareRef) == noErr &&
-        hardwareRef != nullptr)
-    {
-        const bool usesHardware = CFBooleanGetValue(hardwareRef);
-        CFRelease(hardwareRef);
-        return usesHardware;
-    }
-    return false;
+    return oxrsys::encoder_hardware::IdentifySessionEncoder(session, codecType, lowLatency).hardware;
 }
 
-CFStringRef VideoToolboxProfileLevel(oxr::protocol::VideoCodec codec, bool tenBit)
+// Low-latency rate control takes only High profiles for H.264.
+CFStringRef VideoToolboxProfileLevel(oxr::protocol::VideoCodec codec, bool tenBit, bool lowLatency = false)
 {
     switch (codec)
     {
         case oxr::protocol::VideoCodec::H264:
-            return kVTProfileLevel_H264_Main_AutoLevel;
+            return lowLatency ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel;
         case oxr::protocol::VideoCodec::H265:
         default:
             return tenBit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel;
@@ -1200,12 +1190,19 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // unconditional is what made a Rosetta host silently get the ~27-40ms/frame
     // software HEVC encoder; now that path is entered knowingly, logged, and
     // (when the helper covers the codec) only as the fallback behind it.
-    NSDictionary* encoderSpec = @{
+    // encoder_low_latency: low-latency rate control returns each frame about one encode time after
+    // submission. Encoders that do not offer it get the plain session.
+    lowLatencyRequested_ = initialConfig.encoderLowLatency && !forceSoftware;
+    NSMutableDictionary* encoderSpec = [NSMutableDictionary dictionaryWithDictionary:@{
         (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:
             forceSoftware ? @NO : @YES,
         (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:
             hardwareInProcess ? @YES : @NO,
-    };
+    }];
+    if (lowLatencyRequested_)
+    {
+        encoderSpec[(NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    }
 
     VTCompressionSessionRef compressionSession = nullptr;
     bool usedRelaxedHardwareFallback = false;
@@ -1220,6 +1217,17 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         &VideoEncoder::CompressionCallbackBridge::Callback,
         this,
         &compressionSession);
+    bool lowLatencyRateControl = lowLatencyRequested_ && status == noErr;
+    if (lowLatencyRequested_ && status != noErr)
+    {
+        spdlog::info("VideoEncoder: {} low-latency rate control unavailable ({}); using the standard rate control",
+                     VideoCodecName(codec_), status);
+        [encoderSpec removeObjectForKey:(NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl];
+        status = VTCompressionSessionCreate(
+            kCFAllocatorDefault, width, frameHeight_, VideoToolboxCodecType(codec_),
+            (__bridge CFDictionaryRef)encoderSpec, nullptr, kCFAllocatorDefault,
+            &VideoEncoder::CompressionCallbackBridge::Callback, this, &compressionSession);
+    }
     if (status != noErr && hardwareInProcess)
     {
         usedRelaxedHardwareFallback = true;
@@ -1229,6 +1237,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         spdlog::warn("VideoEncoder: hardware-required compression session failed ({}) although a "
                      "hardware {} encoder was reported - retrying without the requirement",
                      status, VideoCodecName(codec_));
+        lowLatencyRateControl = false;
         NSDictionary* relaxedSpec = @{
             (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
             (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @NO,
@@ -1268,7 +1277,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     const bool inProcessHardwareAllowed =
         !forceSoftware &&
         hardwareInProcess &&
-        (!usedRelaxedHardwareFallback || QuerySessionUsesHardware(compressionSession));
+        (!usedRelaxedHardwareFallback || SessionUsesHardware(compressionSession, VideoToolboxCodecType(codec_), lowLatencyRateControl));
     bool inProcessTenBit = false;
     if (requestedTenBit && !inProcessHardwareAllowed)
     {
@@ -1290,7 +1299,11 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     {
         const OSStatus profileStatus = VTSessionSetProperty(compressionSession,
             kVTCompressionPropertyKey_ProfileLevel,
-            VideoToolboxProfileLevel(codec_, requestedTenBit));
+            VideoToolboxProfileLevel(codec_, requestedTenBit, lowLatencyRateControl));
+        if (lowLatencyRateControl && codec_ == oxr::protocol::VideoCodec::H264)
+        {
+            spdlog::info("VideoEncoder: H.264 High profile for low-latency rate control ({})", profileStatus);
+        }
         if (requestedTenBit)
         {
             if (profileStatus == noErr)
@@ -1306,6 +1319,24 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                 spdlog::warn("VideoEncoder: HEVC Main10 profile unavailable ({}); falling back to 8-bit Main",
                              profileStatus);
             }
+        }
+    }
+    if (lowLatencyRateControl)
+    {
+        // Apple: spatial adaptive QP "must be disabled when low latency rate control is enabled".
+        if (@available(macOS 15.0, *))
+        {
+            int disable = kVTQPModulationLevel_Disable;
+            CFNumberRef disableRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &disable);
+            const OSStatus aqStatus = VTSessionSetProperty(compressionSession,
+                kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, disableRef);
+            CFRelease(disableRef);
+            spdlog::info("VideoEncoder: {} low-latency rate control enabled (spatial adaptive QP disabled: {})",
+                         VideoCodecName(codec_), aqStatus);
+        }
+        else
+        {
+            spdlog::info("VideoEncoder: {} low-latency rate control enabled", VideoCodecName(codec_));
         }
     }
     if (preset == "speed")
@@ -1394,7 +1425,14 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // RequireHardware=NO meant a Rosetta host ran the software HEVC encoder with
     // nothing in the log to say so; a line here makes that impossible.
     {
-        const bool sessionUsesHardware = QuerySessionUsesHardware(compressionSession);
+        const oxrsys::encoder_hardware::SessionEncoder sessionEncoder = oxrsys::encoder_hardware::IdentifySessionEncoder(
+            compressionSession, VideoToolboxCodecType(codec_), lowLatencyRateControl);
+        const bool sessionUsesHardware = sessionEncoder.hardware;
+        spdlog::info("VideoEncoder: in-process {} session encoder ID '{}' (UsingHardwareAcceleratedVideoEncoder: {}, "
+                     "counted as {}), low-latency rate control {}",
+                     VideoCodecName(codec_), sessionEncoder.encoderId,
+                     oxrsys::encoder_hardware::DescribeUsingHardware(sessionEncoder.usingHardware),
+                     sessionUsesHardware ? "hardware" : "software", lowLatencyRateControl ? "on" : "off");
         inProcessSessionHardware_ = sessionUsesHardware;
         if (inProcessTenBit && !sessionUsesHardware)
         {
@@ -1588,6 +1626,7 @@ bool VideoEncoder::TryStartHelper()
     helperConfig.profile = (tenBit_ && codec_ == oxr::protocol::VideoCodec::H265)
                                ? EncoderHelperClient::Profile::Main10
                                : EncoderHelperClient::Profile::Main;
+    helperConfig.lowLatency = lowLatencyRequested_;
     helperConfig.helperPath = helperPath;
 
     auto client = std::make_shared<EncoderHelperClient>();

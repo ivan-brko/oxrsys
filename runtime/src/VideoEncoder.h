@@ -268,6 +268,7 @@ private:
     bool packedAlpha_ = false;
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
+    bool lowLatencyRequested_ = false; // encoder_low_latency, read in Initialize; the helper gets it too
     std::atomic<bool> inProcessTenBitActive_{false};
     std::atomic<bool> helperTenBitActive_{false};
 

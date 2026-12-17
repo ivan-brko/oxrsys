@@ -25,6 +25,11 @@ struct ConfigValues
     uint32_t keyframeIntervalSec = 2; // Seconds between forced keyframes
     std::string videoCodec = "h265"; // "h265", "h264", "auto"
     std::string encoderPreset = "balanced"; // "quality", "balanced", "speed"
+    // encoder_low_latency: ask VideoToolbox for low-latency rate control
+    // (kVTVideoEncoderSpecification_EnableLowLatencyRateControl), in-process and in the helper. Its encoder
+    // (".rtvc") counts as hardware by its EncoderID (EncoderSessionHardware.h); H.264 then uses the High
+    // profile, which it requires. A session that refuses it is created without it.
+    bool encoderLowLatency = false;
     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
     // of handing them to the socket as one burst (an AP queue under contention drops a burst's
