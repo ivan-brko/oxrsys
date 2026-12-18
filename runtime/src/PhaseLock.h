@@ -73,6 +73,15 @@ struct Settings
 
     int64_t targetStepNs = 250'000;
     double gain = 0.1;               // share of the estimated error corrected in one frame
+    // Locked (v3), the loop is slower: fineGain for an error up to fineErrorNs, and gain for the part above it (the step
+    // is continuous in the error; at 1.7 ms it is the full 0.1 ms). The median of 31 reports wobbles by a few tenths of
+    // a millisecond with a Mac pipeline that has a tail: 0.1 of it each frame moved the grid by as much (simulation:
+    // RMS 0.21 ms around its 2 s mean, 0.13 with 0.03). A wake ramp of 2.9 ms/s still needs only about 1 ms of error.
+    // Acquiring, the gain is 0.1 throughout, as before.
+    double fineGain = 0.03;
+    int64_t fineErrorNs = 1'000'000;
+    int64_t fastAfterTargetNs = 500'000'000; // after the target changed, the full gain for this long: a raise is judged
+                                             // by the misses of the next 4 s, which the slow loop would spoil
     int64_t maxStepNs = 100'000;     // per frame
     size_t window = 31;              // reports in the median
     size_t minReports = 8;           // before the first move
@@ -244,6 +253,7 @@ private:
     };
 
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
+    double StepFor(int64_t errorNs, bool locked) const; // before the clamp to maxStepNs
     bool AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const; // offset less what the leads explained then
     void ForgetLeads(bool carry);
     void UpdateLead(int64_t periodNs);
@@ -283,6 +293,7 @@ private:
     size_t repeatNext_ = 0;
     size_t repeatCount_ = 0;
     int64_t lastAdaptNs_ = 0;
+    int64_t fastUntilNs_ = 0;        // the full gain until then (a new target)
     int64_t worseSinceNs_ = 0;       // 0: not worse than unlocked
     bool raiseOnTrial_ = false;      // the last change was a raise, not judged yet
     double shareBeforeRaise_ = 0.0;

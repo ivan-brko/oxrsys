@@ -329,6 +329,21 @@ void Controller::Push(const Report& report)
     }
 }
 
+double Controller::StepFor(int64_t errorNs, bool locked) const
+{
+    const double error = static_cast<double>(errorNs);
+    const double fine = static_cast<double>(settings_.fineErrorNs);
+    if (!locked)
+    {
+        return settings_.gain * error;
+    }
+    if (std::fabs(error) <= fine)
+    {
+        return settings_.fineGain * error;
+    }
+    return std::copysign(settings_.fineGain * fine + settings_.gain * (std::fabs(error) - fine), error);
+}
+
 bool Controller::AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const
 {
     for (size_t i = 0; i < historyCount_; ++i)
@@ -504,6 +519,7 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     {
         targetNs_ = target;
         lastAdaptNs_ = nowNs;
+        fastUntilNs_ = nowNs + settings_.fastAfterTargetNs; // reach the new target at the full gain
         // Misses are judged with the new target from here on.
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
@@ -624,7 +640,8 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         }
     }
 
-    const int64_t step = std::clamp<int64_t>(std::llround(settings_.gain * static_cast<double>(errorNs)),
+    // Locked as of the last frame: the slower loop (fineGain) for small errors.
+    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, locked_ && frameNs >= fastUntilNs_)),
                                              -settings_.maxStepNs, settings_.maxStepNs);
     const int64_t magnitudeNs = std::llabs(errorNs);
     const bool locked = magnitudeNs < settings_.lockedNs || (locked_ && magnitudeNs <= settings_.unlockedNs);
