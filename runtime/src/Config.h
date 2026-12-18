@@ -29,6 +29,11 @@ struct ConfigValues
     // and helper); "unset" leaves it unset, and a watchdog renews the session when 80 % of its frames of 2 s
     // are above max(1.5 x early level, early + 4 ms) (EncoderStallWatchdog.h). Never false: that stalls a busy Mac.
     std::string encoderRealtime = "true";
+    // encoder_input: the pixel format the encoder session is fed. "bgra" (default) lets VideoToolbox convert
+    // the BGRA surface to 4:2:0 itself; "nv12" has the Metal copy kernel write BT.709 video-range 4:2:0
+    // (the encoder's own input format), which saves that conversion. NV12 is used only for 8-bit sessions
+    // without foveated encoding or packed alpha; the others stay BGRA.
+    std::string encoderInput = "bgra";
     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
     // of handing them to the socket as one burst (an AP queue under contention drops a burst's

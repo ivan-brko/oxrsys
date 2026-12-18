@@ -255,6 +255,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestTimespecConversion.cpp
     tests/TestVideoCodecSelection.cpp
     tests/TestVideoTextureFormat.cpp
+    tests/TestVideoInputFormat.cpp
     tests/TestVulkanDispatch.cpp
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
@@ -470,6 +471,7 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     tests/TestVideoToolboxEncoder.mm
     tests/TestEncoderHelperClient.mm
     tests/TestOverlayCompositor.mm
+    tests/TestVideoCopyShader.mm
 )
 target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)
 target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain)
