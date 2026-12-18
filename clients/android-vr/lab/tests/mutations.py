@@ -274,6 +274,8 @@ FAULTS = [
      "if (!lab::Perf().cache) // the cache keeps", "if (true) // the cache keeps"),
     ("perf: cache not emptied with the GL resources", "perf.Perf.test_one_image_per_buffer", "XrApp.cpp",
      "    LabClearImageCache();\n#endif\n    hasVideoTexture_ = false;", "#endif\n    hasVideoTexture_ = false;"),
+    ("perf: cache failure logged as the client buffer's", "perf.Perf.test_an_image_that_cannot_be_made", "XrApp.cpp",
+     "else if (decodedFrameCount_ <= 5 && !lab::Perf().cache)", "else if (decodedFrameCount_ <= 5)"),
     ("perf: cache never full", "perf.Perf.test_more_buffers_than_the_cache_holds", "XrApp.cpp",
      "constexpr size_t kMaxImages = 12;", "constexpr size_t kMaxImages = 64;"),
     ("perf: another thread given to the runtime", "perf.Perf.test_thread_of_the_frame_loop", "XrApp.cpp",

@@ -5401,7 +5401,11 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
                     }
                 }
+#if OXRSYS_LAB
+                else if (decodedFrameCount_ <= 5 && !lab::Perf().cache) // the cache says itself what failed
+#else
                 else if (decodedFrameCount_ <= 5)
+#endif
                 {
                     LOGE("eglGetNativeClientBufferANDROID failed");
                 }
@@ -7346,7 +7350,28 @@ EGLImageKHR XrApp::LabCachedImageFor(AHardwareBuffer* buffer, uint64_t readerGen
             return entry.image;
         }
     }
-    // An image reader with 3 images has a few more buffers behind it; more than this means it has made new ones.
+    const EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID_(buffer);
+    if (clientBuffer == nullptr)
+    {
+        if (decodedFrameCount_ <= 5)
+        {
+            LOGE("LAB perf cache: eglGetNativeClientBufferANDROID failed");
+        }
+        return EGL_NO_IMAGE_KHR;
+    }
+    const EGLint attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    const EGLImageKHR image =
+        eglCreateImageKHR_(eglDisplay_, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuffer, attributes);
+    if (image == EGL_NO_IMAGE_KHR)
+    {
+        if (decodedFrameCount_ <= 5)
+        {
+            LOGE("LAB perf cache: eglCreateImageKHR failed: 0x%x", eglGetError());
+        }
+        return EGL_NO_IMAGE_KHR;
+    }
+    // An image reader with 3 images has a few more buffers behind it; more than this means it has made new ones. Only
+    // once the new image exists does the oldest one go.
     constexpr size_t kMaxImages = 12;
     if (labImageCache_.size() >= kMaxImages)
     {
@@ -7357,18 +7382,6 @@ EGLImageKHR XrApp::LabCachedImageFor(AHardwareBuffer* buffer, uint64_t readerGen
         eglDestroyImageKHR_(eglDisplay_, oldest->image);
         AHardwareBuffer_release(oldest->buffer);
         labImageCache_.erase(oldest);
-    }
-    const EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID_(buffer);
-    if (clientBuffer == nullptr)
-    {
-        return EGL_NO_IMAGE_KHR;
-    }
-    const EGLint attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    const EGLImageKHR image =
-        eglCreateImageKHR_(eglDisplay_, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuffer, attributes);
-    if (image == EGL_NO_IMAGE_KHR)
-    {
-        return EGL_NO_IMAGE_KHR;
     }
     AHardwareBuffer_acquire(buffer);
     labImageCache_.push_back({buffer, image, labImageUses_});

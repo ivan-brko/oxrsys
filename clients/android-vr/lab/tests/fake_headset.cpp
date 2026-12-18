@@ -102,6 +102,7 @@ struct Options
     long buffers = 3;           // buffers behind the image reader, handed out in turn; new ones with every new reader
     long native_fence = 1;      // EGL has EGL_ANDROID_native_fence_sync
     long fence_fails = 0;       // and still makes no fence
+    long image_fails = 0;       // the first so many EGLImages cannot be made
 } options;
 
 static std::string folder;
@@ -864,6 +865,11 @@ static EGLImageKHR CreateImage(EGLDisplay, EGLContext, EGLenum target, EGLClient
 {
     std::lock_guard<std::mutex> lock(gpu.mutex);
     if (target != EGL_NATIVE_BUFFER_ANDROID) Log("FAKE ERROR an image of something else than a buffer");
+    if (options.image_fails > 0)
+    {
+        --options.image_fails;
+        return EGL_NO_IMAGE_KHR;
+    }
     ++gpu.imagesMade;
     gpu.imageBuffer[++gpu.nextImage] = BufferOf((const AHardwareBuffer*)buffer);
     return (EGLImageKHR)gpu.nextImage;
@@ -1383,7 +1389,7 @@ int main(int count, char** arguments)
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency), OPTION(mac_late_us),
-        OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails)};
+        OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

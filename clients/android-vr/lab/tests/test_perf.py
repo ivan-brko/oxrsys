@@ -119,6 +119,13 @@ class Perf(ClientTest):
         self.assertEqual(g["glFinish"], g["pictures"] - g["shutdown_releases"])
         self.assertRegex(out.log, r"LAB perf stats: .* images_made=[36] images_reused=\d{3}")
 
+    def test_an_image_that_cannot_be_made(self):
+        out = self.run_with("cache", image_fails=2)
+        self.assertEqual(out.log.count("LAB perf cache: eglCreateImageKHR failed"), 2)
+        self.assertNotIn("eglGetNativeClientBufferANDROID failed", out.log)
+        g = self.assertSafe(out)
+        self.assertEqual(g["images_made"], 3)
+
     def test_more_buffers_than_the_cache_holds(self):
         # Taken in turn, 20 buffers miss a cache of 12 every time: an image per picture, as without the cache, and
         # never more than 12 buffers held, plus the picture being imported.
