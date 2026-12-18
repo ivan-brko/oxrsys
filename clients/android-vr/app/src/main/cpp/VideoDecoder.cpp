@@ -463,6 +463,7 @@ void VideoDecoder::Shutdown()
 
 void VideoDecoder::Detach(Parts* old)
 {
+    waitingForRebuild_ = false;
     outputThreadRunning_.store(false);
     if (outputThread_.joinable())
     {
@@ -527,12 +528,33 @@ bool VideoDecoder::PlanRebuild(Plan* plan) const
 
 bool VideoDecoder::Install(Parts* parts)
 {
-    if (codec_ == nullptr || generation_ != parts->plan.generation)
+    // Every Initialize, Shutdown and Install counts one up: then this decoder is no longer the one planned for.
+    if (generation_ != parts->plan.generation)
     {
         return false;
     }
     Swap(parts);
     return true;
+}
+
+bool VideoDecoder::DetachForRebuild(Plan* plan, Parts* old)
+{
+    if (codec_ == nullptr || generation_ != plan->generation)
+    {
+        return false;
+    }
+    Detach(old);
+    waitingForRebuild_ = true;
+    plan->generation = generation_;
+    return true;
+}
+
+void VideoDecoder::AbandonRebuild(const Plan& plan)
+{
+    if (generation_ == plan.generation)
+    {
+        waitingForRebuild_ = false;
+    }
 }
 
 decoder_health::State VideoDecoder::Health() const

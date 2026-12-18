@@ -53,6 +53,11 @@ public:
     //   with the lock     Install       the new one takes the place of the old one, unless the decoder was shut down
     //                                   or built again meanwhile (then false). parts then holds what is left over
     //   without it        Release       stops and deletes what parts holds: the old codec, or the unused new one
+    // If Prepare fails because the old codec holds what the new one needs:
+    //   with the lock     DetachForRebuild  takes the old codec out into parts, unless the decoder changed meanwhile;
+    //                                   until Install or AbandonRebuild, IsWaitingForRebuild says so
+    //   without it        Release, then Prepare again
+    //   with the lock     Install, or AbandonRebuild if Prepare failed again
     struct Plan
     {
         uint32_t width = 0;
@@ -73,6 +78,10 @@ public:
     static bool Prepare(const Plan& plan, Parts* parts);
     bool Install(Parts* parts);
     static void Release(Parts* parts);
+    bool DetachForRebuild(Plan* plan, Parts* old);
+    void AbandonRebuild(const Plan& plan);
+    // No codec, because a new one is being built for the one taken out: nobody else should make one meanwhile.
+    bool IsWaitingForRebuild() const { return waitingForRebuild_; }
     // What the decoder has done lately, for decoder_health::Evaluate. Any thread.
     decoder_health::State Health() const;
 
@@ -167,6 +176,7 @@ private:
     bool inputWaitDone_ = false;                  // the first input buffer of this codec was waited for, or not
     bool needsWholeKeyframe_ = true;              // nothing went in yet but a keyframe with its parameter sets
     uint64_t generation_ = 0;                     // one more for every codec taken out (Detach)
+    bool waitingForRebuild_ = false;              // DetachForRebuild, until Install, AbandonRebuild or Detach
     // Parameter sets and SEI waiting for the slice of their frame (SubmitNalUnit)
     std::vector<uint8_t> heldNals_;
     int64_t heldPresentationTimeUs_ = 0;

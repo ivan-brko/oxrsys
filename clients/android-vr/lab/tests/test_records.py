@@ -304,13 +304,67 @@ class Records(ClientTest):
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
     def test_new_decoder_when_the_old_one_holds_the_hardware(self):
-        # No second codec starts while the dead one exists: it is shut down first, and then the new one starts.
-        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50, codec_limit=1)
+        # No second codec starts while the dead one exists: it is taken out and stopped first, then the new one starts.
+        # Stopping the dead one and starting a new one take 300 ms each, without the decoder's lock: the app draws on,
+        # and the network thread makes no decoder of its own meanwhile.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50, codec_limit=1,
+                          codec_start_ms=300, codec_stop_ms=300, real_time=1)
         self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
         self.assertIn("FAKE codec 2 cannot start while 1 others exist", out.log)
         self.assertIn("the old one is shut down first", out.log)
+        self.assertIn("FAKE codec 1 stops slowly", out.log)
         self.assertEqual(self.codecs(out)[0], 3)
         self.assertIn("FAKE codec 3 first input: keyframe", out.log)
+        ends = [v["end_ns"] for v in out.records["intervals"]]
+        self.assertLess(max(b - a for a, b in zip(ends, ends[1:])), 150_000_000)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_rebuild_races_a_codec_change(self):
+        # While the new H.265 decoder starts (300 ms), the Mac changes to H.264 and the network thread makes an H.264
+        # decoder. The new H.265 one is then not used.
+        out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_error_at=50, codec_start_ms=300,
+                          switch_codec_on_rebuild=1)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("Video codec changed from 0 to 1; recreating decoder", out.log)
+        self.assertIn("the new one is not used", out.log)
+        self.assertEqual(self.codecs(out)[0], 3)
+        self.assertIn("FAKE codec 3 first input: keyframe", out.log)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_rebuild_in_the_middle_of_a_keyframe(self):
+        # The new decoder takes the place of the dead one after the VPS of a keyframe and before its SPS and slice. The
+        # rest of that keyframe stays out of the new decoder, which would die on it; the next whole one goes in.
+        out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_error_at=50, codec_start_ms=300,
+                          rebuild_mid_keyframe=1, strict_parameters=1)
+        self.assertRegex(out.log, r"FAKE the Mac sends the rest of keyframe \d+ after the new decoder came")
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertNotIn("FAKE codec 2 got", out.log)
+        self.assertIn("FAKE codec 2 first input: keyframe", out.log)
+        self.assertEqual(self.codecs(out)[0], 2)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_h264_keyframe_needs_its_sps(self):
+        # H.264 throughout; the first keyframe comes without its SPS and stays out of the new decoder.
+        out = self.client(order_text(), refreshes=150, keyframe_every=10, h264_from=1, cut_first_keyframe=1,
+                          strict_parameters=1)
+        self.assertIn("LAB decoder component: c2.qti.avc.decoder.low_latency", out.log)
+        self.assertEqual(out.records["frames"][0]["fail_picture"], 4)  # AwaitingKeyframe
+        self.assertNotIn("error state", out.log)
+        self.assertIn("FAKE codec 1 first input: keyframe", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_stream_starting_with_p_frames(self):
+        # As from the Mac after a reconnect that is not a new ClientConnect: the new connection starts in the middle
+        # of a group of pictures. The P frames stay out of the new decoder, it asks for a keyframe, the Mac answers.
+        out = self.client(order_text(), refreshes=600, keyframe_every=100000, drop_at=150, start_mid_gop=1,
+                          answer_keyframes=1, strict_parameters=1)
+        self.assertGreaterEqual([e[0] for e in out.events].count("Connected"), 2)
+        self.assertNotIn("error state", out.log)
+        self.assertEqual(self.codecs(out)[0], 2)
+        self.assertIn("FAKE codec 2 first input: keyframe", out.log)
+        after = [f for f in out.records["frames"] if f["frame_index"] > 150]
+        self.assertEqual(after[0]["fail_picture"], 4)  # AwaitingKeyframe
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
     def test_first_input_is_waited_for(self):

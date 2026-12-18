@@ -4181,7 +4181,29 @@ void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
     }
     // The new codec is made and started beside the old one without the lock: the network thread and the drawing go on.
     VideoDecoder::Parts parts;
-    const bool prepared = VideoDecoder::Prepare(plan, &parts);
+    bool prepared = VideoDecoder::Prepare(plan, &parts);
+    if (!prepared)
+    {
+        // The dead codec may hold what a second one needs (the hardware has only so many decoder instances). It is
+        // taken out under the lock, and stopped and the new one made without it: a dead codec may take long to stop.
+        // Meanwhile the network thread makes no decoder of its own (IsWaitingForRebuild).
+        bool detached = false;
+        {
+            std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+            detached = videoDecoder_ && videoDecoder_->DetachForRebuild(&plan, &parts);
+        }
+        if (detached)
+        {
+            LOGE("The new decoder did not start beside the old one (%s); the old one is shut down first",
+                 decoder_health::Text(why));
+            VideoDecoder::Release(&parts);
+            prepared = VideoDecoder::Prepare(plan, &parts);
+            if (!prepared)
+            {
+                LOGE("The new decoder did not start either; the next NAL unit tries again");
+            }
+        }
+    }
     bool rebuilt = false;
     {
         std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
@@ -4193,17 +4215,9 @@ void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
                 LOGW("The decoder changed while a new one was built; the new one is not used");
             }
         }
-        else if (videoDecoder_ && videoDecoder_->IsInitialized())
+        else if (videoDecoder_)
         {
-            // The dead codec may hold what a second one needs (the hardware has only so many decoder instances).
-            LOGE("The new decoder did not start beside the old one (%s); the old one is shut down first",
-                 decoder_health::Text(why));
-            videoDecoder_->Shutdown();
-            rebuilt = videoDecoder_->Initialize(plan.width, plan.height, plan.maxWidth, plan.maxHeight, plan.codec);
-            if (!rebuilt)
-            {
-                LOGE("The new decoder did not start either; the next NAL unit tries again");
-            }
+            videoDecoder_->AbandonRebuild(plan);
         }
         if (rebuilt)
         {
@@ -4455,7 +4469,8 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     }
 
     std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
-    if (videoDecoder_ && (!videoDecoder_->IsInitialized() || videoDecoder_->GetCodec() != videoCodec))
+    if (videoDecoder_ && !videoDecoder_->IsWaitingForRebuild() &&
+        (!videoDecoder_->IsInitialized() || videoDecoder_->GetCodec() != videoCodec))
     {
         const uint32_t currentVideoWidth = videoWidth_.load();
         const uint32_t currentVideoHeight = videoHeight_.load();
