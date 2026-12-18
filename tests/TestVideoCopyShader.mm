@@ -5,11 +5,13 @@
 #include "VideoCopyShader.h"
 #include "VideoInputFormat.h"
 
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 // Runs the encoder's copy kernels (VideoCopyShader.h) on the GPU and checks encoder_input = "nv12" against a CPU
@@ -88,7 +90,7 @@ struct Gpu
 
     void Dispatch(id<MTLComputePipelineState> pipeline, id<MTLTexture> source, id<MTLTexture> output0,
                   id<MTLTexture> output1, uint32_t originX, uint32_t width, uint32_t height, bool srgb,
-                  uint32_t gridWidth, uint32_t gridHeight) const
+                  uint32_t gridWidth, uint32_t gridHeight, bool productionGroups = false) const
     {
         VideoCopyUniformsLayout uniforms = {};
         uniforms.destinationOrigin[0] = originX;
@@ -106,7 +108,21 @@ struct Gpu
         }
         [encoder setSamplerState:sampler atIndex:0];
         [encoder setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
-        [encoder dispatchThreads:MTLSizeMake(gridWidth, gridHeight, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        if (productionGroups)
+        {
+            // As EncodeVideoTextureCopy(Nv12) in VideoEncoder.mm: whole threadgroups of up to 16x16 threads, so
+            // the grid overshoots the destination and the kernel's own bounds checks matter.
+            const NSUInteger threadsX = std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
+            const NSUInteger threadsY =
+                std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
+            [encoder dispatchThreadgroups:MTLSizeMake((gridWidth + threadsX - 1) / threadsX,
+                                                      (gridHeight + threadsY - 1) / threadsY, 1)
+                    threadsPerThreadgroup:MTLSizeMake(threadsX, threadsY, 1)];
+        }
+        else
+        {
+            [encoder dispatchThreads:MTLSizeMake(gridWidth, gridHeight, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
@@ -330,5 +346,141 @@ TEST_CASE("The NV12 copy kernel places each eye and its chroma at the eye's orig
         Release(bgra);
         Release(right);
         Release(left);
+    }
+}
+
+TEST_CASE("The NV12 copy kernel fills a 420v pool buffer through CVMetalTextureCache as the encoder does",
+          "[encoder_input][metal]")
+{
+    @autoreleasepool
+    {
+        Gpu gpu;
+        REQUIRE(gpu.Ready());
+        // 572 wide: the planes' rows are padded (bytes per row > width), which a plain Metal texture never shows.
+        // Eye width 286 is even but its chroma width 143 is odd.
+        const uint32_t width = 572, height = 160, eyeWidth = width / 2;
+        NSDictionary* attributes = @{
+            (NSString*)kCVPixelBufferWidthKey: @(width),
+            (NSString*)kCVPixelBufferHeightKey: @(height),
+            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVPixelBufferPoolRef pool = nullptr;
+        REQUIRE(CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, (__bridge CFDictionaryRef)attributes, &pool) ==
+                kCVReturnSuccess);
+        CVPixelBufferRef pixelBuffer = nullptr;
+        REQUIRE(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer) == kCVReturnSuccess);
+        CVMetalTextureCacheRef cache = nullptr;
+        REQUIRE(CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, gpu.device, nullptr, &cache) ==
+                kCVReturnSuccess);
+        CVMetalTextureRef lumaRef = nullptr, chromaRef = nullptr;
+        REQUIRE(CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nullptr,
+                                                          MTLPixelFormatR8Unorm, width, height, 0,
+                                                          &lumaRef) == kCVReturnSuccess);
+        REQUIRE(CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nullptr,
+                                                          MTLPixelFormatRG8Unorm, width / 2, height / 2, 1,
+                                                          &chromaRef) == kCVReturnSuccess);
+        id<MTLTexture> luma = CVMetalTextureGetTexture(lumaRef);
+        id<MTLTexture> chroma = CVMetalTextureGetTexture(chromaRef);
+        REQUIRE(luma != nil);
+        REQUIRE(chroma != nil);
+        CHECK((luma.usage & MTLTextureUsageShaderWrite) != 0);
+        CHECK((chroma.usage & MTLTextureUsageShaderWrite) != 0);
+
+        id<MTLTexture> left = MakeSource(gpu, MTLPixelFormatRGBA8Unorm_sRGB, 300, 170, 9);
+        id<MTLTexture> right = MakeSource(gpu, MTLPixelFormatRGBA8Unorm_sRGB, 300, 170, 13);
+        id<MTLTexture> bgra = gpu.Texture(MTLPixelFormatBGRA8Unorm, width, height);
+        gpu.Dispatch(gpu.copy, left, bgra, nil, 0, eyeWidth, height, true, eyeWidth, height, true);
+        gpu.Dispatch(gpu.copy, right, bgra, nil, eyeWidth, eyeWidth, height, true, eyeWidth, height, true);
+        gpu.Dispatch(gpu.nv12, left, luma, chroma, 0, eyeWidth, height, true, eyeWidth / 2, height / 2, true);
+        gpu.Dispatch(gpu.nv12, right, luma, chroma, eyeWidth, eyeWidth, height, true, eyeWidth / 2, height / 2,
+                     true);
+
+        // Read the planes back through the CPU mapping of the buffer the encoder would get, padding removed.
+        REQUIRE(CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+        const size_t lumaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+        const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+        INFO("plane strides " << lumaStride << ", " << chromaStride);
+        std::vector<uint8_t> y(width * height), c(width * height / 2);
+        const auto* lumaBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0));
+        const auto* chromaBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1));
+        for (uint32_t row = 0; row < height; ++row)
+        {
+            std::memcpy(&y[row * width], lumaBase + row * lumaStride, width);
+        }
+        for (uint32_t row = 0; row < height / 2; ++row)
+        {
+            std::memcpy(&c[row * width], chromaBase + row * chromaStride, width);
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+        const std::vector<uint8_t> b = ReadBack(bgra, 4);
+        for (uint32_t origin : {0u, eyeWidth})
+        {
+            const Comparison result = CompareWithBgra(b, width, y, width, c, origin, origin, eyeWidth, height);
+            INFO("eye at x = " << origin);
+            CHECK(result.maxLumaError <= 1);
+            CHECK(result.maxChromaError <= 1);
+        }
+        Release(bgra);
+        Release(right);
+        Release(left);
+        CFRelease(chromaRef);
+        CFRelease(lumaRef);
+        CVMetalTextureCacheFlush(cache, 0);
+        CFRelease(cache);
+        CVPixelBufferRelease(pixelBuffer);
+        CVPixelBufferPoolRelease(pool);
+    }
+}
+
+TEST_CASE("The NV12 copy kernel writes no luma past an odd destination edge", "[encoder_input][metal]")
+{
+    @autoreleasepool
+    {
+        Gpu gpu;
+        REQUIRE(gpu.Ready());
+        // An odd 31x21 destination inside a 40x24 plane: the last block column and row overhang by one pixel.
+        const uint32_t planeWidth = 40, planeHeight = 24, width = 31, height = 21;
+        id<MTLTexture> source = MakeSource(gpu, MTLPixelFormatRGBA8Unorm, width, height, 17);
+        id<MTLTexture> luma = gpu.Texture(MTLPixelFormatR8Unorm, planeWidth, planeHeight);
+        id<MTLTexture> chroma = gpu.Texture(MTLPixelFormatRG8Unorm, planeWidth / 2, planeHeight / 2);
+        // Run twice over different fills: a pixel the kernel writes is the same both times, one it leaves alone
+        // keeps the fill.
+        std::vector<uint8_t> runs[2];
+        const uint8_t fills[2] = {0x00, 0xFF};
+        for (int run = 0; run < 2; ++run)
+        {
+            const std::vector<uint8_t> fill(planeWidth * planeHeight, fills[run]);
+            [luma replaceRegion:MTLRegionMake2D(0, 0, planeWidth, planeHeight)
+                    mipmapLevel:0
+                      withBytes:fill.data()
+                    bytesPerRow:planeWidth];
+            gpu.Dispatch(gpu.nv12, source, luma, chroma, 0, width, height, false, (width + 1) / 2,
+                         (height + 1) / 2, true);
+            runs[run] = ReadBack(luma, 1);
+        }
+        size_t insideWritten = 0, outsideWritten = 0;
+        for (uint32_t row = 0; row < planeHeight; ++row)
+        {
+            for (uint32_t column = 0; column < planeWidth; ++column)
+            {
+                const size_t i = row * planeWidth + column;
+                if (row < height && column < width)
+                {
+                    insideWritten += runs[0][i] == runs[1][i];
+                }
+                else
+                {
+                    outsideWritten += runs[0][i] != fills[0] || runs[1][i] != fills[1];
+                }
+            }
+        }
+        CHECK(insideWritten == (size_t)width * height);
+        CHECK(outsideWritten == 0);
+        Release(chroma);
+        Release(luma);
+        Release(source);
     }
 }

@@ -8,6 +8,7 @@
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
 #import "VideoCopyShader.h"
+#include <cstddef>
 #import "VideoInputFormat.h"
 
 #include <Foveation.h>
@@ -107,6 +108,15 @@ struct MetalVideoCopyUniforms
     uint32_t sourceSrgb;
     uint32_t padding[3];
 };
+// Must match VideoCopyUniforms in VideoCopyShader.h's Metal source, which VideoCopyUniformsLayout mirrors.
+using oxrsys::video::VideoCopyUniformsLayout;
+static_assert(sizeof(MetalVideoCopyUniforms) == sizeof(VideoCopyUniformsLayout), "MetalVideoCopyUniforms size");
+static_assert(offsetof(MetalVideoCopyUniforms, destinationOrigin) ==
+                  offsetof(VideoCopyUniformsLayout, destinationOrigin), "destinationOrigin offset");
+static_assert(offsetof(MetalVideoCopyUniforms, destinationSize) ==
+                  offsetof(VideoCopyUniformsLayout, destinationSize), "destinationSize offset");
+static_assert(offsetof(MetalVideoCopyUniforms, sourceSrgb) == offsetof(VideoCopyUniformsLayout, sourceSrgb),
+              "sourceSrgb offset");
 
 // The copy, NV12 copy and alpha-pack kernels: VideoCopyShader.h (shared with the standalone kernel test).
 
@@ -966,7 +976,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     {
         const oxrsys::video::EncoderInputDecision input = oxrsys::video::ChooseEncoderInput(
             initialConfig.encoderInput, foveationSettings_.enabled, packedAlpha_,
-            tenBit_ && codec_ == oxr::protocol::VideoCodec::H265, width, frameHeight_);
+            tenBit_ && codec_ == oxr::protocol::VideoCodec::H265, width, frameHeight_, questLink_);
         nv12Input_ = input.nv12;
         spdlog::info("VideoEncoder: encoder input {}", oxrsys::video::DescribeEncoderInput(input.reason));
     }
@@ -1117,7 +1127,9 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                 Shutdown();
                 return false;
             }
-            // What the kernel writes: BT.709, video range, chroma at the centre of each 2x2 block.
+            // What the kernel writes: BT.709, video range, chroma at the centre of each 2x2 block. With
+            // ApplySessionColorProperties VideoToolbox then signals 1/1/1 and chroma_sample_loc_type 1 in the
+            // HEVC VUI (the BGRA path signals no chroma location, i.e. type 0).
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
                                   kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
