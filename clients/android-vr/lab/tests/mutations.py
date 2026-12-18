@@ -481,6 +481,9 @@ FAULTS = [
     ("surface: not asked for at the announce", "surface.Surface.test_a_picture_that_comes_late_is_shown_by_the_next_composition",
      "XrApp.cpp", "    lab::Surface().AwaitWindow(static_cast<int32_t>(decoderWidth), static_cast<int32_t>(decoderHeight), 0);\n",
      ""),
+    ("surface: latch lead 7 ms, whole client",
+     "surface.Surface.test_a_picture_that_comes_just_before_the_composition_is_expected_there",
+     "LabSurface.h", "constexpr int64_t kSurfaceLatchLeadNs = 4'000'000;", "constexpr int64_t kSurfaceLatchLeadNs = 7'000'000;"),
     ("metrics: not with the stats", "surface.Surface.test_runtime_metrics_with_the_stats", "XrApp.cpp",
      "        labStats += LabMetricsText();\n", ""),
 ]

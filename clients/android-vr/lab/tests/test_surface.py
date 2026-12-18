@@ -145,6 +145,17 @@ class Surface(ClientTest):
         self.assertGreater(len(out.timing), 560)
         self.assertTrue(any(t[4] < 0 for t in out.timing))  # given after the wake-up of the refresh that carries it
 
+    def test_a_picture_that_comes_just_before_the_composition_is_expected_there(self):
+        """19 ms: the picture comes about 8 ms after the next refresh's wake-up, a little before the fake compositor
+        takes its picture 4 ms before the display time. Only a client whose model has that lead expects it there (with
+        a 7 ms lead some 200 of 600 refreshes were mismatches; with 4 ms none)."""
+        out = self.run_with(late_output_us=19000, **REAL)
+        self.assertClean(out)
+        s, c = self.assertAgrees(out)
+        self.assertGreater(c["ahead"], 560)
+        self.assertGreater(s["match"], 560)
+        self.assertEqual(s["mismatch"], 0)
+
     def test_a_picture_too_late_for_its_refresh_is_counted_as_a_mismatch(self):
         """The Mac's sample is for the display time of the refresh the client is about to submit: the picture comes
         after that submission and is shown there all the same, with the previous picture's pose."""
