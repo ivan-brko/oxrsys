@@ -329,6 +329,15 @@ FAULTS = [
     ("P frames into a new codec on a stream that starts mid-GOP",
      "records.Records.test_stream_starting_with_p_frames", "VideoDecoder.cpp",
      "    if (needsWholeKeyframe_ && !wholeKeyframe)\n", "    if (false)\n"),
+    ("120 Hz builds ask for 90 Hz", "rate120.Rate120.test_120_hz_builds_ask_for_120_hz_at_the_start", "XrApp.cpp",
+     "static_cast<float>(OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ);", "90.0f;"),
+    ("the Mac's rate is ignored", "rate120.Rate120.test_the_mac_decides_the_rate", "XrApp.cpp",
+     "if (!InitializeDisplayRefreshRate(static_cast<float>(server.refreshRateHz)))",
+     "if (!InitializeDisplayRefreshRate(kPreferredDisplayRefreshRateHz))"),
+    ("frame timing reports the 90 Hz period", "rate120.Rate120.test_frame_timing_and_records_at_120_hz", "XrApp.cpp",
+     "std::min<int64_t>(predictedDisplayPeriodNs_, 0xffffffffLL));", "std::min<int64_t>(11111111LL, 0xffffffffLL));"),
+    ("extra samples spaced for 90 Hz", "rate120.Rate120.test_three_samples_per_refresh_at_120_hz", "XrApp.cpp",
+     "refresh.periodNs * k / kSamples;", "11111111LL * k / kSamples;"),
 ]
 
 
@@ -354,7 +363,10 @@ def run(fault):
                                   "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
                         "timing": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"], "FAKE_NORMAL": []},
                         "tracking": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"],
-                                     "FAKE_RECORDS": ["-DOXRSYS_LAB=1"]}}[suite]
+                                     "FAKE_RECORDS": ["-DOXRSYS_LAB=1"]},
+                        "rate120": {"FAKE_PLAIN120": ["-DOXRSYS_LAB=1"],
+                                    "FAKE_MOTION120": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"],
+                                    "FAKE_PLAIN90": ["-DOXRSYS_LAB=1"]}}[suite]
             environment["FAKE_HEADSET"] = "-"
             # build-host.sh runs LAB_JOBS compilers at once and four faults are tried at once: 4 in all.
             environment.setdefault("LAB_JOBS", "1")
@@ -362,11 +374,13 @@ def run(fault):
                 environment["TRACKING_SAMPLES"] = "3"
             builds = []
             for variable, options in variants.items():
-                builds.append([str(TESTS / "build-host.sh"), str(folder / variable)] + options)
+                # The 120 Hz builds as lab/test.sh makes them; every other one at the lab builds' 90 Hz.
+                rate = {"LAB_DISPLAY_RATE_HZ": "120", "TRACKING_SAMPLES": "3"} if variable.endswith("120") else {}
+                builds.append(([str(TESTS / "build-host.sh"), str(folder / variable)] + options, rate))
                 environment[variable] = str(folder / variable / "fake_headset")
             check = [sys.executable, str(TESTS / f"test_{suite}.py")] + case.split()
-        for build in builds if test != "parts" else [build]:
-            built = subprocess.run(build, env=environment, capture_output=True, text=True)
+        for build, rate in builds if test != "parts" else [(build, {})]:
+            built = subprocess.run(build, env=dict(environment, **rate), capture_output=True, text=True)
             if built.returncode != 0:
                 return f"BAD  {name}: does not compile\n{built.stderr[-2000:]}"
         done = subprocess.run(check, env=environment, capture_output=True, text=True)

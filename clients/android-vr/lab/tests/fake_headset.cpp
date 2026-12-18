@@ -118,6 +118,7 @@ struct Options
                                    // VPS until the new decoder is there
     long answer_keyframes = 0;  // 1: the Mac answers keyframe requests, unless it sent one in the last 200 ms
     long start_mid_gop = 0;     // 1: a new video connection does not start with a keyframe
+    long hz = 90;               // the rate that the fake Mac announces and draws at, and the display's without `rates`
 } options;
 
 static std::string folder;
@@ -173,7 +174,7 @@ private:
     int64_t start_;
 };
 
-constexpr int64_t kPeriodNs = 11111111;
+static int64_t basePeriodNs = 11111111; // of options.hz
 constexpr int64_t kXrBase = 9000000000000;
 constexpr int64_t kXrMinusMonotonic = 777777777;
 static long refresh = 0;
@@ -183,7 +184,7 @@ static std::thread::id frameThread;
 static std::mutex frameStateMutex;
 static bool OffFrameThread() { return frameThread != std::thread::id{} && std::this_thread::get_id() != frameThread; }
 static std::atomic<long> offThreadLocates{0};
-static int64_t periodNs = kPeriodNs;
+static int64_t periodNs = basePeriodNs;
 static int64_t displayTime = kXrBase;
 static int64_t DisplayTime() { return displayTime; }
 
@@ -382,7 +383,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
         announce.renderHeight = 1760;
         announce.encodedWidth = 3360;
         announce.encodedHeight = 1760;
-        announce.refreshRateHz = 90;
+        announce.refreshRateHz = (uint32_t)options.hz;
         strcpy(announce.serverName, "fake Mac");
         SendRecord(port, protocol::TcpRecordType::ServerAnnounce, &announce, sizeof(announce));
     }
@@ -610,7 +611,7 @@ static void MacFrame()
     }
     static uint32_t frame = 0;
     ++frame;
-    const int64_t timeNs = 5000000000000 + (int64_t)frame * kPeriodNs;
+    const int64_t timeNs = 5000000000000 + (int64_t)frame * basePeriodNs;
     if (options.no_pose_every == 0 || frame % options.no_pose_every != 0)
     {
         protocol::TcpRenderPose pose;
@@ -1242,13 +1243,13 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
     if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
-    const long late = options.real_time ? std::min<long>(options.mac_late_us, kPeriodNs / 1000) : 0;
+    const long late = options.real_time ? std::min<long>(options.mac_late_us, basePeriodNs / 1000) : 0;
     if (late > 0) usleep(late);
     MacFrame();
     std::unique_lock<std::mutex> frameStateLock(frameStateMutex);
     ++refresh;
     frameStateLock.unlock();
-    if (options.real_time) usleep(kPeriodNs / 1000 - late);
+    if (options.real_time) usleep(basePeriodNs / 1000 - late);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
@@ -1394,13 +1395,14 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us)};
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
         const size_t equals = text.find('=');
         *names.at(text.substr(0, equals)) = std::stol(text.substr(equals + 1));
     }
+    basePeriodNs = periodNs = (int64_t)std::llround(1e9 / (double)options.hz);
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
     timingFile = fopen((folder + "/timing.csv").c_str(), "w");
