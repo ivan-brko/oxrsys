@@ -586,6 +586,70 @@ TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]"
     }
 }
 
+// Review of pl3c: the free-running side took what a picture needs from the margins the shown pictures had, and while
+// locked those sit where the lock puts them (target less the pipeline's spread), not where a picture needs them. With a
+// noisy pipeline (sd 1.5 ms, tails) and 2 ms needed after the stamp the lock kept a grid worse than free running (120
+// Hz: 7.9 ms against 6.9). Both sides are now measured from the reports. Mean wait plus a period per repeated refresh,
+// after the first 90 s: the lock, with its give-ups and retries, may cost at most 0.5 ms more than no lock where no
+// lock is better, and must save at least 1 ms where the lock does (the quieter pipeline). At 90 and 120 Hz.
+TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no lock", "[phase-lock]")
+{
+    struct Row
+    {
+        double jitterMs;
+        double tailShare;
+        bool lockBetter; // than no lock, by at least 1 ms
+        bool giveUp;     // the lock alone costs more than no lock at both rates (by 1-1.7 ms)
+    };
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (const Row& row : {Row{1.5, 0.0, false, false}, Row{1.5, 0.4, false, true}, Row{0.6, 0.4, true, false}})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.jitterMs = row.jitterMs;
+            s.tailShare = row.tailShare;
+            s.tailMeanMs = 2.0;
+            s.usableAfterOutputNs = 2'000'000;
+            s.seconds = 300.0;
+            const auto cost = [periodNs](const Result& r) {
+                const auto waits = After(r, 90'000'000'000, r.pickupWaits);
+                double sum = 0.0;
+                for (int64_t wait : waits)
+                {
+                    sum += static_cast<double>(wait);
+                }
+                return sum / static_cast<double>(std::max<size_t>(waits.size(), 1)) +
+                       static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince) *
+                           static_cast<double>(periodNs);
+            };
+            Controller on;
+            const Result locked = Simulate(s, on, 90.0);
+            s.reports = false;
+            Controller off;
+            const Result free = Simulate(s, off, 90.0);
+            const auto stats = on.TakeStats();
+            INFO("period " << periodNs << " jitter " << row.jitterMs << " tails " << row.tailShare << ": cost on "
+                           << cost(locked) << " off " << cost(free) << ", usable " << stats.usableMs << " ms, locked "
+                           << stats.lockedCostMs << " free " << stats.freeCostMs << ", gave up " << on.GiveUps());
+            if (row.lockBetter)
+            {
+                CHECK(cost(locked) < cost(free) - 1.0e6);
+            }
+            else
+            {
+                // (Sd 1.5 ms without tails: at 90 Hz the lock still saves a little, at 120 it costs 1.2 ms.)
+                CHECK(cost(locked) < cost(free) + 0.5e6);
+            }
+            if (row.giveUp)
+            {
+                CHECK(on.GiveUps() >= 1);
+            }
+        }
+    }
+}
+
 TEST_CASE("Phase lock gives up when even the highest target repeats more than no lock", "[phase-lock]")
 {
     // A margin of 7 ms would be needed: beyond the 5 ms the target may reach. At 90 and 120 Hz.

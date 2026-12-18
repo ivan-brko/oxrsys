@@ -115,12 +115,12 @@ struct Settings
     // it is undone and no raise is tried for raiseBlockNs. So a long decoder tail does not buy a few % of repeats with
     // milliseconds of wait, while a picture usable only some time after its stamp (all of them missing) does climb.
     int64_t raiseBlockNs = 60'000'000'000;
-    // Locked, a picture waits about the target and a miss costs a period; unlocked, what it needs after its stamp
-    // (estimated from the margins it was shown with), half a period and the misses of the beat (about 3 %). Locked
-    // worse than that for worseAfterNs, once raising cannot help (at maxTargetNs, or raises blocked): give up (reason
-    // repeats).
-    double freeMissShare = 0.03;
-    double marginQuantile = 0.02; // of the margins in the window: what a picture needs after its stamp (see AdaptTarget)
+    // Locked, a picture waits what the reports say it waited and a repeated refresh costs a period; unlocked, what it
+    // needs after its stamp, half a period, and the misses the pipeline's jitter makes (both estimated from the
+    // reports). Locked worse than that for worseAfterNs, once raising cannot help (at maxTargetNs, or raises blocked):
+    // give up (reason repeats).
+    double freeMissShare = 0.03;  // at least (the share is estimated from the reports' jitter, see AdaptTarget)
+    double marginQuantile = 0.02; // of the on-time waits in the window: what a picture needs after its stamp
     double lagSkippedShare = 0.5; // more of the reports skipped a wake: raise by two steps at once, without a trial
     int64_t worseAfterNs = 10'000'000'000;
     // Giving up (see above).
@@ -219,6 +219,8 @@ struct Stats
     double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
     double targetMs = 0.0;
     double usableMs = 0.0;         // what a picture needs after its stamp, as the target's adaptation estimates it
+    double lockedCostMs = 0.0;     // the repeats give-up's two sides (see AdaptTarget): wait + repeats x period
+    double freeCostMs = 0.0;
     double movedMs = 0.0;          // sum of the moves (positive = frames later)
     double offsetMs = 0.0;         // all moves since the grid was seeded
     uint32_t gaveUp = 0;           // times the lock gave up
@@ -330,8 +332,9 @@ private:
     int64_t newestArrivalNs_ = 0;
     std::vector<uint32_t> repeats_; // refreshes of each report, ring of settings_.repeatWindow (0: a freeze, not counted)
     std::vector<uint8_t> skipped_;  // 1: that report skipped a wake (see Stats::skippedWakes)
-    std::vector<int64_t> margins_;  // the margin each report was usable with (see AdaptTarget)
+    std::vector<int64_t> margins_;  // each report's decodedBeforeWake (see AdaptTarget)
     std::vector<int64_t> marginScratch_;
+    std::vector<int64_t> lateScratch_;
     size_t repeatNext_ = 0;
     size_t repeatCount_ = 0;
     int64_t lastAdaptNs_ = 0;
@@ -340,6 +343,7 @@ private:
     bool raiseOnTrial_ = false;      // the last change was a raise, not judged yet
     double shareBeforeRaise_ = 0.0;
     int64_t raiseBlockedUntilNs_ = 0;
+    bool raiseRetried_ = false;      // the one extra trial before a repeats give-up was used (see AdaptTarget)
     int64_t targetNs_ = 0;
     int64_t lastMismatchNs_ = 0;
     State state_ = State::NoData;

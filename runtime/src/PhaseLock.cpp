@@ -89,6 +89,7 @@ void Controller::ResetGuard()
     worseSinceNs_ = 0;
     raiseOnTrial_ = false;
     raiseBlockedUntilNs_ = 0;
+    raiseRetried_ = false;
     anchorNs_ = 0;
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
@@ -295,6 +296,7 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     worseSinceNs_ = 0;
     raiseOnTrial_ = false;
     raiseBlockedUntilNs_ = 0;
+    raiseRetried_ = false;
     state_ = State::GaveUp;
 }
 
@@ -590,9 +592,8 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
     stats_.skippedWakes += skipped ? 1 : 0;
     skipped_[repeatNext_] = skipped ? 1 : 0;
-    // The margin it was usable with: at most its decodedBeforeWake, and for one that skipped a wake at least that
-    // less a period (it was not usable a wake earlier). See AdaptTarget.
-    margins_[repeatNext_] = skipped ? report.decodedBeforeWakeNs - periodNs : report.decodedBeforeWakeNs;
+    // How long it waited for the wake that showed it (see AdaptTarget).
+    margins_[repeatNext_] = report.decodedBeforeWakeNs;
     repeats_[repeatNext_] = freeze ? 0 : report.refreshes;
     repeatNext_ = (repeatNext_ + 1) % settings_.repeatWindow;
     repeatCount_ = std::min(repeatCount_ + 1, settings_.repeatWindow);
@@ -619,38 +620,84 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     const double share = std::min(1.0, static_cast<double>(missed) / static_cast<double>(refreshes));
     const double period = static_cast<double>(periodNs);
 
-    // Without the lock a picture waits for the next wake at which it is usable: the time it needs after its stamp
-    // (usable) and half a period on average. That time counts on both sides: a picture usable only 4 ms after its
-    // stamp waits 4 ms + half a period free running, so a lock at a 5 ms target still saves time (review of v3 at
-    // 120 Hz: without it the lock at the highest target compared 5 ms against 4.42 and always gave up there, though it
-    // saved 2.5 ms). Usable is the marginQuantile of the margins the pictures of the window were shown with (a picture
-    // that skipped a wake counts its margin less a period), at most the target.
+    // Locked against free running, both as the wait from decode to pick-up plus a period for each refresh without a new
+    // picture, both measured from the reports (review of pl3c: the target and the margins of the shown pictures said
+    // where the lock puts pictures, not what they need, and a noisy pipeline kept a lock worse than none).
+    // Locked: the mean of the waits the window's pictures had (decodedBeforeWake: a picture that skipped a wake waited
+    // that period too) and the repeated refreshes.
+    // Free running: a picture waits what it needs after its stamp (usable) and half a period on average, and refreshes
+    // go without a new picture where the pipeline's jitter moves a picture across a wake: for jitter e, the share is
+    // about E|e(k+1) - e(k)| / 2P (normal, sd 0.6 ms: 3 % at 90 Hz, 4 % at 120; sd 1.5 ms: 8 % and 10 %), estimated
+    // from consecutive reports, at least freeMissShare. Usable is the marginQuantile of the waits of the pictures that
+    // did not skip a wake: none was shown before it was usable, and where the margin is short the lowest are where it
+    // ends (a 2 ms need: about 2 ms; with no misses it is above the need, which only favours the lock where it costs
+    // nothing). With most pictures skipping, the skipped ones' waits less a period bound it from below.
     int64_t usableNs = 0;
+    double lockedWaitNs = 0.0, jitterStepNs = 0.0;
+    uint64_t repeated = 0;
     {
-        std::vector<int64_t>& margins = marginScratch_;
-        margins.clear();
-        for (size_t i = 0; i < repeats_.size(); ++i)
+        std::vector<int64_t>& onTime = marginScratch_;
+        onTime.clear();
+        std::vector<int64_t>& late = lateScratch_;
+        late.clear();
+        size_t count = 0, steps = 0;
+        bool havePrevious = false;
+        int64_t previous = 0;
+        for (size_t n = 0; n < repeats_.size(); ++n)
         {
-            if (repeats_[i] > 0)
+            const size_t i = (repeatNext_ + n) % repeats_.size(); // oldest first
+            if (repeats_[i] == 0)
             {
-                margins.push_back(margins_[i]);
+                havePrevious = false;
+                continue;
             }
+            ++count;
+            repeated += repeats_[i] - 1;
+            lockedWaitNs += static_cast<double>(margins_[i]);
+            (skipped_[i] != 0 ? late : onTime).push_back(skipped_[i] != 0 ? margins_[i] - periodNs : margins_[i]);
+            // Consecutive reports: their difference is the jitter's step (a report after a repeat is not next to the
+            // one before it).
+            if (havePrevious && repeats_[i] == 1)
+            {
+                jitterStepNs += static_cast<double>(std::llabs(margins_[i] - previous));
+                ++steps;
+            }
+            havePrevious = true;
+            previous = margins_[i];
         }
-        if (!margins.empty())
+        lockedWaitNs /= static_cast<double>(std::max<size_t>(count, 1));
+        jitterStepNs /= static_cast<double>(std::max<size_t>(steps, 1));
+        std::vector<int64_t>& from = onTime.size() * 2 >= count ? onTime : late;
+        if (!from.empty())
         {
-            const size_t k = std::min(margins.size() - 1, static_cast<size_t>(settings_.marginQuantile *
-                                                                              static_cast<double>(margins.size())));
-            std::nth_element(margins.begin(), margins.begin() + static_cast<std::ptrdiff_t>(k), margins.end());
-            usableNs = std::clamp<int64_t>(margins[k], 0, targetNs_);
+            const double q = &from == &onTime ? settings_.marginQuantile : 1.0 - settings_.marginQuantile;
+            const size_t k =
+                std::min(from.size() - 1, static_cast<size_t>(q * static_cast<double>(from.size())));
+            std::nth_element(from.begin(), from.begin() + static_cast<std::ptrdiff_t>(k), from.end());
+            usableNs = std::clamp<int64_t>(from[k], 0, periodNs);
         }
     }
-    const double lockedCost = static_cast<double>(targetNs_) + share * period;
-    const double freeCost = static_cast<double>(usableNs) + period / 2 + settings_.freeMissShare * period;
+    const double repeatShare = static_cast<double>(repeated) / static_cast<double>(refreshes);
+    const double freeMissShare = std::max(settings_.freeMissShare, jitterStepNs / (2.0 * period));
+    const double lockedCost = lockedWaitNs + repeatShare * period;
+    const double freeCost = static_cast<double>(usableNs) + period / 2 + freeMissShare * period;
     stats_.usableMs = static_cast<double>(usableNs) / 1e6;
+    stats_.lockedCostMs = lockedCost / 1e6;
+    stats_.freeCostMs = freeCost / 1e6;
     // Only once raising cannot help any more: at the highest target, or after a raise that did not pay.
     const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_;
     if (lockedCost > freeCost && cannotRaise)
     {
+        if (!raiseRetried_ && targetNs_ < settings_.maxTargetNs)
+        {
+            // Worse while raises are blocked: a trial did not pay, which a noisy window can also make it look (a
+            // pipeline with tails at 90 Hz gave up at 1.5 ms where 3 ms saved a millisecond). One more trial before
+            // giving up, once per lock: it costs a few seconds, giving up costs the retry wait.
+            raiseRetried_ = true;
+            raiseBlockedUntilNs_ = 0;
+            worseSinceNs_ = 0;
+            return false;
+        }
         worseSinceNs_ = worseSinceNs_ == 0 ? nowNs : worseSinceNs_;
         if (nowNs - worseSinceNs_ >= settings_.worseAfterNs)
         {
