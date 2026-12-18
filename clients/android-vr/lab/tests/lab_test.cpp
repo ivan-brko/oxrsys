@@ -7,6 +7,7 @@
 #include "LabPerf.h"
 #include "LabRecorder.h"
 #include "LabRun.h"
+#include "LabSurface.h"
 
 #include <chrono>
 #include <cmath>
@@ -531,6 +532,9 @@ static void TestPerf()
     CHECK(Described("cpu=max") == "refused: unknown word 'cpu=max'");
     CHECK(Described("cpu=") == "refused: unknown word 'cpu='");
     CHECK(Described("fence;cache") == "refused: unknown word 'fence;cache'");
+    CHECK(Described("surface") == "surface");
+    CHECK(Described("metrics p1 surface") == "cpu=high gpu=high surface metrics");
+    CHECK(Described("Surface") == "refused: unknown word 'Surface'");
 
     PerfOptions options;
     options.cache = true;
@@ -574,6 +578,136 @@ static void TestPerf()
                             "fence_failures=0");
 }
 
+
+// --- Lab option "surface" (LabSurface.h) ----------------------------------------------------------------------------
+
+constexpr int64_t kMs = 1000000;
+constexpr int64_t kXrMinusSteady = 7 * kMs;
+static const float kAt[3] = {1, 2, 3};
+static const float kTurned[4] = {0, 1, 0, 0};
+
+// A picture of the Mac drawn for steadyNs, announced at receivedNs.
+static void Announce(SurfaceLatch& latch, int64_t us, int64_t steadyNs, int64_t receivedNs)
+{
+    latch.PoseArrived(us, steadyNs + kXrMinusSteady, receivedNs, kAt, kTurned);
+}
+
+// Into the surface at nowNs, as VideoDecoder's output thread does it. False: dropped.
+static bool Release(SurfaceLatch& latch, int64_t us, int64_t nowNs, int64_t callNs = 0)
+{
+    int64_t timestampNs = 0;
+    if (!latch.PlanRelease(us, nowNs, &timestampNs))
+    {
+        latch.Dropped();
+        return false;
+    }
+    latch.Released({us, timestampNs, nowNs, nowNs - kMs}, callNs);
+    return true;
+}
+
+static void TestSurface()
+{
+    CHECK(Describe(SurfaceCounts{}) == "surface_released=0 surface_dropped=0 surface_match=0 surface_mismatch=0 "
+                                       "surface_none=0 surface_ahead=0 surface_slow=0 surface_call_max_us=0");
+    SurfaceLatch latch;
+    CHECK(!latch.IsOn());
+    latch.Start(kXrMinusSteady, true);
+    CHECK(latch.IsOn());
+
+    // Timestamps: a little before the display time the picture was drawn for; never far after its release; without an
+    // id the release itself.
+    int64_t ts = 0;
+    Announce(latch, 1, 100 * kMs, 40 * kMs);
+    CHECK(latch.PlanRelease(1, 50 * kMs, &ts) && ts == 100 * kMs - kSurfaceEarlyNs);
+    Announce(latch, 2, 900 * kMs, 40 * kMs);
+    CHECK(latch.PlanRelease(2, 50 * kMs, &ts) && ts == 50 * kMs + kSurfaceMaxAheadNs);
+    latch.PoseArrived(3, 0, 40 * kMs, kAt, kTurned);
+    CHECK(latch.PlanRelease(3, 50 * kMs, &ts) && ts == 50 * kMs);
+    CHECK(latch.PlanRelease(4, 51 * kMs, &ts) && ts == 51 * kMs);
+    SurfaceLatch unknownClock;
+    unknownClock.Start(kXrMinusSteady, false);
+    Announce(unknownClock, 1, 100 * kMs, 40 * kMs);
+    CHECK(unknownClock.PlanRelease(1, 50 * kMs, &ts) && ts == 50 * kMs);
+
+    // A due picture is taken at the latch; the one before it, due as well, is retired.
+    latch.Forget();
+    Announce(latch, 10, 30 * kMs, 1 * kMs);
+    Announce(latch, 11, 40 * kMs, 2 * kMs);
+    CHECK(Release(latch, 10, 11 * kMs) && Release(latch, 11, 12 * kMs, 3 * kMs));
+    CHECK(!Release(latch, 12, 13 * kMs)); // two wait already: the third is dropped, never blocks the decoder
+    SurfaceChoice choice = latch.Expect(40 * kMs, 14 * kMs);
+    CHECK(choice.found && choice.released && choice.picture.pts_us == 11 && choice.has_pose);
+    CHECK(choice.position[2] == 3 && choice.orientation[1] == 1);
+    latch.Submitted(40 * kMs, 11);
+    latch.Check(40 * kMs - kSurfaceLatchLeadNs - 1);
+    CHECK(latch.Totals().match == 0); // not composed yet
+    latch.Check(40 * kMs - kSurfaceLatchLeadNs);
+    CHECK(latch.Totals().match == 1);
+    CHECK(Release(latch, 12, 41 * kMs)); // room again
+    CHECK(latch.Report() == "surface_released=3 surface_dropped=1 surface_match=1 surface_mismatch=0 surface_none=0 "
+                            "surface_ahead=0 surface_slow=1 surface_call_max_us=3000");
+    CHECK(latch.Report() == "surface_released=0 surface_dropped=0 surface_match=0 surface_mismatch=0 surface_none=0 "
+                            "surface_ahead=0 surface_slow=0 surface_call_max_us=0");
+
+    // Nothing taken while no picture is due; then the due one, while the next one waits. A pose of another picture is a
+    // mismatch. A due picture behind the front one retires it.
+    latch.Forget();
+    Announce(latch, 20, 100 * kMs, 1 * kMs);
+    Announce(latch, 21, 124 * kMs, 2 * kMs);
+    CHECK(Release(latch, 20, 60 * kMs) && Release(latch, 21, 61 * kMs));
+    choice = latch.Expect(70 * kMs, 62 * kMs);
+    CHECK(!choice.found);
+    latch.Submitted(70 * kMs, 21);
+    latch.Check(70 * kMs);
+    CHECK(latch.Totals().none == 1 && latch.Totals().match == 1);
+    choice = latch.Expect(110 * kMs, 80 * kMs);
+    CHECK(choice.found && choice.picture.pts_us == 20);
+    latch.Submitted(110 * kMs, 21);
+    latch.Check(110 * kMs);
+    CHECK(latch.Totals().mismatch == 1);
+    choice = latch.Expect(115 * kMs, 111 * kMs);
+    CHECK(choice.found && choice.picture.pts_us == 20); // shown until another one is taken
+    Announce(latch, 22, 125 * kMs, 3 * kMs);
+    CHECK(Release(latch, 22, 112 * kMs));
+    choice = latch.Expect(130 * kMs, 113 * kMs);
+    CHECK(choice.found && choice.picture.pts_us == 22); // 21 is retired, as 22 behind it is due
+
+    // An announced picture is expected after the learned delay from its pose to its release.
+    latch.Start(kXrMinusSteady, true);
+    Announce(latch, 30, 100 * kMs, 100 * kMs);
+    CHECK(Release(latch, 30, 110 * kMs)); // 10 ms after its pose
+    Announce(latch, 31, 205 * kMs + kSurfaceEarlyNs, 200 * kMs);
+    choice = latch.Expect(212 * kMs, 201 * kMs); // expected at 210 ms, after this latch at 208 ms
+    CHECK(choice.found && choice.released && choice.picture.pts_us == 30);
+    const uint32_t aheadBefore = latch.Totals().ahead;
+    choice = latch.Expect(220 * kMs, 201 * kMs); // latch at 216 ms
+    CHECK(choice.found && !choice.released && choice.picture.pts_us == 31 && choice.has_pose);
+    CHECK(latch.Totals().ahead == aheadBefore + 1);
+    choice = latch.Expect(220 * kMs, 221 * kMs); // more than kSurfaceLateNs after it was expected: not any more
+    CHECK(choice.found && choice.picture.pts_us == 30);
+
+    // The codec goes: what it queued is not shown; the picture shown stays.
+    latch.Forget();
+    Announce(latch, 40, 10 * kMs, 1 * kMs);
+    CHECK(Release(latch, 40, 2 * kMs));
+    latch.Submitted(20 * kMs, 40);
+    Announce(latch, 41, 30 * kMs, 21 * kMs);
+    CHECK(Release(latch, 41, 22 * kMs));
+    latch.ProducerGone();
+    choice = latch.Expect(40 * kMs, 23 * kMs);
+    CHECK(choice.found && choice.picture.pts_us == 40);
+    SurfacePicture found;
+    CHECK(latch.Find(41, &found) && found.release_ns == 22 * kMs && latch.NewestReleaseNs() == 22 * kMs);
+    latch.Forget();
+    CHECK(!latch.Expect(40 * kMs, 23 * kMs).found && !latch.Find(40, &found) && latch.NewestReleaseNs() == 0);
+
+    // Off: poses are not kept.
+    latch.Stop();
+    Announce(latch, 50, 10 * kMs, 1 * kMs);
+    latch.Start(kXrMinusSteady, true);
+    CHECK(latch.PlanRelease(50, 2 * kMs, &ts) && ts == 2 * kMs);
+}
+
 int main()
 {
     char name[] = "/tmp/lab_test.XXXXXX";
@@ -588,6 +722,7 @@ int main()
     TestStartClock();
     TestConstantPath();
     TestPerf();
+    TestSurface();
     std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
 }
