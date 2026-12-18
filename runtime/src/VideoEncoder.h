@@ -121,6 +121,9 @@ public:
     bool IsTenBitActive() const;
     // Applies before Initialize(): appends oxr::protocol::PackedAlphaRows rows of eye alpha below the eyes.
     void SetPackedAlpha(bool enabled) { packedAlpha_ = enabled; }
+    // Applies before Initialize(): the Quest Link server's encoder keeps BGRA input whatever encoder_input says
+    // (VideoInputFormat.h).
+    void SetQuestLinkEncoder(bool enabled) { questLink_ = enabled; }
     bool UsesPackedAlpha() const { return packedAlpha_; }
     // Diagnostics (and tests): pid of the live out-of-process encoder helper
     // frames are currently sent to, or -1 when they are encoded in-process.
@@ -265,6 +268,7 @@ private:
     FoveationSettings foveationSettings_ = {};
     bool tenBit_ = false;
     bool packedAlpha_ = false;
+    bool questLink_ = false;     // SetQuestLinkEncoder: never NV12 input
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
     bool nv12Input_ = false;     // encoder_input = "nv12" granted (VideoInputFormat.h), decided in Initialize
