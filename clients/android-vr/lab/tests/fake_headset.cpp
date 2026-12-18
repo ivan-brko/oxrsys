@@ -105,10 +105,11 @@ struct Options
                                 // its error state, as the Quest's decoder seems to do
     long first_input_after_us = 0; // a new codec has its first input buffer only this long after start
     long codec_start_ms = 0;    // starting a codec after the first one takes so long
-    long codec_limit = 0;       // a codec does not start while so many others exist (the hardware's instances)
+    long codec_limit = 0;       // while the first codec exists, no other starts if that makes more than so many
     long cut_first_keyframe = 0; // 1: the first keyframe comes without its VPS (SPS for H.264), as a decoder built in
                                  // the middle of a keyframe gets it
     long codec_stop_ms = 0;     // stopping the first codec takes so long
+    long codec_start_fails = 0; // so many codecs after the first one do not start
     long h264_from = 0;         // the Mac sends H.264 from this frame on (from a keyframe)
     long switch_codec_on_rebuild = 0; // 1: the Mac changes to H.264 as soon as the client asks for a new decoder
     long rebuild_mid_keyframe = 0; // 1: the first keyframe after the client asks for a new decoder is cut after its
@@ -698,6 +699,7 @@ struct AMediaCodec
 };
 static long codecsMade = 0;
 static long codecsAlive = 0;
+static bool firstCodecAlive = false;
 
 static AMediaCodec* MakeCodec(std::string name, bool refuses)
 {
@@ -705,6 +707,7 @@ static AMediaCodec* MakeCodec(std::string name, bool refuses)
     auto* codec = new AMediaCodec{std::move(name), {}, refuses};
     codec->number = ++codecsMade;
     ++codecsAlive;
+    firstCodecAlive = firstCodecAlive || codec->number == 1;
     Log("FAKE codec %ld made", codec->number);
     return codec;
 }
@@ -748,7 +751,14 @@ media_status_t AMediaCodec_start(AMediaCodec* codec)
     }
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
-        if (options.codec_limit && codecsAlive > options.codec_limit)
+        static long startsFailed = 0;
+        if (codec->number > 1 && startsFailed < options.codec_start_fails)
+        {
+            ++startsFailed;
+            Log("FAKE codec %ld does not start", codec->number);
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        if (options.codec_limit && firstCodecAlive && codecsAlive > options.codec_limit)
         {
             Log("FAKE codec %ld cannot start while %ld others exist", codec->number, codecsAlive - 1);
             return AMEDIA_ERROR_UNKNOWN;
@@ -772,6 +782,7 @@ media_status_t AMediaCodec_delete(AMediaCodec* codec)
         std::lock_guard<std::mutex> lock(decoderMutex);
         Log("FAKE codec %ld deleted after %ld error returns", codec->number, codec->errorReturns);
         --codecsAlive;
+        firstCodecAlive = firstCodecAlive && codec->number != 1;
     }
     delete codec;
     return AMEDIA_OK;
@@ -1327,7 +1338,7 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop)};
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

@@ -319,6 +319,41 @@ class Records(ClientTest):
         self.assertLess(max(b - a for a, b in zip(ends, ends[1:])), 150_000_000)
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
+    def test_new_decoder_does_not_start_twice(self):
+        # Neither the new codec beside the dead one nor the one after the dead one is shut down starts. The client
+        # gives up on this rebuild, and the next NAL unit makes a decoder as at the start.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50, codec_start_fails=2)
+        self.assertEqual(out.log.count("FAKE codec 2 does not start"), 1)
+        self.assertEqual(out.log.count("FAKE codec 3 does not start"), 1)
+        self.assertIn("The new decoder did not start either", out.log)
+        self.assertEqual(self.codecs(out)[0], 4)
+        self.assertIn("FAKE codec 4 first input: keyframe", out.log)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_codec_change_after_a_fallback(self):
+        # The dead codec is shut down first and the new one comes. Afterwards the client still makes a new decoder when
+        # the Mac changes to H.264.
+        out = self.client(order_text(), refreshes=500, keyframe_every=10, codec_error_at=50, codec_limit=1,
+                          h264_from=300)
+        self.assertIn("the old one is shut down first", out.log)
+        self.assertIn("Video codec changed from 0 to 1; recreating decoder", out.log)
+        self.assertEqual(self.codecs(out)[0], 4)
+        self.assertRegex(out.log, r"LAB decoder component: c2.qti.avc.decoder.low_latency")
+        self.assertIn("FAKE codec 4 first input: keyframe", out.log)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_failed_rebuild_races_a_codec_change(self):
+        # The new H.265 codec does not start beside the dead one; meanwhile the Mac has changed to H.264 and the network
+        # thread has made an H.264 decoder. That one is not taken out for the fallback.
+        out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_error_at=50, codec_start_ms=300,
+                          codec_start_fails=1, switch_codec_on_rebuild=1)
+        self.assertIn("FAKE codec 2 does not start", out.log)
+        self.assertIn("Video codec changed from 0 to 1; recreating decoder", out.log)
+        self.assertNotIn("the old one is shut down first", out.log)
+        self.assertEqual(self.codecs(out)[0], 3)
+        self.assertIn("FAKE codec 3 first input: keyframe", out.log)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
     def test_rebuild_races_a_codec_change(self):
         # While the new H.265 decoder starts (300 ms), the Mac changes to H.264 and the network thread makes an H.264
         # decoder. The new H.265 one is then not used.
