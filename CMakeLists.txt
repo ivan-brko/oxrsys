@@ -246,6 +246,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPacingThreadPolicy.cpp
     tests/TestPacketPacer.cpp
     tests/TestPhaseLock.cpp
+    tests/TestRefreshRate.cpp
     tests/TestPeerToPeerFraming.cpp
     tests/TestStreamingReconfigure.cpp
     tests/TestSnapshotLeasePool.cpp
