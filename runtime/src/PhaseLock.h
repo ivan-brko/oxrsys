@@ -38,6 +38,14 @@
 // ramp moves it, or reports that move with the grid (a stuck stamp near the target, which looks locked). The budget's anchor and the no_lock reference are
 // taken where the hold ends, so after it everything is as before. The bound over a grid: the hold's moves (at most
 // half a period + holdAllowance, once per seed) plus the budget from the end of the hold.
+//
+// Wake lead (v3, FrameTiming version 2). A headset that reports its wake lead (display time - wake) says itself how much
+// later it wakes: the guard (budget, no_lock, slide) compares the grid's offsets less that change (the "explained"
+// part, the median of the leads against the first one of the connection). It is clamped to one period around its value
+// at the budget's anchor, so a peer that lies about it gains at most one period: the bound is then the hold's bound +
+// two periods + 200 ppm. A change of the lead by more than leadChange also starts a hold like the start-up hold (the
+// budget stays checked in it), at most once per leadHoldGap. Reports without a lead (version 1) explain nothing: the
+// guard is the one above.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
@@ -114,6 +122,10 @@ struct Settings
     // The reports' phase moves at most this in the hold, the grid half a period more: the wake ramp (up to 8 ms), 150 ppm
     // of drift (1.8 ms in 12 s), the Mac pipeline's median wandering (up to 1 ms) and the median's own noise.
     int64_t holdAllowanceNs = 12'000'000;
+    // Wake lead (see above).
+    double leadDiscountPeriods = 1.0;        // the most the leads explain, around their value at the budget's anchor
+    int64_t leadChangeNs = 1'000'000;        // a change of the median lead by more than this starts a hold
+    int64_t leadHoldGapNs = 10'000'000'000;  // between the end of a hold and a hold for the lead
 };
 
 struct Report
@@ -122,6 +134,7 @@ struct Report
     int64_t decodedBeforeWakeNs = 0; // the headset's clock
     int64_t displayPeriodNs = 0;     // the headset's display period
     uint32_t refreshes = 1;          // refreshes since the previous new picture, this one included: 2 = one repeat
+    int64_t wakeLeadNs = 0;          // the headset's clock: predicted display time - wake, of the same refresh; 0 unknown
 };
 
 enum class State
@@ -144,6 +157,12 @@ enum class GiveUpReason
 };
 
 const char* GiveUpReasonName(GiveUpReason reason);
+
+enum class HoldKind
+{
+    Start, // after the grid was seeded
+    Lead,  // the headset's wake lead changed
+};
 
 const char* StateName(State state);
 
@@ -171,7 +190,12 @@ struct Stats
     uint32_t gaveUp = 0;           // times the lock gave up
     GiveUpReason lastGiveUp = GiveUpReason::None; // the reason of the latest give-up, ever
     int64_t retryAtNs = 0;         // GaveUp: frame time of the next try (the caller's clock)
-    bool holding = false;          // in the start-up hold: no_lock and slide not checked
+    bool holding = false;          // in a hold: no_lock and slide not checked
+    HoldKind holdKind = HoldKind::Start;
+    uint32_t invalidLeads = 0;     // wake leads out of bounds (the reports were used without them)
+    bool leadKnown = false;
+    double leadMs = 0.0;           // median wake lead
+    double explainedMs = 0.0;      // the grid's move that the leads explain (positive = frames later)
 };
 
 // Wraps x into [-period/2, period/2).
@@ -211,6 +235,7 @@ private:
     {
         int64_t frameNs = 0;
         int64_t offsetNs = 0; // sum of the moves before this frame
+        int64_t explainedNs = 0;
     };
     struct Phase
     {
@@ -219,6 +244,10 @@ private:
     };
 
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
+    bool AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const; // offset less what the leads explained then
+    void ForgetLeads(bool carry);
+    void UpdateLead(int64_t periodNs);
+    void StartHold(HoldKind kind, int64_t frameNs);
     void Use(const Report& report, int64_t nowNs, int64_t periodNs);
     // Returns true when the lock gave up.
     bool AdaptTarget(int64_t nowNs, int64_t periodNs);
@@ -236,6 +265,7 @@ private:
     std::mutex pendingMutex_;
     std::vector<Report> pending_;     // guarded
     uint32_t pendingInvalid_ = 0;     // guarded
+    uint32_t pendingInvalidLeads_ = 0; // guarded
     std::vector<Report> draining_;    // pacing thread
 
     // Pacing thread from here on.
@@ -274,14 +304,29 @@ private:
     // Start-up hold (pacing thread).
     bool holdPending_ = true;        // a seeded grid waits for its first report
     bool holdActive_ = false;
+    HoldKind holdKind_ = HoldKind::Start;
+    int64_t holdEndedNs_ = 0;
     int64_t holdStartNs_ = 0;
     int64_t holdStartOffsetNs_ = 0;
     int64_t holdLockedOffsetNs_ = 0; // offset at the last frame of the hold that was locked
     bool holdPhaseValid_ = false;
     int64_t holdPhaseNs_ = 0;        // the median phase, unwrapped from frame to frame
     int64_t holdFirstPhaseNs_ = 0;
+    int64_t holdFirstExplainedNs_ = 0;
     int64_t holdFlatSinceNs_ = 0;
     int64_t holdFlatMinNs_ = 0, holdFlatMaxNs_ = 0;
+    // Wake lead (pacing thread).
+    std::vector<int64_t> leads_;     // ring of settings_.window
+    size_t leadNext_ = 0;
+    bool leadKnown_ = false;
+    int64_t leadMedianNs_ = 0;
+    bool leadOriginValid_ = false;
+    int64_t leadOriginNs_ = 0;       // the first median of the connection
+    int64_t leadCarryNs_ = 0;        // explained before this connection (or retry)
+    int64_t explainedNs_ = 0;        // the grid's move the leads explain since the seed
+    int64_t explainedAnchorNs_ = 0;  // explainedNs_ at the budget's anchor
+    bool leadStableValid_ = false;
+    int64_t leadStableNs_ = 0;       // the median lead when the last hold ended
     Stats stats_;
     bool statsErrorSeen_ = false;
 };

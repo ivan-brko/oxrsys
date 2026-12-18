@@ -3737,9 +3737,13 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::FrameTiming) &&
              size >= oxr::protocol::FRAME_TIMING_BASE_SIZE)
     {
-        // A longer, later version: the known prefix counts.
+        // A longer, later version: the known prefix counts. A version 1 report (24 bytes) has no wake lead.
         oxr::protocol::FrameTiming timing = {};
         std::memcpy(&timing, data, std::min(size, sizeof(timing)));
+        if (size < oxr::protocol::FRAME_TIMING_V2_SIZE)
+        {
+            timing.wakeLeadNs = 0;
+        }
         HandleFrameTiming(timing);
     }
 }
@@ -3755,6 +3759,10 @@ void StreamingServer::HandleFrameTiming(const oxr::protocol::FrameTiming& timing
     report.decodedBeforeWakeNs = timing.decodedBeforeWakeNs;
     report.displayPeriodNs = timing.displayPeriodNs;
     report.refreshes = timing.refreshes;
+    if (timing.version >= 2 && timing.wakeLeadNs != 0)
+    {
+        report.wakeLeadNs = timing.wakeLeadNs; // 0: not known
+    }
     phaseLock_->Push(report); // checks the bounds
 }
 

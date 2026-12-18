@@ -17,6 +17,7 @@ constexpr int64_t kMinPeriodNs = 2'000'000;   // 500 Hz
 constexpr int64_t kMaxPeriodNs = 100'000'000; // 10 Hz
 constexpr int64_t kMaxDecodedBeforeWakeNs = 1'000'000'000;
 constexpr size_t kMaxPending = 512;
+constexpr int64_t kMaxWakeLeadNs = 200'000'000;
 
 double Ms(int64_t ns) { return static_cast<double>(ns) / 1.0e6; }
 
@@ -72,6 +73,7 @@ Controller::Controller(Settings settings) : settings_(settings)
     settings_.minTargetNs = std::min(settings_.minTargetNs, settings_.maxTargetNs);
     targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
     phases_.reserve(settings_.window);
+    leads_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
     skipped_.assign(settings_.repeatWindow, 0);
     pending_.reserve(64);
@@ -93,6 +95,56 @@ void Controller::ResetGuard()
     locked_ = false;
     holdPending_ = true;
     holdActive_ = false;
+    holdEndedNs_ = 0;
+    ForgetLeads(false);
+    explainedNs_ = 0;
+    explainedAnchorNs_ = 0;
+}
+
+void Controller::ForgetLeads(bool carry)
+{
+    // A new connection or a retry: the leads count anew, but what they explained so far stays (carry), so that the
+    // adjusted offsets the guard compares go on without a jump. A seeded grid starts from nothing.
+    leadCarryNs_ = carry ? explainedNs_ : 0;
+    leadOriginValid_ = false;
+    leads_.clear();
+    leadNext_ = 0;
+    leadKnown_ = false;
+    leadStableValid_ = false;
+}
+
+void Controller::UpdateLead(int64_t periodNs)
+{
+    if (leads_.size() < settings_.minReports)
+    {
+        leadKnown_ = false;
+        return;
+    }
+    std::array<int64_t, 256> sorted = {};
+    const size_t count = std::min(leads_.size(), sorted.size());
+    std::copy(leads_.begin(), leads_.begin() + static_cast<std::ptrdiff_t>(count), sorted.begin());
+    std::nth_element(sorted.begin(), sorted.begin() + count / 2, sorted.begin() + count);
+    leadMedianNs_ = sorted[count / 2];
+    leadKnown_ = true;
+    if (!leadOriginValid_)
+    {
+        leadOriginValid_ = true;
+        leadOriginNs_ = leadMedianNs_;
+    }
+    // The wake came this much later than at the origin (a smaller lead): the grid has to move as much later.
+    const int64_t limitNs = static_cast<int64_t>(settings_.leadDiscountPeriods * static_cast<double>(periodNs));
+    explainedNs_ = std::clamp(leadCarryNs_ + leadOriginNs_ - leadMedianNs_, explainedAnchorNs_ - limitNs,
+                              explainedAnchorNs_ + limitNs);
+}
+
+void Controller::StartHold(HoldKind kind, int64_t frameNs)
+{
+    holdActive_ = true;
+    holdKind_ = kind;
+    holdStartNs_ = frameNs;
+    holdStartOffsetNs_ = offsetNs_;
+    holdLockedOffsetNs_ = offsetNs_;
+    holdPhaseValid_ = false;
 }
 
 bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
@@ -102,6 +154,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
         holdPhaseValid_ = true;
         holdPhaseNs_ = phaseNs;
         holdFirstPhaseNs_ = phaseNs;
+        holdFirstExplainedNs_ = explainedNs_;
         holdFlatSinceNs_ = frameNs;
         holdFlatMinNs_ = holdFlatMaxNs_ = phaseNs;
     }
@@ -116,8 +169,10 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             holdFlatMinNs_ = holdFlatMaxNs_ = holdPhaseNs_;
         }
         // The headset's wake moved further than any start-up ramp: or the reports move with the grid (a stamp near the
-        // target that looks locked while it slides). Reaching the target needs no move of this phase at all.
-        if (std::llabs(holdPhaseNs_ - holdFirstPhaseNs_) > settings_.holdAllowanceNs)
+        // target that looks locked while it slides). Reaching the target needs no move of this phase at all. What the
+        // wake lead explains does not count.
+        if (std::llabs(holdPhaseNs_ - holdFirstPhaseNs_ - (explainedNs_ - holdFirstExplainedNs_)) >
+            settings_.holdAllowanceNs)
         {
             GiveUp(GiveUpReason::NoLock, frameNs);
             return true;
@@ -125,13 +180,21 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
     }
     if (frameNs - holdFlatSinceNs_ >= settings_.holdFlatNs || frameNs - holdStartNs_ >= settings_.holdMaxNs)
     {
-        // The hold ends: the guard starts from here, with its budget and the no_lock reference where the grid is now.
+        // The hold ends: the guard starts from here, with the no_lock reference where the grid is now, and after the
+        // start-up hold its budget too (a hold for a changed wake lead keeps the budget's anchor).
         holdActive_ = false;
-        anchorNs_ = frameNs;
-        anchorOffsetNs_ = offsetNs_;
+        holdEndedNs_ = frameNs;
+        if (holdKind_ == HoldKind::Start)
+        {
+            anchorNs_ = frameNs;
+            anchorOffsetNs_ = offsetNs_ - explainedNs_;
+            explainedAnchorNs_ = explainedNs_;
+        }
         unlockedSinceValid_ = true;
-        unlockedSinceOffsetNs_ = offsetNs_;
+        unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         lockedSinceNs_ = 0;
+        leadStableValid_ = leadKnown_;
+        leadStableNs_ = leadMedianNs_;
     }
     return false;
 }
@@ -175,26 +238,37 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
             GiveUp(GiveUpReason::NoLock, frameNs);
             return true;
         }
-        return false;
+        if (holdKind_ == HoldKind::Start)
+        {
+            return false;
+        }
+        // A hold for a changed wake lead keeps the budget.
     }
+    // From here on the guard compares offsets less what the headset's wake lead explains (0 without leads).
+    const int64_t nextAdjustedNs = nextOffsetNs - explainedNs_;
     if (anchorNs_ == 0)
     {
         anchorNs_ = frameNs;
-        anchorOffsetNs_ = offsetNs_;
+        anchorOffsetNs_ = offsetNs_ - explainedNs_;
+        explainedAnchorNs_ = explainedNs_;
     }
     const double budget = settings_.budgetPeriods * static_cast<double>(periodNs) +
                           settings_.budgetPpm * 1e-6 * static_cast<double>(frameNs - anchorNs_);
-    if (static_cast<double>(std::llabs(nextOffsetNs - anchorOffsetNs_)) > budget)
+    if (static_cast<double>(std::llabs(nextAdjustedNs - anchorOffsetNs_)) > budget)
     {
         GiveUp(GiveUpReason::Budget, frameNs);
         return true;
+    }
+    if (holdActive_)
+    {
+        return false;
     }
     // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" do
     // not count (with the hysteresis of lockedNs/unlockedNs a held lock no longer flickers out of them).
     if (!unlockedSinceValid_)
     {
         unlockedSinceValid_ = true;
-        unlockedSinceOffsetNs_ = offsetNs_;
+        unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
     }
     if (locked)
     {
@@ -207,8 +281,8 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
                                                 std::pair{settings_.slideWindowNs, settings_.slideLimitNs}})
         {
             int64_t thenNs = 0;
-            if (frameNs - lockedSinceNs_ >= windowNs && OffsetAt(frameNs - windowNs, &thenNs) &&
-                std::llabs(nextOffsetNs - thenNs) > limitNs)
+            if (frameNs - lockedSinceNs_ >= windowNs && AdjustedOffsetAt(frameNs - windowNs, &thenNs) &&
+                std::llabs(nextAdjustedNs - thenNs) > limitNs)
             {
                 GiveUp(GiveUpReason::Slide, frameNs);
                 return true;
@@ -216,14 +290,14 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         }
         if (frameNs - lockedSinceNs_ >= settings_.fastSlideWindowNs)
         {
-            unlockedSinceOffsetNs_ = nextOffsetNs; // an established lock
+            unlockedSinceOffsetNs_ = nextAdjustedNs; // an established lock
         }
     }
     else
     {
         lockedSinceNs_ = 0;
     }
-    if (static_cast<double>(std::llabs(nextOffsetNs - unlockedSinceOffsetNs_)) >
+    if (static_cast<double>(std::llabs(nextAdjustedNs - unlockedSinceOffsetNs_)) >
         settings_.noLockPeriods * static_cast<double>(periodNs))
     {
         GiveUp(GiveUpReason::NoLock, frameNs);
@@ -248,6 +322,25 @@ void Controller::Push(const Report& report)
         return;
     }
     pending_.push_back(report);
+    if (report.wakeLeadNs < 0 || report.wakeLeadNs > kMaxWakeLeadNs)
+    {
+        pending_.back().wakeLeadNs = 0; // the report counts, its lead does not
+        ++pendingInvalidLeads_;
+    }
+}
+
+bool Controller::AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const
+{
+    for (size_t i = 0; i < historyCount_; ++i)
+    {
+        const HistoryEntry& entry = history_[(historyNext_ + kHistory - 1 - i) % kHistory];
+        if (entry.frameNs <= timeNs)
+        {
+            *adjustedNs = entry.offsetNs - entry.explainedNs;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Controller::OffsetAt(int64_t timeNs, int64_t* offsetNs) const
@@ -286,11 +379,19 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     {
         // The first report on a seeded grid: the start-up hold begins.
         holdPending_ = false;
-        holdActive_ = true;
-        holdStartNs_ = nowNs;
-        holdStartOffsetNs_ = offsetNs_;
-        holdLockedOffsetNs_ = offsetNs_;
-        holdPhaseValid_ = false;
+        StartHold(HoldKind::Start, nowNs);
+    }
+    if (report.wakeLeadNs > 0)
+    {
+        if (leads_.size() < settings_.window)
+        {
+            leads_.push_back(report.wakeLeadNs);
+        }
+        else
+        {
+            leads_[leadNext_] = report.wakeLeadNs;
+        }
+        leadNext_ = (leadNext_ + 1) % settings_.window;
     }
 
     const Phase phase = {report.decodedBeforeWakeNs + offsetNs, nowNs};
@@ -414,7 +515,7 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
 int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 {
     ++stats_.frames;
-    history_[historyNext_] = {frameNs, offsetNs_};
+    history_[historyNext_] = {frameNs, offsetNs_, explainedNs_};
     historyNext_ = (historyNext_ + 1) % kHistory;
     historyCount_ = std::min(historyCount_ + 1, kHistory);
 
@@ -433,18 +534,22 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         locked_ = false;
         worseSinceNs_ = 0;
         raiseOnTrial_ = false;
+        ForgetLeads(true);
     }
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         draining_.swap(pending_);
         stats_.invalid += pendingInvalid_;
         pendingInvalid_ = 0;
+        stats_.invalidLeads += pendingInvalidLeads_;
+        pendingInvalidLeads_ = 0;
     }
     for (const Report& report : draining_)
     {
         Use(report, frameNs, periodNs);
     }
     draining_.clear();
+    UpdateLead(periodNs);
 
     if (gaveUpUntilNs_ != 0)
     {
@@ -457,6 +562,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         gaveUpUntilNs_ = 0;
         phases_.clear();
         phaseNext_ = 0;
+        ForgetLeads(true);
         repeatCount_ = 0;
         std::fill(repeats_.begin(), repeats_.end(), 0);
         std::fill(skipped_.begin(), skipped_.end(), 0);
@@ -468,6 +574,10 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         phases_.clear();
         phaseNext_ = 0;
         newestArrivalNs_ = 0;
+        if (!leads_.empty())
+        {
+            ForgetLeads(true);
+        }
         state_ = mismatch ? State::PeriodMismatch : State::NoData;
         return 0;
     }
@@ -490,6 +600,21 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
+    if (!holdActive_ && leadKnown_)
+    {
+        // The headset changed its wake lead (Meta retunes Prd or CFL): hold the soft rules until the phase is flat
+        // again. Not again within leadHoldGap after a hold, so that a peer cannot keep them off.
+        if (!leadStableValid_)
+        {
+            leadStableValid_ = true;
+            leadStableNs_ = leadMedianNs_;
+        }
+        else if (std::llabs(leadMedianNs_ - leadStableNs_) > settings_.leadChangeNs &&
+                 frameNs - holdEndedNs_ >= settings_.leadHoldGapNs)
+        {
+            StartHold(HoldKind::Lead, frameNs);
+        }
+    }
     if (holdActive_)
     {
         // The median phase of the reports without the moves: errors are taken against offset + target.
@@ -551,6 +676,10 @@ Stats Controller::TakeStats()
     out.lastGiveUp = lastGiveUp_;
     out.retryAtNs = gaveUpUntilNs_;
     out.holding = holdActive_;
+    out.holdKind = holdKind_;
+    out.leadKnown = leadKnown_;
+    out.leadMs = Ms(leadMedianNs_);
+    out.explainedMs = Ms(explainedNs_);
     stats_ = {};
     statsErrorSeen_ = false;
     return out;
