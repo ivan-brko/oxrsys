@@ -45,11 +45,12 @@
 //
 // Wake lead (v3, FrameTiming version 2). A headset that reports its wake lead (display time - wake) says itself how much
 // later it wakes: the guard (budget, no_lock, slide) compares the grid's offsets less that change (the "explained"
-// part, the median of the leads against the first one of the connection). It is clamped to one period around its value
-// at the budget's anchor, so a peer that lies about it gains at most one period: the bound is then the hold's bound +
-// two periods + 200 ppm. A change of the lead by more than leadChange also starts a hold like the start-up hold (the
-// budget stays checked in it), at most once per leadHoldGap. Reports without a lead (version 1) explain nothing: the
-// guard is the one above.
+// part: the changes of the median lead, over 31 reports, from its first median of at least minReports leads on, summed
+// frame by frame modulo the period, so that a step of a whole period explains nothing). It is clamped to one period
+// around its value at the grid's first anchor (the end of the start-up hold; retries keep it), so a peer that lies about
+// it gains at most one period per grid: the bound is then the hold's bound + two periods + 200 ppm. A change of the lead by more than leadChange also starts a hold like the
+// start-up hold (the budget stays checked in it, and its end renews neither the anchor nor the no_lock reference), at
+// most once per leadHoldGap. Reports without a lead (version 1) explain nothing: the guard is the one above.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
@@ -146,7 +147,9 @@ struct Settings
     // Wake lead (see above).
     double leadDiscountPeriods = 1.0;        // the most the leads explain, around their value at the budget's anchor
     int64_t leadChangeNs = 1'000'000;        // a change of the median lead by more than this starts a hold
-    int64_t leadHoldGapNs = 10'000'000'000;  // between the end of a hold and a hold for the lead
+    // Between the end of a hold and a hold for the lead: longer than the slide window + its 2 s (review SF2), so that a
+    // peer that flips its lead cannot keep the slide windows from ever filling.
+    int64_t leadHoldGapNs = 15'000'000'000;
 };
 
 struct Report
@@ -349,7 +352,7 @@ private:
     bool leadOriginValid_ = false;
     int64_t leadPreviousNs_ = 0;     // the median lead at the previous update
     int64_t explainedNs_ = 0;        // the grid's move the leads explain since the seed
-    int64_t explainedAnchorNs_ = 0;  // explainedNs_ at the budget's anchor
+    int64_t explainedAnchorNs_ = 0;  // explainedNs_ at the grid's first anchor
     bool leadStableValid_ = false;
     int64_t leadStableNs_ = 0;       // the median lead when the last hold ended
     Stats stats_;

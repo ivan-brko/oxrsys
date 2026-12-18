@@ -189,8 +189,10 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
     }
     if (frameNs - holdFlatSinceNs_ >= settings_.holdFlatNs || frameNs - holdStartNs_ >= settings_.holdMaxNs)
     {
-        // The hold ends: the guard starts from here, with the no_lock reference where the grid is now, and after the
-        // start-up hold its budget too (a hold for a changed wake lead keeps the budget's anchor).
+        // The hold ends. After the start-up hold the guard starts from here: its budget and the no_lock reference where
+        // the grid is now. A hold for a changed wake lead keeps both (review SF2): what the lead explains is already
+        // taken off the offsets the guard compares, so the reference stays valid, and a peer that flips its lead
+        // cannot renew it.
         holdActive_ = false;
         holdEndedNs_ = frameNs;
         if (holdKind_ == HoldKind::Start)
@@ -198,9 +200,9 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             anchorNs_ = frameNs;
             anchorOffsetNs_ = offsetNs_ - explainedNs_;
             explainedAnchorNs_ = explainedNs_;
+            unlockedSinceValid_ = true;
+            unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         }
-        unlockedSinceValid_ = true;
-        unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
         leadStableValid_ = leadKnown_;
@@ -259,9 +261,11 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     const int64_t nextAdjustedNs = nextOffsetNs - explainedNs_;
     if (anchorNs_ == 0)
     {
+        // A retry's new anchor. What the leads may explain stays within one period of where it was at the grid's
+        // first anchor (the end of its start-up hold), not of this one (review of v3, SF2): a peer that lies about its
+        // lead gains that period once per grid, not once per retry.
         anchorNs_ = frameNs;
         anchorOffsetNs_ = offsetNs_ - explainedNs_;
-        explainedAnchorNs_ = explainedNs_;
     }
     const double budget = settings_.budgetPeriods * static_cast<double>(periodNs) +
                           settings_.budgetPpm * 1e-6 * static_cast<double>(frameNs - anchorNs_);

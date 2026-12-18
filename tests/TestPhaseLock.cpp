@@ -1474,6 +1474,52 @@ TEST_CASE("Phase lock takes lead changes modulo the period", "[phase-lock]")
     }
 }
 
+// Review of v3, SF2: a peer that flips its lead gets a lead hold at most once per 15 s (longer than the slide window
+// and its 2 s), and the end of a lead hold renews neither the budget's anchor nor the no_lock reference.
+TEST_CASE("Phase lock: lead holds are rare and renew nothing", "[phase-lock]")
+{
+    Controller controller;
+    int64_t t = 1'000'000'000;
+    std::deque<std::pair<int64_t, int64_t>> frames;
+    int holds = 0;
+    bool wasHold = false;
+    int64_t holdEnd = 0, minGap = INT64_MAX;
+    for (int i = 0; i < 90 * 180; ++i)
+    {
+        const int64_t lead = (i / 90) % 2 == 0 ? 27'000'000 : 24'000'000; // flips every second
+        if (frames.size() >= 4)
+        {
+            const auto [frameNs, offsetNs] = frames[frames.size() - 4];
+            Report report{frameNs + 2'000'000, Wrap(5'000'000 - offsetNs, kPeriod), kPeriod};
+            report.wakeLeadNs = lead;
+            controller.Push(report);
+        }
+        frames.push_back({t, controller.OffsetNs()});
+        if (frames.size() > 8)
+        {
+            frames.pop_front();
+        }
+        t += kPeriod + controller.OnFrame(t, kPeriod);
+        const bool hold = controller.InHold();
+        if (hold && !wasHold)
+        {
+            ++holds;
+            if (holdEnd != 0)
+            {
+                minGap = std::min(minGap, t - holdEnd);
+            }
+        }
+        if (!hold && wasHold)
+        {
+            holdEnd = t;
+        }
+        wasHold = hold;
+    }
+    INFO("holds " << holds << " shortest gap " << minGap);
+    CHECK(holds >= 2);
+    CHECK(minGap >= Settings{}.leadHoldGapNs);
+}
+
 // Not run by default: the figures of phase lock v3 (start-up ramp, Mac pipeline tail, long drift), before and after.
 TEST_CASE("Phase lock v3 figures", "[.][phase-lock-v3-report]")
 {
