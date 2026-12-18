@@ -1433,6 +1433,47 @@ TEST_CASE("Phase lock's start-up hold tracks the new connection's phase", "[phas
     }
 }
 
+// Review of v3, SF3: the lead changes by a whole period (the runtime aims at another refresh) while the wake stays: the
+// change explains nothing, and the lock stays as it is.
+TEST_CASE("Phase lock takes lead changes modulo the period", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int sign : {1, -1})
+        {
+            Controller controller;
+            int64_t t = 1'000'000'000;
+            std::deque<std::pair<int64_t, int64_t>> frames;
+            int64_t lead = 20'000'000;
+            for (int i = 0; i < static_cast<int>(120e9 / static_cast<double>(periodNs)); ++i)
+            {
+                if (static_cast<double>(t - 1'000'000'000) / 1e9 >= 40.0)
+                {
+                    lead = 20'000'000 + sign * periodNs;
+                }
+                if (frames.size() >= 4)
+                {
+                    const auto [frameNs, offsetNs] = frames[frames.size() - 4];
+                    Report report{frameNs + 2'000'000, Wrap(5'000'000 - offsetNs, periodNs), periodNs};
+                    report.wakeLeadNs = lead;
+                    controller.Push(report);
+                }
+                frames.push_back({t, controller.OffsetNs()});
+                if (frames.size() > 8)
+                {
+                    frames.pop_front();
+                }
+                t += periodNs + controller.OnFrame(t, periodNs);
+            }
+            const auto stats = controller.TakeStats();
+            INFO("period " << periodNs << " sign " << sign << " explained " << stats.explainedMs);
+            CHECK(std::fabs(stats.explainedMs) < 0.5);
+            CHECK(controller.GiveUps() == 0);
+            CHECK(controller.CurrentState() == State::Locked);
+        }
+    }
+}
+
 // Not run by default: the figures of phase lock v3 (start-up ramp, Mac pipeline tail, long drift), before and after.
 TEST_CASE("Phase lock v3 figures", "[.][phase-lock-v3-report]")
 {

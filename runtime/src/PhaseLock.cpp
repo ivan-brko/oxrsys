@@ -106,7 +106,10 @@ void Controller::ForgetLeads(bool carry)
 {
     // A new connection or a retry: the leads count anew, but what they explained so far stays (carry), so that the
     // adjusted offsets the guard compares go on without a jump. A seeded grid starts from nothing.
-    leadCarryNs_ = carry ? explainedNs_ : 0;
+    if (!carry)
+    {
+        explainedNs_ = 0;
+    }
     leadOriginValid_ = false;
     leads_.clear();
     leadNext_ = 0;
@@ -129,13 +132,18 @@ void Controller::UpdateLead(int64_t periodNs)
     leadKnown_ = true;
     if (!leadOriginValid_)
     {
+        // The first median of the connection (or retry), of at least minReports leads: nothing explained yet.
         leadOriginValid_ = true;
-        leadOriginNs_ = leadMedianNs_;
+        leadPreviousNs_ = leadMedianNs_;
     }
-    // The wake came this much later than at the origin (a smaller lead): the grid has to move as much later.
+    // The wake came this much later than at the previous frame (a smaller lead): the grid has to move as much later.
+    // Taken modulo the period, frame by frame (review SF3): a lead that changes by a whole period (the runtime aims at
+    // another refresh) leaves the wake's phase where it was, and a jump of more than half a period is followed the
+    // short way by the lock, as the error is wrapped; a slow ramp adds up across frames as it is followed.
     const int64_t limitNs = static_cast<int64_t>(settings_.leadDiscountPeriods * static_cast<double>(periodNs));
-    explainedNs_ = std::clamp(leadCarryNs_ + leadOriginNs_ - leadMedianNs_, explainedAnchorNs_ - limitNs,
-                              explainedAnchorNs_ + limitNs);
+    explainedNs_ = std::clamp(explainedNs_ + Wrap(leadPreviousNs_ - leadMedianNs_, periodNs),
+                              explainedAnchorNs_ - limitNs, explainedAnchorNs_ + limitNs);
+    leadPreviousNs_ = leadMedianNs_;
 }
 
 void Controller::StartHold(HoldKind kind, int64_t frameNs)

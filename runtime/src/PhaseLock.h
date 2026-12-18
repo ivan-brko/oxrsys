@@ -347,8 +347,7 @@ private:
     bool leadKnown_ = false;
     int64_t leadMedianNs_ = 0;
     bool leadOriginValid_ = false;
-    int64_t leadOriginNs_ = 0;       // the first median of the connection
-    int64_t leadCarryNs_ = 0;        // explained before this connection (or retry)
+    int64_t leadPreviousNs_ = 0;     // the median lead at the previous update
     int64_t explainedNs_ = 0;        // the grid's move the leads explain since the seed
     int64_t explainedAnchorNs_ = 0;  // explainedNs_ at the budget's anchor
     bool leadStableValid_ = false;
