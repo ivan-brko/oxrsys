@@ -7,7 +7,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
-export PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE=1 LAB_DISPLAY_RATE_HZ=90 # the 120 Hz builds below say so themselves
 
 echo "== Contracts unchanged"
 (cd "$REPO_DIR/common/lab" && shasum -a 256 -c headers.sha256)
@@ -38,6 +38,12 @@ FAKE_HEADSET="$OUT/records/fake_headset" FAKE_NORMAL="$OUT/normal/fake_headset" 
 echo "== The display rate of the normal client and of both lab clients"
 FAKE_HEADSET=- FAKE_NORMAL="$OUT/normal/fake_headset" FAKE_PLAIN="$OUT/records/fake_headset" \
   FAKE_MOTION="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_rates.py"
+
+echo "== Lab builds for 120 Hz (LAB_DISPLAY_RATE_HZ=120), with 3 tracking samples per refresh as the packages"
+LAB_DISPLAY_RATE_HZ=120 TRACKING_SAMPLES=3 "$LAB_DIR/tests/build-host.sh" "$OUT/plain120" -DOXRSYS_LAB=1
+LAB_DISPLAY_RATE_HZ=120 TRACKING_SAMPLES=3 "$LAB_DIR/tests/build-host.sh" "$OUT/motion120" -DOXRSYS_LAB=1 -DOXRSYS_LAB_MOTION=1
+FAKE_HEADSET="$OUT/plain120/fake_headset" FAKE_PLAIN120="$OUT/plain120/fake_headset" \
+  FAKE_MOTION120="$OUT/motion120/fake_headset" FAKE_PLAIN90="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_rate120.py"
 
 echo "== What CMake accepts, and what is in the libraries"
 "$LAB_DIR/test-build.sh"
