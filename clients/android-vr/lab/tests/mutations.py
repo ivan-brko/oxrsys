@@ -472,7 +472,7 @@ FAULTS = [
      "surface.Surface.test_a_picture_that_comes_late_is_shown_by_the_next_composition", "XrApp.cpp",
      "presentedVideoFrame_.localAcquireTimeNs = choice.released ? choice.picture.release_ns : 0;",
      "presentedVideoFrame_.localAcquireTimeNs = choice.released ? choice.picture.release_ns : nowNs;"),
-    ("surface: latch lead 7 ms, not the fake's 4", "surface.Surface.test_a_picture_that_comes_late_is_shown_by_the_next_composition",
+    ("surface: latch lead 7 ms, not the fake's 4", "parts",
      "LabSurface.h", "constexpr int64_t kSurfaceLatchLeadNs = 4'000'000;", "constexpr int64_t kSurfaceLatchLeadNs = 7'000'000;"),
     ("surface: delay learned from poses before the codec", "parts", "LabSurface.cpp",
      "std::max(pose->received_ns, producerSinceNs_)", "pose->received_ns"),

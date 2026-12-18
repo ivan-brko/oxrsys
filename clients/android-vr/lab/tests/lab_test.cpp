@@ -680,6 +680,19 @@ static void TestSurface()
     choice = latch.Expect(130 * kMs, 113 * kMs);
     CHECK(choice.found && choice.picture.pts_us == 22); // 21 is retired, as 22 behind it is due
 
+    // The lead of the composition is the estimate 4 ms (literal here: the fake compositor of the whole-client tests has
+    // its own 4 ms, so there only a picture that comes within those few ms would show another lead): a picture in the
+    // queue 5 ms before the display time is taken, one that comes 3 ms before is not.
+    {
+        SurfaceLatch lead;
+        lead.Start(kXrMinusSteady, true);
+        CHECK(Release(lead, 50, 95 * kMs));
+        CHECK(lead.Expect(100 * kMs, 95 * kMs).found);
+        lead.Start(kXrMinusSteady, true);
+        CHECK(Release(lead, 51, 97 * kMs));
+        CHECK(!lead.Expect(100 * kMs, 97 * kMs).found);
+    }
+
     // An announced picture is expected after the learned delay from its pose to its release.
     latch.Start(kXrMinusSteady, true);
     Announce(latch, 30, 100 * kMs, 100 * kMs);
