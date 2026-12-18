@@ -4761,9 +4761,28 @@ void XrApp::RunFrame()
         LOGE("xrWaitFrame failed: %d", waitResult);
         return;
     }
-    // How far ahead of its display time the runtime woke us, for FrameTiming v2. The Quest's XrTime counts
-    // CLOCK_MONOTONIC, as steady_clock does; a runtime on another clock gives a lead outside 1-200 ms, and no lead is sent.
-    frameWakeLeadNs_ = frameState.predictedDisplayTime - frameWakeNs_;
+    // How far ahead of its display time the runtime woke us, for FrameTiming v2. Lab builds measure XrTime against
+    // steady_clock once (XR_KHR_convert_timespec_time, as for the ClockOffset events). Otherwise, and if that fails, the
+    // Quest's XrTime is taken to count CLOCK_MONOTONIC as steady_clock does; a runtime on another clock gives a lead
+    // outside 1-200 ms, and no lead is sent.
+    int64_t xrMinusSteadyNs = 0;
+#if OXRSYS_LAB
+    if (!xrMinusSteadyKnown_ && xrConvertTimespecTimeToTimeKHR_ != nullptr)
+    {
+        timespec monotonic = {};
+        clock_gettime(CLOCK_MONOTONIC, &monotonic);
+        const int64_t steadyNs = SteadyClockNowNs();
+        XrTime xrTime = 0;
+        if (XR_SUCCEEDED(xrConvertTimespecTimeToTimeKHR_(instance_, &monotonic, &xrTime)))
+        {
+            xrMinusSteadyNs_ = xrTime - steadyNs;
+            xrMinusSteadyKnown_ = true;
+            LOGI("XrTime minus steady_clock: %lld ns", static_cast<long long>(xrMinusSteadyNs_));
+        }
+    }
+    xrMinusSteadyNs = xrMinusSteadyNs_;
+#endif
+    frameWakeLeadNs_ = frameState.predictedDisplayTime - (frameWakeNs_ + xrMinusSteadyNs);
 
     if (frameState.predictedDisplayPeriod > 0)
     {
@@ -5358,6 +5377,13 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                                 if (frameWakeLeadNs_ >= 1000000 && frameWakeLeadNs_ <= 200000000)
                                 {
                                     pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(frameWakeLeadNs_);
+                                }
+                                else if (!frameWakeLeadWarned_)
+                                {
+                                    frameWakeLeadWarned_ = true;
+                                    LOGW("Wake lead %lld ns is outside 1-200 ms: FrameTiming goes without it (XrTime on "
+                                         "another clock?)",
+                                         static_cast<long long>(frameWakeLeadNs_));
                                 }
                                 frameTimingPending_ = true;
                             }

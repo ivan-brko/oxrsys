@@ -18,8 +18,9 @@ class Timing(client.ClientTest):
         self.assertGreater(len(timing), 2500)
         self.assertEqual([t[SEQUENCE] for t in timing], list(range(len(timing))))
         self.assertEqual({(t[SIZE], t[VERSION], t[PERIOD_NS]) for t in timing}, {(32, 2, client.PERIOD)})
-        # The fake's XrTime counts from 9000 s, not on CLOCK_MONOTONIC: no lead that makes sense, none sent.
+        # The fake's XrTime counts refreshes from 9000 s: no lead that makes sense, none sent, and one warning.
         self.assertEqual({t[WAKE_LEAD_NS] for t in timing}, {0})
+        self.assertEqual(out.log.count("FrameTiming goes without it"), 1)
 
         intervals = out.records["intervals"]
         frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
@@ -92,6 +93,9 @@ class Timing(client.ClientTest):
             self.assertLessEqual(report[WAKE_LEAD_NS], fake_lead)
             self.assertLess(fake_lead - report[WAKE_LEAD_NS], 2_000_000)
             self.assertGreater(report[WAKE_LEAD_NS], 28_000_000)
+        # The fake's XrTime is CLOCK_MONOTONIC + 0.78 s: the lab build measured that and did not assume one epoch.
+        self.assertIn("XrTime minus steady_clock", out.log)
+        self.assertNotIn("FrameTiming goes without it", out.log)
 
     def test_no_wake_lead_out_of_its_range(self):
         # Under 1 ms or over 200 ms is no lead of a runtime on the same clock: 0, not known.
@@ -129,16 +133,38 @@ class Timing(client.ClientTest):
         self.assertEqual({t[PERIOD_NS] for t in timing}, {client.PERIOD})
         reported = {t[PRESENTATION_NS] for t in timing}
         self.assertFalse(reported & {v["presentation_time_us"] * 1000 for v in shown_at_72})
+        # Refreshes count from the picture before, reported or not: the first report too.
+        firsts = [i for i, v in enumerate(intervals) if v["acquire_ns"] != 0 and v["end_result"] == 0]
+        place = {intervals[i]["presentation_time_us"] * 1000: n for n, i in enumerate(firsts)}
+        self.assertGreater(place[timing[0][PRESENTATION_NS]], 0)
+        for report in timing:
+            n = place[report[PRESENTATION_NS]]
+            self.assertEqual(report[REFRESHES], firsts[n] - firsts[n - 1], n)
+
+    def test_reports_when_the_display_never_has_the_rate(self):
+        # The display ignores the request and stays at 72 Hz: after the wait for the switch (2 s in lab builds) the
+        # reports come, with the period that the display really has.
+        out = self.client(client.order_text(), refreshes=600, rates=1, rate_after_ms=600_000, real_time=1)
+        self.assertIn("asks for 90 Hz, the display has 72 Hz", out.log)
+        self.assertIn("not reached", out.log)
+        timing = out.timing
+        self.assertGreater(len(timing), 200)
+        self.assertEqual([t[SEQUENCE] for t in timing], list(range(len(timing))))
+        self.assertEqual({t[PERIOD_NS] for t in timing}, {13_888_889})
 
     def test_the_normal_build_reports_too(self):
         client.PROGRAM = os.environ["FAKE_NORMAL"]
         try:
-            out = self.client(None, refreshes=600)
+            # XrTime 0.78 s ahead of CLOCK_MONOTONIC: the normal build assumes one epoch and so finds no lead that
+            # makes sense; it sends none and warns once.
+            out = self.client(None, refreshes=600, xr_lead_us=30_000)
         finally:
             client.PROGRAM = os.environ["FAKE_HEADSET"]
+        self.assertEqual(out.log.count("FrameTiming goes without it"), 1)
         self.assertGreater(len(out.timing), 400)
         self.assertEqual([t[SEQUENCE] for t in out.timing], list(range(len(out.timing))))
         self.assertEqual({(t[SIZE], t[VERSION]) for t in out.timing}, {(32, 2)})
+        self.assertEqual({t[WAKE_LEAD_NS] for t in out.timing}, {0})
         self.assertTrue(all(t[BEFORE_WAKE_NS] > -1_000_000_000 for t in out.timing))
         self.assertEqual({t[REFRESHES] for t in out.timing[1:]}, {1})
 

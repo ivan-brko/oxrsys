@@ -347,13 +347,26 @@ FAULTS = [
     ("wake lead out of its range sent", "timing.Timing.test_no_wake_lead_out_of_its_range", "XrApp.cpp",
      "frameWakeLeadNs_ >= 1000000 && frameWakeLeadNs_ <= 200000000", "true"),
     ("wake lead of the wrong clock", "timing.Timing.test_the_wake_lead", "XrApp.cpp",
-     "frameWakeLeadNs_ = frameState.predictedDisplayTime - frameWakeNs_;",
-     "frameWakeLeadNs_ = frameState.predictedDisplayTime - frameWakeNs_ - frameState.predictedDisplayPeriod;"),
+     "frameWakeLeadNs_ = frameState.predictedDisplayTime - (frameWakeNs_ + xrMinusSteadyNs);",
+     "frameWakeLeadNs_ = frameState.predictedDisplayTime - (frameWakeNs_ + xrMinusSteadyNs) - frameState.predictedDisplayPeriod;"),
     # FrameTiming only once the display has the rate asked for
     ("reports while the display switches", "timing.Timing.test_no_report_while_the_display_switches", "XrApp.cpp",
      "frameWakeNs_ > 0 && rateKnown)", "frameWakeNs_ > 0 && predictedDisplayPeriodNs_ > 0)"),
     ("reports while the display switches to 120 Hz", "rate120.Rate120.test_frame_timing_and_records_at_120_hz",
      "XrApp.cpp", "frameWakeNs_ > 0 && rateKnown)", "frameWakeNs_ > 0 && predictedDisplayPeriodNs_ > 0)"),
+    # Review of 7bff812
+    ("refreshes counted from the last reported picture", "timing.Timing.test_no_report_while_the_display_switches",
+     "XrApp.cpp", "                                frameTimingPending_ = true;\n                            }\n                        }\n"
+     "                        refreshesSinceNewPicture_ = 0;\n",
+     "                                frameTimingPending_ = true;\n                                refreshesSinceNewPicture_ = 0;\n"
+     "                            }\n                        }\n"),
+    ("no report while the display never has the rate", "timing.Timing.test_reports_when_the_display_never_has_the_rate",
+     "XrApp.cpp", "std::chrono::steady_clock::now() - refreshRequestTime_).count());\n                        if",
+     "std::chrono::steady_clock::now() - refreshRequestTime_).count(), INT64_MAX);\n                        if"),
+    ("lab lead assumes one epoch", "timing.Timing.test_the_wake_lead", "XrApp.cpp",
+     "    xrMinusSteadyNs = xrMinusSteadyNs_;\n", "    (void)xrMinusSteadyNs_;\n"),
+    ("wake lead warning every frame", "timing.Timing.test_one_report_per_new_picture_matches_the_records", "XrApp.cpp",
+     "                                    frameWakeLeadWarned_ = true;\n", ""),
 ]
 
 

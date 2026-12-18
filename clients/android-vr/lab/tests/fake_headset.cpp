@@ -119,8 +119,9 @@ struct Options
     long answer_keyframes = 0;  // 1: the Mac answers keyframe requests, unless it sent one in the last 200 ms
     long start_mid_gop = 0;     // 1: a new video connection does not start with a keyframe
     long hz = 90;               // the rate that the fake Mac announces and draws at, and the display's without `rates`
-    long xr_lead_us = 0;        // XrTime on steady_clock, as a Quest's on CLOCK_MONOTONIC: xrWaitFrame returns so long
-                                // before the predicted display time. 0: XrTime counts from kXrBase, unrelated to it
+    long xr_lead_us = 0;        // XrTime runs with the clock, as xrConvertTimespecTimeToTimeKHR has it (CLOCK_MONOTONIC
+                                // + kXrMinusMonotonic): xrWaitFrame returns so long before the predicted display time.
+                                // 0: XrTime counts refreshes from kXrBase
     long mac_reads_v1 = 0;      // 1: the fake Mac reads FrameTiming as a Mac of version 1 does, the first 24 bytes
 } options;
 
@@ -338,6 +339,7 @@ extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
 // --- The Mac's end of the connections -------------------------------------------------------------------------------
 
 static std::vector<uint8_t> trackingBytes;
+static std::vector<uint8_t> controlBytes; // what the fake Mac has of the client's control records
 static std::map<int, int> macSockets; // port -> our end
 static bool streamStarts = false;     // as the Mac, a new video connection starts with a keyframe
 
@@ -380,6 +382,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
     close(pair[0]);
     macSockets[port] = pair[1];
     if (port == protocol::TRACKING_PORT) trackingBytes.clear();
+    if (port == protocol::CONTROL_PORT) controlBytes.clear(); // a new connection, even on a reused descriptor
     if (port == protocol::VIDEO_PORT) streamStarts = options.start_mid_gop == 0;
     if (port == protocol::CONTROL_PORT)
     {
@@ -531,13 +534,7 @@ static void ReadControl()
     {
         return;
     }
-    static std::vector<uint8_t> bytes;
-    static int lastSocket = -1;
-    if (found->second != lastSocket)
-    {
-        bytes.clear();
-        lastSocket = found->second;
-    }
+    std::vector<uint8_t>& bytes = controlBytes;
     uint8_t buffer[65536];
     ssize_t got;
     while ((got = recv(found->second, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0)
@@ -1109,6 +1106,15 @@ static XrResult ConvertTime(XrInstance, const struct timespec* time, XrTime* xrT
               (options.offset_jump_at != 0 && refresh >= options.offset_jump_at ? 5000000 : 0);
     return XR_SUCCESS;
 }
+// Now in XrTime, as ConvertTime gives it.
+static int64_t XrNow()
+{
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    XrTime xrTime;
+    ConvertTime(XR_NULL_HANDLE, &now, &xrTime);
+    return xrTime;
+}
 static float displayRate = 72, requestedRate = 72;
 static long rateChangeAt = 0;
 static int64_t rateChangeNs = 0;
@@ -1277,8 +1283,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (options.boot_follows) bootJumpNs += periodNs;
     if (options.xr_lead_us != 0)
     {
-        displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch()).count() + options.xr_lead_us * 1000;
+        displayTime = XrNow() + options.xr_lead_us * 1000;
     }
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
@@ -1287,9 +1292,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (options.xr_lead_us != 0)
     {
         // The client's wake-up comes a little after this.
-        const int64_t returnNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch()).count();
-        fprintf(waitFile, "%" PRId64 ",%" PRId64 "\n", (int64_t)state->predictedDisplayTime, returnNs);
+        fprintf(waitFile, "%" PRId64 ",%" PRId64 "\n", (int64_t)state->predictedDisplayTime, XrNow());
     }
     return XR_SUCCESS;
 }

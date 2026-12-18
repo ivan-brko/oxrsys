@@ -96,12 +96,13 @@ class Rate120(client.ClientTest):
                 self.assertEqual(s["id"], s["sample_ns"] + lead)
                 self.assertLess(s["id"], r[0]["id"] + PERIOD)
                 offsets[k].append(s["sample_ns"] - r[0]["sample_ns"])
-        # A third and two thirds of the 120 Hz refresh: 2.78 and 5.56 ms, not 90 Hz's 3.70 and 7.41 ms.
+        # A third and two thirds of the 120 Hz refresh: 2.78 and 5.56 ms, not 90 Hz's 3.70 and 7.41 ms. macOS wakes
+        # timed waits late, often over 1 ms on a busy Mac and by different amounts for the two waits, so the medians
+        # say little; the earliest of over a thousand wake-ups is the due time: none before it, and one close to it.
         for k, want in ((1, PERIOD / 3), (2, 2 * PERIOD / 3)):
             self.assertGreater(min(offsets[k]), want - 100_000, k)
+            self.assertLess(min(offsets[k]), want + 450_000, k)
             self.assertLess(statistics.median(offsets[k]), want + PERIOD / 3, k)
-            self.assertLess(statistics.median(offsets[k]), k * 11_111_111 / 3 - 100_000, k)
-        self.assertLess(statistics.median(offsets[1]), statistics.median(offsets[2]))
 
 
 if __name__ == "__main__":
