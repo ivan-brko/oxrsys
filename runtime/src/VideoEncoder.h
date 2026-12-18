@@ -218,6 +218,7 @@ public:
     double StallWatchdogBaselineMs() const;
     void CapStallWatchdogBaseline(double ceilingMs);
     bool RealTimeUnset() const { return realTimeUnset_; }
+    bool Nv12Input() const { return nv12Input_; } // encoder_input = "nv12" in use (after Initialize)
     // Unique per VideoEncoder object in this process, never 0.
     uint64_t Generation() const { return generation_; }
 
@@ -227,7 +228,8 @@ private:
     struct BufferSlot
     {
         void* pixelBuffer = nullptr;      // CVPixelBufferRef
-        void* metalTexture = nullptr;     // CVMetalTextureRef
+        void* metalTexture = nullptr;     // CVMetalTextureRef: BGRA, or plane 0 (Y) with encoder_input = "nv12"
+        void* chromaTexture = nullptr;    // CVMetalTextureRef: plane 1 (CbCr) with encoder_input = "nv12", else null
         void* tmpLeftTexture = nullptr;   // id<MTLTexture>
         void* tmpRightTexture = nullptr;  // id<MTLTexture>
         void* foveatedScratchTexture = nullptr; // id<MTLTexture>
@@ -287,6 +289,7 @@ private:
         void* scaler = nullptr;           // MPSImageBilinearScale*
         void* copyPipeline = nullptr;      // id<MTLComputePipelineState>
         void* copySampler = nullptr;       // id<MTLSamplerState>
+        void* nv12CopyPipeline = nullptr;  // id<MTLComputePipelineState>, encoder_input = "nv12" only
         void* foveationPipeline = nullptr; // id<MTLComputePipelineState>
         void* foveationSampler = nullptr;  // id<MTLSamplerState>
         void* alphaPackPipeline = nullptr; // id<MTLComputePipelineState>
@@ -310,6 +313,7 @@ private:
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
     bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
+    bool nv12Input_ = false;     // encoder_input = "nv12" granted (VideoInputFormat.h), decided in Initialize
     // InitializeFrom: the config to use instead of the live one. sessionConfig_: the one Initialize used.
     std::optional<ConfigValues> pinnedConfig_;
     ConfigValues sessionConfig_ = {};
