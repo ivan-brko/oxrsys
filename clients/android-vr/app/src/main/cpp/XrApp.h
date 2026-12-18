@@ -488,6 +488,7 @@ private:
     int64_t lastFrameAcquireTimeNs_ = 0;
     // Phase lock of the Mac's frames (FrameTiming): frame thread only.
     int64_t frameWakeNs_ = 0;                 // return of this refresh's xrWaitFrame
+    int64_t frameWakeLeadNs_ = 0;             // its predictedDisplayTime minus frameWakeNs_ (XrTime is CLOCK_MONOTONIC)
     uint32_t refreshesSinceNewPicture_ = 0;   // drawn refreshes since the last new picture, this one included
     uint32_t frameTimingSequence_ = 0;        // per connection
     bool frameTimingPending_ = false;

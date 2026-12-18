@@ -6,7 +6,7 @@
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
 // Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
 // calls.csv (when it made the calls that the records have time stamps for), timing.csv (the FrameTiming reports for
-// the Mac's phase lock).
+// the Mac's phase lock), waits.csv (with xr_lead_us: predicted display time and return of each xrWaitFrame).
 
 #include <Protocol.h>
 #include <android/hardware_buffer.h>
@@ -119,6 +119,9 @@ struct Options
     long answer_keyframes = 0;  // 1: the Mac answers keyframe requests, unless it sent one in the last 200 ms
     long start_mid_gop = 0;     // 1: a new video connection does not start with a keyframe
     long hz = 90;               // the rate that the fake Mac announces and draws at, and the display's without `rates`
+    long xr_lead_us = 0;        // XrTime on steady_clock, as a Quest's on CLOCK_MONOTONIC: xrWaitFrame returns so long
+                                // before the predicted display time. 0: XrTime counts from kXrBase, unrelated to it
+    long mac_reads_v1 = 0;      // 1: the fake Mac reads FrameTiming as a Mac of version 1 does, the first 24 bytes
 } options;
 
 static std::string folder;
@@ -127,6 +130,7 @@ static FILE* packetFile;
 static FILE* endFile;
 static FILE* callFile;
 static FILE* timingFile;
+static FILE* waitFile;
 static std::mutex logMutex;
 
 static void Log(const char* format, ...)
@@ -146,6 +150,7 @@ static void FlushFiles()
     fflush(endFile);
     fflush(callFile);
     fflush(timingFile);
+    fflush(waitFile);
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
@@ -558,11 +563,13 @@ static void ReadControl()
         if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= protocol::FRAME_TIMING_BASE_SIZE &&
             payload[0] == static_cast<uint8_t>(protocol::ControlType::FrameTiming))
         {
-            protocol::FrameTiming timing;
-            memcpy(&timing, payload, sizeof(timing));
-            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u\n", timing.sequence, timing.refreshes,
+            // As the Mac: the known prefix of a longer report counts, and a shorter one leaves the rest zero.
+            protocol::FrameTiming timing = {};
+            const size_t known = options.mac_reads_v1 ? protocol::FRAME_TIMING_BASE_SIZE : sizeof(timing);
+            memcpy(&timing, payload, std::min<size_t>(header.payloadSize, known));
+            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u,%d\n", timing.sequence, timing.refreshes,
                     timing.displayPeriodNs, timing.presentationTimeNs, timing.decodedBeforeWakeNs, header.payloadSize,
-                    timing.version);
+                    timing.version, timing.wakeLeadNs);
         }
         if (options.answer_keyframes && header.type == protocol::TcpRecordType::Control &&
             header.payloadSize >= sizeof(protocol::RequestKeyframe) &&
@@ -1268,10 +1275,22 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     }
     displayTime += periodNs;
     if (options.boot_follows) bootJumpNs += periodNs;
+    if (options.xr_lead_us != 0)
+    {
+        displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count() + options.xr_lead_us * 1000;
+    }
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
     state->shouldRender = IsDrawn(refresh) ? XR_TRUE : XR_FALSE;
     viewsLocated = spacesLocated = jointsLocated = 0;
+    if (options.xr_lead_us != 0)
+    {
+        // The client's wake-up comes a little after this.
+        const int64_t returnNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count();
+        fprintf(waitFile, "%" PRId64 ",%" PRId64 "\n", (int64_t)state->predictedDisplayTime, returnNs);
+    }
     return XR_SUCCESS;
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
@@ -1395,7 +1414,8 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz)};
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
+        OPTION(xr_lead_us), OPTION(mac_reads_v1)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
@@ -1406,6 +1426,7 @@ int main(int count, char** arguments)
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
     timingFile = fopen((folder + "/timing.csv").c_str(), "w");
+    waitFile = fopen((folder + "/waits.csv").c_str(), "w");
     callFile = fopen((folder + "/calls.csv").c_str(), "w");
     endFile = fopen((folder + "/ends.csv").c_str(), "w");
 

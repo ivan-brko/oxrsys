@@ -53,6 +53,8 @@ class ClientTest(unittest.TestCase):
                     for line in csv.reader((folder / "ends.csv").read_text().splitlines())]
         timing = folder / "timing.csv"
         out.timing = [[int(v) for v in line] for line in csv.reader(timing.read_text().splitlines())] if timing.exists() else []
+        waits = folder / "waits.csv"
+        out.waits = dict(map(int, line) for line in csv.reader(waits.read_text().splitlines())) if waits.exists() else {}
         out.calls = {}
         for name, key, start, end in csv.reader((folder / "calls.csv").read_text().splitlines()):
             out.calls[name, int(key)] = (int(start), int(end))

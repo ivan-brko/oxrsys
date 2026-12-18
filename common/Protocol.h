@@ -581,7 +581,7 @@ struct StreamConfigUpdate
 struct FrameTiming
 {
     ControlType type = ControlType::FrameTiming;
-    uint8_t version = 1;
+    uint8_t version = 2;             // 1: the first 24 bytes only; 2: wakeLeadNs too
     uint16_t refreshes = 1;          // refreshes since the previous new picture, this one included: 2 = one repeat
     uint32_t displayPeriodNs = 0;    // XrFrameState.predictedDisplayPeriod of the client
     int64_t presentationTimeNs = 0;  // the picture's presentationTimeNs from the server, echoed (microsecond precision)
@@ -589,9 +589,16 @@ struct FrameTiming
                                      // minus the decoder's output of it. Negative: decoded after that wake-up, but before
                                      // the picture was picked up in the same refresh
     uint32_t sequence = 0;           // counts the reports of one connection; a gap is a lost report
+    // Version 2. Client clock: XrFrameState.predictedDisplayTime minus the return of xrWaitFrame, of the same refresh as
+    // decodedBeforeWakeNs (how far ahead of its display time the headset wakes the app). The headset's runtime changes it
+    // (at app start, and when it retunes its frame timing): the Mac's phase lock then knows that a move of its grid was
+    // the headset's doing. 0: not known.
+    int32_t wakeLeadNs = 0;
+    uint32_t reserved = 0;
 };
 
-constexpr uint32_t FRAME_TIMING_BASE_SIZE = 24;
+constexpr uint32_t FRAME_TIMING_BASE_SIZE = 24; // version 1; a Mac reads what it knows of a longer report
+constexpr uint32_t FRAME_TIMING_V2_SIZE = 32;
 
 struct StreamConfigAck
 {

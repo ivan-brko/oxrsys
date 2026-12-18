@@ -338,6 +338,22 @@ FAULTS = [
      "std::min<int64_t>(predictedDisplayPeriodNs_, 0xffffffffLL));", "std::min<int64_t>(11111111LL, 0xffffffffLL));"),
     ("extra samples spaced for 90 Hz", "rate120.Rate120.test_three_samples_per_refresh_at_120_hz", "XrApp.cpp",
      "refresh.periodNs * k / kSamples;", "11111111LL * k / kSamples;"),
+    # FrameTiming version 2: the wake lead
+    ("wake lead not sent", "timing.Timing.test_the_wake_lead", "XrApp.cpp",
+     "pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(frameWakeLeadNs_);", "(void)frameWakeLeadNs_;"),
+    ("FrameTiming sent with the 24 bytes of version 1", "timing.Timing.test_one_report_per_new_picture_matches_the_records",
+     "XrApp.cpp", "&pendingFrameTiming_, sizeof(pendingFrameTiming_));\n        }",
+     "&pendingFrameTiming_, protocol::FRAME_TIMING_BASE_SIZE);\n        }"),
+    ("wake lead out of its range sent", "timing.Timing.test_no_wake_lead_out_of_its_range", "XrApp.cpp",
+     "frameWakeLeadNs_ >= 1000000 && frameWakeLeadNs_ <= 200000000", "true"),
+    ("wake lead of the wrong clock", "timing.Timing.test_the_wake_lead", "XrApp.cpp",
+     "frameWakeLeadNs_ = frameState.predictedDisplayTime - frameWakeNs_;",
+     "frameWakeLeadNs_ = frameState.predictedDisplayTime - frameWakeNs_ - frameState.predictedDisplayPeriod;"),
+    # FrameTiming only once the display has the rate asked for
+    ("reports while the display switches", "timing.Timing.test_no_report_while_the_display_switches", "XrApp.cpp",
+     "frameWakeNs_ > 0 && rateKnown)", "frameWakeNs_ > 0 && predictedDisplayPeriodNs_ > 0)"),
+    ("reports while the display switches to 120 Hz", "rate120.Rate120.test_frame_timing_and_records_at_120_hz",
+     "XrApp.cpp", "frameWakeNs_ > 0 && rateKnown)", "frameWakeNs_ > 0 && predictedDisplayPeriodNs_ > 0)"),
 ]
 
 

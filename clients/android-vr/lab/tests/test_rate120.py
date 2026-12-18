@@ -59,11 +59,10 @@ class Rate120(client.ClientTest):
         timing = out.timing
         self.assertGreater(len(timing), 2500)
         self.assertEqual([t[SEQUENCE] for t in timing], list(range(len(timing))))
-        # The reports carry the 120 Hz period, none the 90 Hz one. Only the first few, of the 3 refreshes before the
-        # display switched, have the 72 Hz one.
-        self.assertEqual({(t[SIZE], t[VERSION]) for t in timing}, {(24, 1)})
-        self.assertEqual({t[PERIOD_NS] for t in timing[5:]}, {PERIOD})
-        self.assertLessEqual({t[PERIOD_NS] for t in timing[:5]}, {PERIOD, 13_888_889})
+        # The reports carry the 120 Hz period, none the 90 Hz one, and none the 72 Hz one of the 3 refreshes before the
+        # display switched: no report is sent before the display has the rate asked for.
+        self.assertEqual({(t[SIZE], t[VERSION]) for t in timing}, {(32, 2)})
+        self.assertEqual({t[PERIOD_NS] for t in timing}, {PERIOD})
         self.assertIn(2, [t[REFRESHES] for t in timing])
         self.assertTrue(all(-PERIOD < t[BEFORE_WAKE_NS] < 1_000_000_000 for t in timing))
         intervals = out.records["intervals"]
