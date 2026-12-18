@@ -90,6 +90,7 @@ void Controller::ResetGuard()
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    locked_ = false;
     holdPending_ = true;
     holdActive_ = false;
 }
@@ -144,6 +145,7 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    locked_ = false;
     holdActive_ = false; // a retry has no hold: that is once per seeded grid
     // The retry starts clean: no "worse" timer, no raise on trial or blocked from before.
     worseSinceNs_ = 0;
@@ -187,8 +189,8 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         GiveUp(GiveUpReason::Budget, frameNs);
         return true;
     }
-    // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" (a
-    // median that crosses lockedNs back and forth) do not count.
+    // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" do
+    // not count (with the hysteresis of lockedNs/unlockedNs a held lock no longer flickers out of them).
     if (!unlockedSinceValid_)
     {
         unlockedSinceValid_ = true;
@@ -428,6 +430,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         // Another headset, or the same one again: its reports count anew, but nothing of the guard is renewed (no new
         // budget, no early retry), or a peer could reconnect its way past the bound. Only the lock in progress ends.
         lockedSinceNs_ = 0;
+        locked_ = false;
         worseSinceNs_ = 0;
         raiseOnTrial_ = false;
     }
@@ -498,12 +501,14 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 
     const int64_t step = std::clamp<int64_t>(std::llround(settings_.gain * static_cast<double>(errorNs)),
                                              -settings_.maxStepNs, settings_.maxStepNs);
-    const bool locked = std::llabs(errorNs) < settings_.lockedNs;
+    const int64_t magnitudeNs = std::llabs(errorNs);
+    const bool locked = magnitudeNs < settings_.lockedNs || (locked_ && magnitudeNs <= settings_.unlockedNs);
     if (Guard(frameNs, periodNs, offsetNs_ + step, locked))
     {
         return 0;
     }
     offsetNs_ += step;
+    locked_ = locked;
     state_ = locked ? State::Locked : State::Acquiring;
 
     const double errorMs = Ms(errorNs);

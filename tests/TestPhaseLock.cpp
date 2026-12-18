@@ -1071,6 +1071,49 @@ TEST_CASE("Phase lock's start-up hold ends when the phase is flat, or after 12 s
     CHECK(wandering.InHold());
 }
 
+// v3, B: the locked state has hysteresis (in below 0.5 ms, out above 1 ms). The Mac pipeline of the runs of 18 December
+// (a tail, its median stepping by 0.5 ms about every second) flipped the single threshold of 0.5 ms 100-160 times in
+// 270 s, and every flip restarted the 2 s the no_lock reference, the slide windows and the trust need.
+TEST_CASE("Phase lock stays locked through a Mac pipeline with a tail", "[phase-lock]")
+{
+    for (uint32_t seed = 1; seed <= 3; ++seed)
+    {
+        Scenario s;
+        s.seed = seed;
+        MacPipelineTail(s);
+        s.seconds = 300.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 30.0);
+        INFO("seed " << seed);
+        CHECK(LockFlips(r, 30'000'000'000) <= 4);
+        CHECK(controller.GiveUps() == 0);
+        CHECK(r.states.back() == State::Locked);
+    }
+}
+
+// v3, B: 20 minutes at the drift of the runs (48 ppm, -2.9 ms a minute) and at +-150 ppm, with that pipeline: the grid
+// follows the drift for minutes, which no_lock took for a lock that never held when "locked" kept flickering.
+TEST_CASE("Phase lock follows the drift for 20 minutes without a false give-up", "[phase-lock]")
+{
+    for (double ppm : {48.0, 150.0, -150.0})
+    {
+        Scenario s;
+        s.driftPpm = ppm;
+        MacPipelineTail(s);
+        s.seconds = 1200.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 30.0);
+        INFO("drift " << ppm);
+        CHECK(controller.GiveUps() == 0);
+        CHECK(LockFlips(r, 30'000'000'000) <= 10);
+        // On average exactly the headset's period over the 20 minutes: the phase changes only by the target's steps
+        // and the pipeline's wander (up to 1 ms each way), not by minutes of drift (150 ppm: 9 ms a minute).
+        const double targetMovedNs = static_cast<double>(controller.TargetNs() - Settings{}.targetNs);
+        CHECK(std::fabs(PhaseSlipNs(r, 30'000'000'000, kPeriod * (1.0 + ppm * 1e-6))) <
+              std::fabs(targetMovedNs) + 2.5e6);
+    }
+}
+
 // Not run by default: the figures of phase lock v3 (start-up ramp, Mac pipeline tail, long drift), before and after.
 TEST_CASE("Phase lock v3 figures", "[.][phase-lock-v3-report]")
 {

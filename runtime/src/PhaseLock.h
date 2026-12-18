@@ -71,7 +71,15 @@ struct Settings
     int64_t staleNs = 500'000'000;   // no move when the newest report is older
     int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
     double periodTolerance = 0.005;  // relative difference of the display periods that is still accepted
-    int64_t lockedNs = 500'000;      // |median error| below this: locked
+    // Locked, with hysteresis (v3): |median error| below lockedNs enters, above unlockedNs leaves. Between the two the
+    // state stays what it was. The median of 31 reports steps by about 0.5 ms when the Mac's pipeline changes its
+    // median and by 0.25 ms with the target, and a Mac pipeline with a tail (sd 1 ms) adds a standard error of about
+    // 0.2 ms: with a single threshold of 0.5 ms most seconds flipped out of "locked", which reset the 2 s that the
+    // no_lock reference, the slide windows and the trust in a lock need. 1 ms is twice the steps; it is fixed, not a
+    // multiple of the reports' spread, so that noisy reports cannot widen it (a peer that sends noise would otherwise
+    // look locked at a larger error).
+    int64_t lockedNs = 500'000;
+    int64_t unlockedNs = 1'000'000;
     size_t repeatWindow = 360;       // reports over which misses are counted (4 s at 90 Hz: a raise is judged on as many)
     double raiseRepeatShare = 0.04;  // more repeated refreshes than this, locked: target up by one step
     double lowerRepeatShare = 0.01;  // fewer: target down by one step
@@ -121,7 +129,7 @@ enum class State
     NoData,         // never any usable report, or none for forgetNs
     Holding,        // reports, but too few or too old: no move
     Acquiring,      // moving towards the target
-    Locked,         // within lockedNs of the target
+    Locked,         // within lockedNs of the target, and not more than unlockedNs off since
     PeriodMismatch, // the newest reports have another display period than the Mac's grid
     GaveUp,         // the reports did not follow the moves: the grid is held until the retry
 };
@@ -258,6 +266,7 @@ private:
     bool unlockedSinceValid_ = false;
     int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
     int64_t lockedSinceNs_ = 0;      // 0: not locked
+    bool locked_ = false;            // the locked state with its hysteresis
     int64_t gaveUpUntilNs_ = 0;      // 0: not given up
     int64_t retryWaitNs_ = 0;
     uint32_t giveUps_ = 0;
