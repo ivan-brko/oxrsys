@@ -127,8 +127,13 @@ public:
     bool WindowWanted(int32_t* width, int32_t* height) const;
     bool MayTakeWindow() const;
     void OfferWindow(ANativeWindow* window, int32_t width, int32_t height);
-    void ProducerConnected();
+    // A codec that started writing into the window at nowNs. For a render pose received before that, the delay to its
+    // picture's release is learned from nowNs: the picture waited for the codec, not for the stream.
+    void ProducerConnected(int64_t nowNs);
     void ProducerDisconnected();
+    // A rebuild keeps this window from going while it has no codec in it (false: the option ended or the window is
+    // another); ProducerDisconnected ends the hold.
+    bool HoldWindow(ANativeWindow* window);
 
     // "surface_released=N surface_dropped=N surface_match=N surface_mismatch=N surface_none=N surface_ahead=N
     // surface_slow=N surface_call_max_us=N surface_rendered=N surface_rendered_model_shown=N
@@ -180,6 +185,7 @@ private:
     int32_t windowWidth_ = 0, windowHeight_ = 0;
     int32_t wantedWidth_ = 0, wantedHeight_ = 0;
     int producers_ = 0;
+    int64_t producerSinceNs_ = 0; // of the newest codec
     bool on_ = false;
     bool clockKnown_ = false;
     int64_t xrMinusSteadyNs_ = 0;

@@ -62,6 +62,7 @@ void SurfaceLatch::Start(int64_t xrMinusSteadyNs, bool clockKnown)
     currentPtsUs_ = 0;
     delayKnown_ = false;
     delayNs_ = deviationNs_ = 0;
+    producerSinceNs_ = 0;
 }
 
 void SurfaceLatch::Stop()
@@ -116,10 +117,22 @@ void SurfaceLatch::OfferWindow(ANativeWindow* window, int32_t width, int32_t hei
     windowChanged_.notify_all();
 }
 
-void SurfaceLatch::ProducerConnected()
+void SurfaceLatch::ProducerConnected(int64_t nowNs)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     ++producers_;
+    producerSinceNs_ = nowNs;
+}
+
+bool SurfaceLatch::HoldWindow(ANativeWindow* window)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!on_ || window == nullptr || window != window_)
+    {
+        return false;
+    }
+    ++producers_;
+    return true;
 }
 
 void SurfaceLatch::ProducerDisconnected()
@@ -296,7 +309,9 @@ void SurfaceLatch::Released(const SurfacePicture& picture, int64_t callNs)
     const Pose* pose = PoseLocked(picture.pts_us);
     if (pose != nullptr && pose->received_ns > 0)
     {
-        const int64_t delay = picture.release_ns - pose->received_ns;
+        // From the pose, or from the codec's start for a pose that came before: such a picture waited for the codec,
+        // not for the stream.
+        const int64_t delay = picture.release_ns - std::max(pose->received_ns, producerSinceNs_);
         if (delay >= 0 && delay < kMaxDelayNs)
         {
             if (!delayKnown_)

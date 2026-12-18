@@ -3413,6 +3413,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         decoderEncodedWidth_ = decoderWidth;
         decoderEncodedHeight_ = decoderHeight;
     }
+#if OXRSYS_LAB
+    // Lab option "surface": asked for now, at the announced size, so that the frame thread has made it by the first
+    // piece, and the first pictures do not wait for it in a burst.
+    lab::Surface().AwaitWindow(static_cast<int32_t>(decoderWidth), static_cast<int32_t>(decoderHeight), 0);
+#endif
     LOGI("Video decoder will initialize from first NAL codec: %ux%u (encoded), render %ux%u",
          decoderWidth, decoderHeight, videoWidth_.load(), videoHeight_.load());
 
@@ -4006,8 +4011,10 @@ void XrApp::StreamConfigWorkerMain()
                 update.encodedHeight <= videoDecoder_->GetMaxHeight();
 #if OXRSYS_LAB
             // Lab option "surface": the surface is declared at the pictures' size, so a new size takes a new decoder
-            // and a new surface, and the new crop counts at once.
-            decoderKept = decoderKept && !videoDecoder_->UsesSurface();
+            // and a new surface (LabSurfaceForNewSize took the old one out), and the new crop counts at once.
+            decoderKept = decoderKept && (!videoDecoder_->UsesSurface() ||
+                                          (update.encodedWidth == decoderEncodedWidth_ &&
+                                           update.encodedHeight == decoderEncodedHeight_));
 #endif
             if (decoderKept)
             {
@@ -4388,8 +4395,19 @@ void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
 #endif
             LOGE("The new decoder did not start beside the old one (%s); the old one is shut down first",
                  decoder_health::Text(why));
+#if OXRSYS_LAB
+            // Held while no codec writes into it: the frame thread does not take it away meanwhile (quads refused).
+            const bool held = plan.surface == nullptr || lab::Surface().HoldWindow(plan.surface);
+            VideoDecoder::Release(&parts);
+            prepared = held && VideoDecoder::Prepare(plan, &parts);
+            if (plan.surface != nullptr && held)
+            {
+                lab::Surface().ProducerDisconnected(); // the hold; a new codec is a producer of its own
+            }
+#else
             VideoDecoder::Release(&parts);
             prepared = VideoDecoder::Prepare(plan, &parts);
+#endif
             if (!prepared)
             {
                 LOGE("The new decoder did not start either; the next NAL unit tries again");
@@ -7772,7 +7790,14 @@ void XrApp::LabAwaitSurface(protocol::VideoCodec videoCodec)
         width = decoderEncodedWidth_ > 0 ? decoderEncodedWidth_ : videoWidth_.load();
         height = decoderEncodedHeight_ > 0 ? decoderEncodedHeight_ : videoHeight_.load();
     }
-    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), kLabSurfaceWaitNs);
+    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), LabSurfaceWaitNs());
+}
+
+// Only while the frame thread runs refreshes (a paused session runs none): otherwise no surface would come, and every
+// piece would hold the network thread.
+int64_t XrApp::LabSurfaceWaitNs() const
+{
+    return SteadyClockNowNs() - labSurfaceServedNs_.load() < kLabSurfaceFramesRunNs ? kLabSurfaceWaitNs : 0;
 }
 
 // Stream configuration worker, before a new size: the codec of the old size lets its surface go, and the surface of the
@@ -7783,21 +7808,34 @@ void XrApp::LabSurfaceForNewSize(uint32_t width, uint32_t height)
     {
         return;
     }
+    VideoDecoder::Parts old;
+    VideoDecoder::Plan plan;
     {
         std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
         if (!videoDecoder_ || !videoDecoder_->UsesSurface())
         {
             return;
         }
-        // From now on a decoder of the network thread is of the new size too.
+        if (videoDecoder_->PlanRebuild(&plan) && plan.width == width && plan.height == height)
+        {
+            return; // the same size: the worker keeps the decoder
+        }
+        // From now on a decoder of the network thread is of the new size too. The old codec is taken out here and
+        // stopped without the lock; meanwhile the network thread makes none (IsWaitingForRebuild).
         decoderEncodedWidth_ = width;
         decoderEncodedHeight_ = height;
-        if (videoDecoder_->IsInitialized())
+        if (videoDecoder_->IsInitialized() && !videoDecoder_->DetachForRebuild(&plan, &old))
         {
-            videoDecoder_->Shutdown();
+            return;
         }
     }
-    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), kLabSurfaceWaitNs);
+    VideoDecoder::Release(&old);
+    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), LabSurfaceWaitNs());
+    std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+    if (videoDecoder_)
+    {
+        videoDecoder_->AbandonRebuild(plan); // the worker makes the new codec next, as for any new size
+    }
 }
 
 // Frame thread, at the start of a refresh: no layer uses the surface swapchain then. Makes the surface a decoder asks
@@ -7805,6 +7843,7 @@ void XrApp::LabSurfaceForNewSize(uint32_t width, uint32_t height)
 // option has ended.
 void XrApp::LabServeSurface()
 {
+    labSurfaceServedNs_.store(SteadyClockNowNs());
     int32_t width = 0;
     int32_t height = 0;
     const bool wanted = lab::Surface().WindowWanted(&width, &height);

@@ -442,7 +442,7 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
     {
         // A producer of the surface until Release deletes the codec. What the consumer really took, where the system
         // says it (Android 13): MediaCodec's frame-rendered callback. Looked up, as the app supports older systems.
-        lab::Surface().ProducerConnected();
+        lab::Surface().ProducerConnected(SteadyClockNowNs());
         using SetRendered = media_status_t (*)(AMediaCodec*, void (*)(AMediaCodec*, void*, int64_t, int64_t), void*);
         static const auto setRendered =
             reinterpret_cast<SetRendered>(dlsym(RTLD_DEFAULT, "AMediaCodec_setOnFrameRenderedCallback"));

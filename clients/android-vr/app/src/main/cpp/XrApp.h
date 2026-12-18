@@ -652,6 +652,9 @@ private:
     void LabAwaitSurface(protocol::VideoCodec videoCodec);
     void LabSurfaceForNewSize(uint32_t width, uint32_t height);
     static constexpr int64_t kLabSurfaceWaitNs = 250'000'000; // a few refreshes of a frame thread that is not stuck
+    static constexpr int64_t kLabSurfaceFramesRunNs = 100'000'000; // the frame thread ran a refresh this recently
+    std::atomic<int64_t> labSurfaceServedNs_{0};
+    int64_t LabSurfaceWaitNs() const;
     // The picture the compositor is expected to take for this refresh, with its pose. False: no video on the surface,
     // the normal path draws (the local shell).
     bool LabSurfaceFrame(XrTime displayTime);
