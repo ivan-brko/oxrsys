@@ -25,9 +25,13 @@ TEST_CASE("encoder_input nv12 is granted only for plain 8-bit sessions of even s
     CHECK(ChooseEncoderInput("nv12", false, false, false, 2270, 1264).reason == EncoderInputReason::Dimensions);
     CHECK(ChooseEncoderInput("nv12", false, false, false, 2272, 1263).reason == EncoderInputReason::Dimensions);
     CHECK(ChooseEncoderInput("nv12", false, false, false, 0, 1264).reason == EncoderInputReason::Dimensions);
+    // The Quest Link encoder keeps BGRA; with "bgra" asked the reason stays BgraAsked.
+    CHECK(ChooseEncoderInput("nv12", false, false, false, 2272, 1264, true).reason == EncoderInputReason::QuestLink);
+    CHECK(ChooseEncoderInput("bgra", false, false, false, 2272, 1264, true).reason == EncoderInputReason::BgraAsked);
     for (EncoderInputReason reason : {EncoderInputReason::BgraAsked, EncoderInputReason::Nv12,
                                       EncoderInputReason::Foveation, EncoderInputReason::PackedAlpha,
-                                      EncoderInputReason::TenBit, EncoderInputReason::Dimensions})
+                                      EncoderInputReason::TenBit, EncoderInputReason::Dimensions,
+                                      EncoderInputReason::QuestLink})
     {
         CHECK(DescribeEncoderInput(reason)[0] != '\0');
     }

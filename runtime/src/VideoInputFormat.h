@@ -25,6 +25,7 @@ enum class EncoderInputReason
     PackedAlpha,   // the alpha rows are packed by a BGRA kernel
     TenBit,        // HEVC Main10 asked: 8-bit 4:2:0 would throw the extra bits away
     Dimensions,    // 4:2:0 needs an even height and an even eye width (frame width a multiple of 4)
+    QuestLink,     // the Quest Link (USB) encoder: its decoder is Meta's and has not been tried with NV12 input
 };
 
 struct EncoderInputDecision
@@ -34,11 +35,16 @@ struct EncoderInputDecision
 };
 
 inline EncoderInputDecision ChooseEncoderInput(const std::string& setting, bool foveation, bool packedAlpha,
-                                               bool tenBitHevc, uint32_t frameWidth, uint32_t frameHeight)
+                                               bool tenBitHevc, uint32_t frameWidth, uint32_t frameHeight,
+                                               bool questLink = false)
 {
     if (setting != "nv12")
     {
         return {false, EncoderInputReason::BgraAsked};
+    }
+    if (questLink)
+    {
+        return {false, EncoderInputReason::QuestLink};
     }
     if (foveation)
     {
@@ -70,6 +76,7 @@ inline const char* DescribeEncoderInput(EncoderInputReason reason)
         case EncoderInputReason::TenBit: return "BGRA: encoder_input = \"nv12\" is not used for HEVC Main10";
         case EncoderInputReason::Dimensions:
             return "BGRA: encoder_input = \"nv12\" needs an even height and a width that is a multiple of 4";
+        case EncoderInputReason::QuestLink: return "BGRA: encoder_input = \"nv12\" is not used for Quest Link";
     }
     return "BGRA";
 }
