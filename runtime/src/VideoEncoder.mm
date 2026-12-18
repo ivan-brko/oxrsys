@@ -7,6 +7,7 @@
 #import "EncoderSessionColor.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
+#import "VideoCopyShader.h"
 
 #include <Foveation.h>
 
@@ -106,141 +107,7 @@ struct MetalVideoCopyUniforms
     uint32_t padding[3];
 };
 
-constexpr const char* kVideoCopyMetalSource = R"METAL(
-#include <metal_stdlib>
-using namespace metal;
-
-struct VideoCopyUniforms
-{
-    uint2 destinationOrigin;
-    uint2 destinationSize;
-    uint sourceSrgb;
-    uint padding0;
-    uint padding1;
-    uint padding2;
-};
-
-static float3 linear_to_srgb(float3 value)
-{
-    value = clamp(value, float3(0.0), float3(1.0));
-    float3 linearSegment = value * 12.92;
-    float3 powerSegment = 1.055 * pow(value, float3(1.0 / 2.4)) - 0.055;
-    return select(powerSegment, linearSegment, value <= float3(0.0031308));
-}
-
-static float4 catmull_rom_weights(float t)
-{
-    float t2 = t * t;
-    float t3 = t2 * t;
-    return float4(
-        -0.5 * t + t2 - 0.5 * t3,
-         1.0 - 2.5 * t2 + 1.5 * t3,
-         0.5 * t + 2.0 * t2 - 1.5 * t3,
-        -0.5 * t2 + 0.5 * t3);
-}
-
-kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[texture(0)]],
-                              texture2d<float, access::write> outputTexture [[texture(1)]],
-                              sampler linearSampler [[sampler(0)]],
-                              constant VideoCopyUniforms& params [[buffer(0)]],
-                              uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= params.destinationSize.x || gid.y >= params.destinationSize.y)
-    {
-        return;
-    }
-
-    const uint2 srcSize = uint2(sourceTexture.get_width(), sourceTexture.get_height());
-    float4 color;
-    if (srcSize.x == params.destinationSize.x && srcSize.y == params.destinationSize.y)
-    {
-        color = sourceTexture.read(gid);
-    }
-    else
-    {
-        // 4x4 Catmull-Rom bicubic resample when scaling (e.g., resolution_scale < 1.0)
-        // for sharper edges and UI legibility than single-tap bilinear filtering.
-        float2 srcPos = (float2(gid) + float2(0.5)) * (float2(srcSize) / float2(params.destinationSize)) - float2(0.5);
-        int2 base = int2(floor(srcPos));
-        float2 frac = srcPos - float2(base);
-        float4 wx = catmull_rom_weights(frac.x);
-        float4 wy = catmull_rom_weights(frac.y);
-        int2 maxCoord = int2(srcSize) - int2(1);
-        color = float4(0.0);
-        for (int dy = -1; dy <= 2; ++dy)
-        {
-            int sy = clamp(base.y + dy, 0, maxCoord.y);
-            float4 row = float4(0.0);
-            for (int dx = -1; dx <= 2; ++dx)
-            {
-                int sx = clamp(base.x + dx, 0, maxCoord.x);
-                row += sourceTexture.read(uint2(sx, sy)) * wx[dx + 1];
-            }
-            color += row * wy[dy + 1];
-        }
-        color = clamp(color, float4(0.0), float4(1.0));
-    }
-    if (params.sourceSrgb != 0)
-    {
-        // Sampling an sRGB texture decodes it to linear. Re-encode before
-        // writing the unorm VideoToolbox surface so the source code values and
-        // the runtime's BT.709 transfer contract are preserved.
-        color.rgb = linear_to_srgb(color.rgb);
-    }
-    outputTexture.write(color, params.destinationOrigin + gid);
-}
-
-struct AlphaPackUniforms
-{
-    uint outputWidth;
-    uint eyeWidth;
-    uint eyeHeight;
-    uint alphaRows;
-    uint stereo;
-    uint padding;
-    float2 sourceUvScale;
-    float2 rightSourceUvOffset;
-};
-
-kernel void alpha_pack_kernel(texture2d<float, access::sample> leftTexture [[texture(0)]],
-                              texture2d<float, access::sample> rightTexture [[texture(1)]],
-                              texture2d<float, access::write> outputTexture [[texture(2)]],
-                              sampler linearSampler [[sampler(0)]],
-                              constant AlphaPackUniforms& params [[buffer(0)]],
-                              uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= params.outputWidth || gid.y >= params.alphaRows)
-    {
-        return;
-    }
-
-    uint tileWidth = max(params.eyeWidth / 2, 1u);
-    uint tile = min(gid.x / tileWidth, params.stereo != 0 ? 3u : 1u);
-    bool rightEye = tile >= 2;
-    uint lowerHalf = tile & 1u;
-    float2 alphaSize = float2(tileWidth, params.alphaRows * 2);
-    float2 alphaTexel = float2(gid.x - tile * tileWidth, gid.y + lowerHalf * params.alphaRows);
-    texture2d<float, access::sample> source = rightEye ? rightTexture : leftTexture;
-    float2 sourceTexel = 1.0 / float2(source.get_width(), source.get_height());
-    float2 eyeOrigin = rightEye ? params.rightSourceUvOffset : float2(0.0);
-    float2 eyeMin = eyeOrigin + 0.5 * sourceTexel;
-    float2 eyeMax = eyeOrigin + params.sourceUvScale - 0.5 * sourceTexel;
-    float2 span = 1.0 / alphaSize;
-    // Each bilinear tap averages a 2x2 source block, so taps one source texel pair apart cover the span.
-    int2 taps = clamp(int2(ceil(span * params.sourceUvScale / sourceTexel * 0.5)), int2(1), int2(4));
-    float alpha = 0.0;
-    for (int y = 0; y < taps.y; ++y)
-    {
-        for (int x = 0; x < taps.x; ++x)
-        {
-            float2 eyeUv = (alphaTexel + (float2(x, y) + 0.5) / float2(taps)) * span;
-            alpha += source.sample(linearSampler, clamp(eyeOrigin + eyeUv * params.sourceUvScale, eyeMin, eyeMax)).a;
-        }
-    }
-    alpha /= float(taps.x * taps.y);
-    outputTexture.write(float4(alpha, alpha, alpha, 1.0), uint2(gid.x, params.eyeHeight + gid.y));
-}
-)METAL";
+// The copy and alpha-pack kernels: VideoCopyShader.h (shared with the standalone kernel test).
 
 // Axis-aligned foveated encoding shader logic adapted from ALVR's AADT
 // compression shader (MIT licensed).
@@ -733,7 +600,7 @@ bool TextureAllowsUsage(id<MTLTexture> texture, MTLTextureUsage requiredUsage)
 id<MTLComputePipelineState> CreateVideoComputePipeline(id<MTLDevice> device, NSString* functionName)
 {
     NSError* error = nil;
-    NSString* source = [NSString stringWithUTF8String:kVideoCopyMetalSource];
+    NSString* source = [NSString stringWithUTF8String:oxrsys::video::kVideoCopyMetalSource];
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
     if (library == nil)
     {
