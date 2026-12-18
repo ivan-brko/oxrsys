@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: MPL-2.0
+// See PhaseLock.h.
+
+#include "PhaseLock.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace oxrsys::phase_lock
+{
+
+namespace
+{
+
+constexpr int64_t kMinPeriodNs = 2'000'000;   // 500 Hz
+constexpr int64_t kMaxPeriodNs = 100'000'000; // 10 Hz
+constexpr int64_t kMaxDecodedBeforeWakeNs = 1'000'000'000;
+constexpr size_t kMaxPending = 512;
+
+double Ms(int64_t ns) { return static_cast<double>(ns) / 1.0e6; }
+
+} // namespace
+
+const char* StateName(State state)
+{
+    switch (state)
+    {
+    case State::NoData: return "no_data";
+    case State::Holding: return "holding";
+    case State::Acquiring: return "acquiring";
+    case State::Locked: return "locked";
+    case State::PeriodMismatch: return "period_mismatch";
+    case State::GaveUp: return "gave_up";
+    }
+    return "unknown";
+}
+
+const char* GiveUpReasonName(GiveUpReason reason)
+{
+    switch (reason)
+    {
+    case GiveUpReason::None: return "-";
+    case GiveUpReason::NoLock: return "no_lock";
+    case GiveUpReason::Slide: return "slide";
+    case GiveUpReason::Budget: return "budget";
+    case GiveUpReason::Repeats: return "repeats";
+    }
+    return "unknown";
+}
+
+int64_t Wrap(int64_t x, int64_t period)
+{
+    if (period <= 0)
+    {
+        return x;
+    }
+    int64_t r = (x + period / 2) % period;
+    if (r < 0)
+    {
+        r += period;
+    }
+    return r - period / 2;
+}
+
+Controller::Controller(Settings settings) : settings_(settings)
+{
+    settings_.window = std::max<size_t>(settings_.window, 1);
+    settings_.minReports = std::clamp<size_t>(settings_.minReports, 1, settings_.window);
+    settings_.repeatWindow = std::max<size_t>(settings_.repeatWindow, 1);
+    settings_.maxStepNs = std::max<int64_t>(settings_.maxStepNs, 0);
+    settings_.minTargetNs = std::min(settings_.minTargetNs, settings_.maxTargetNs);
+    targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
+    phases_.reserve(settings_.window);
+    repeats_.assign(settings_.repeatWindow, 0);
+    skipped_.assign(settings_.repeatWindow, 0);
+    pending_.reserve(64);
+    draining_.reserve(64);
+    settings_.retryAfterNs = std::max<int64_t>(settings_.retryAfterNs, 0);
+    settings_.maxRetryAfterNs = std::max(settings_.maxRetryAfterNs, settings_.retryAfterNs);
+    retryWaitNs_ = settings_.retryAfterNs;
+}
+
+void Controller::ResetGuard()
+{
+    worseSinceNs_ = 0;
+    raiseOnTrial_ = false;
+    raiseBlockedUntilNs_ = 0;
+    anchorNs_ = 0;
+    anchorOffsetNs_ = 0;
+    unlockedSinceValid_ = false;
+    lockedSinceNs_ = 0;
+}
+
+void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
+{
+    ++giveUps_;
+    ++stats_.gaveUp;
+    lastGiveUp_ = reason;
+    gaveUpUntilNs_ = std::max<int64_t>(frameNs + retryWaitNs_, 1);
+    retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
+    unlockedSinceValid_ = false;
+    lockedSinceNs_ = 0;
+    // The retry starts clean: no "worse" timer, no raise on trial or blocked from before.
+    worseSinceNs_ = 0;
+    raiseOnTrial_ = false;
+    raiseBlockedUntilNs_ = 0;
+    state_ = State::GaveUp;
+}
+
+bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked)
+{
+    if (anchorNs_ == 0)
+    {
+        anchorNs_ = frameNs;
+        anchorOffsetNs_ = offsetNs_;
+    }
+    const double budget = settings_.budgetPeriods * static_cast<double>(periodNs) +
+                          settings_.budgetPpm * 1e-6 * static_cast<double>(frameNs - anchorNs_);
+    if (static_cast<double>(std::llabs(nextOffsetNs - anchorOffsetNs_)) > budget)
+    {
+        GiveUp(GiveUpReason::Budget, frameNs);
+        return true;
+    }
+    // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" (a
+    // median that crosses lockedNs back and forth) do not count.
+    if (!unlockedSinceValid_)
+    {
+        unlockedSinceValid_ = true;
+        unlockedSinceOffsetNs_ = offsetNs_;
+    }
+    if (locked)
+    {
+        lockedSinceNs_ = lockedSinceNs_ == 0 ? frameNs : lockedSinceNs_;
+        if (frameNs - lockedSinceNs_ >= settings_.trustAfterNs)
+        {
+            retryWaitNs_ = settings_.retryAfterNs;
+        }
+        for (const auto& [windowNs, limitNs] : {std::pair{settings_.fastSlideWindowNs, settings_.fastSlideLimitNs},
+                                                std::pair{settings_.slideWindowNs, settings_.slideLimitNs}})
+        {
+            int64_t thenNs = 0;
+            if (frameNs - lockedSinceNs_ >= windowNs && OffsetAt(frameNs - windowNs, &thenNs) &&
+                std::llabs(nextOffsetNs - thenNs) > limitNs)
+            {
+                GiveUp(GiveUpReason::Slide, frameNs);
+                return true;
+            }
+        }
+        if (frameNs - lockedSinceNs_ >= settings_.fastSlideWindowNs)
+        {
+            unlockedSinceOffsetNs_ = nextOffsetNs; // an established lock
+        }
+    }
+    else
+    {
+        lockedSinceNs_ = 0;
+    }
+    if (static_cast<double>(std::llabs(nextOffsetNs - unlockedSinceOffsetNs_)) >
+        settings_.noLockPeriods * static_cast<double>(periodNs))
+    {
+        GiveUp(GiveUpReason::NoLock, frameNs);
+        return true;
+    }
+    return false;
+}
+
+void Controller::Push(const Report& report)
+{
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    if (report.presentationTimeNs <= 0 || report.displayPeriodNs < kMinPeriodNs ||
+        report.displayPeriodNs > kMaxPeriodNs ||
+        std::llabs(report.decodedBeforeWakeNs) > kMaxDecodedBeforeWakeNs || report.refreshes == 0)
+    {
+        ++pendingInvalid_;
+        return;
+    }
+    if (pending_.size() >= kMaxPending)
+    {
+        ++pendingInvalid_; // the pacing thread is not running: these would be stale anyway
+        return;
+    }
+    pending_.push_back(report);
+}
+
+bool Controller::OffsetAt(int64_t timeNs, int64_t* offsetNs) const
+{
+    // The newest frame that began before the picture was submitted.
+    for (size_t i = 0; i < historyCount_; ++i)
+    {
+        const HistoryEntry& entry = history_[(historyNext_ + kHistory - 1 - i) % kHistory];
+        if (entry.frameNs <= timeNs)
+        {
+            *offsetNs = entry.offsetNs;
+            return true;
+        }
+    }
+    return false;
+}
+
+void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
+{
+    ++stats_.reports;
+    const double difference = std::fabs(static_cast<double>(report.displayPeriodNs - periodNs));
+    if (difference > settings_.periodTolerance * static_cast<double>(periodNs))
+    {
+        ++stats_.periodMismatches;
+        lastMismatchNs_ = nowNs;
+        return;
+    }
+    int64_t offsetNs = 0;
+    if (report.presentationTimeNs > nowNs || !OffsetAt(report.presentationTimeNs, &offsetNs))
+    {
+        ++stats_.unmatched;
+        return;
+    }
+    ++stats_.used;
+
+    const Phase phase = {report.decodedBeforeWakeNs + offsetNs, nowNs};
+    if (phases_.size() < settings_.window)
+    {
+        phases_.push_back(phase);
+    }
+    else
+    {
+        phases_[phaseNext_] = phase;
+    }
+    phaseNext_ = (phaseNext_ + 1) % settings_.window;
+    newestArrivalNs_ = nowNs;
+
+    // Late: decoded after the wake-up it was aimed at, so it was shown one refresh later than planned.
+    const bool late = targetNs_ + Wrap(report.decodedBeforeWakeNs - targetNs_, periodNs) < 0;
+    stats_.lateReports += late ? 1 : 0;
+    // Repeated refreshes: a late picture is usually overtaken by the next one and never reported, so only the
+    // headset's count of refreshes without a new picture shows the misses.
+    const bool freeze = report.refreshes > settings_.freezeRefreshes;
+    if (!freeze)
+    {
+        stats_.refreshes += report.refreshes;
+        stats_.repeatedRefreshes += report.refreshes - 1;
+    }
+    // Decoded a whole period or more before the wake that showed it: by its stamp it was there one wake earlier, so
+    // it was not usable then. Every picture of a lock at too small a margin does this, without a single repeat. Counted
+    // only without a repeat: a picture that came too late after a repeat is already counted by that repeat.
+    const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
+    stats_.skippedWakes += skipped ? 1 : 0;
+    skipped_[repeatNext_] = skipped ? 1 : 0;
+    repeats_[repeatNext_] = freeze ? 0 : report.refreshes;
+    repeatNext_ = (repeatNext_ + 1) % settings_.repeatWindow;
+    repeatCount_ = std::min(repeatCount_ + 1, settings_.repeatWindow);
+}
+
+bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
+{
+    if (repeatCount_ < settings_.repeatWindow)
+    {
+        return false;
+    }
+    // Misses: repeated refreshes, and pictures that skipped a wake (each one shown a refresh late).
+    uint64_t refreshes = 0, missed = 0, skipped = 0;
+    for (size_t i = 0; i < repeats_.size(); ++i)
+    {
+        refreshes += repeats_[i];
+        missed += (repeats_[i] > 0 ? repeats_[i] - 1 : 0) + skipped_[i];
+        skipped += skipped_[i];
+    }
+    if (refreshes == 0)
+    {
+        return false;
+    }
+    const double share = std::min(1.0, static_cast<double>(missed) / static_cast<double>(refreshes));
+    const double period = static_cast<double>(periodNs);
+
+    const double lockedCost = static_cast<double>(targetNs_) + share * period;
+    const double freeCost = period / 2 + settings_.freeMissShare * period;
+    // Only once raising cannot help any more: at the highest target, or after a raise that did not pay.
+    const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_;
+    if (lockedCost > freeCost && cannotRaise)
+    {
+        worseSinceNs_ = worseSinceNs_ == 0 ? nowNs : worseSinceNs_;
+        if (nowNs - worseSinceNs_ >= settings_.worseAfterNs)
+        {
+            targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
+            raiseOnTrial_ = false;
+            GiveUp(GiveUpReason::Repeats, nowNs);
+            return true;
+        }
+    }
+    else
+    {
+        worseSinceNs_ = 0;
+    }
+
+    int64_t target = targetNs_;
+    if (static_cast<double>(skipped) > settings_.lagSkippedShare * static_cast<double>(repeatCount_) &&
+        targetNs_ < settings_.maxTargetNs)
+    {
+        // Most pictures are usable only after the wake their stamp aimed at: the margin is short by more than a step,
+        // and one step cannot show it yet. Up by two steps, no trial.
+        target = std::min(targetNs_ + 2 * settings_.targetStepNs, settings_.maxTargetNs);
+        raiseOnTrial_ = false;
+        raiseBlockedUntilNs_ = 0;
+    }
+    else if (raiseOnTrial_)
+    {
+        // The first full window since the raise: did it pay?
+        raiseOnTrial_ = false;
+        if (shareBeforeRaise_ - share < static_cast<double>(settings_.targetStepNs) / period)
+        {
+            target = std::max(targetNs_ - settings_.targetStepNs, settings_.minTargetNs);
+            raiseBlockedUntilNs_ = nowNs + settings_.raiseBlockNs;
+        }
+    }
+    else if (share > settings_.raiseRepeatShare && nowNs - lastAdaptNs_ >= settings_.raiseEveryNs &&
+             nowNs >= raiseBlockedUntilNs_ && targetNs_ < settings_.maxTargetNs)
+    {
+        target = std::min(targetNs_ + settings_.targetStepNs, settings_.maxTargetNs);
+        raiseOnTrial_ = true;
+        shareBeforeRaise_ = share;
+    }
+    else if (share < settings_.lowerRepeatShare && nowNs - lastAdaptNs_ >= settings_.adaptEveryNs)
+    {
+        target = std::max(targetNs_ - settings_.targetStepNs, settings_.minTargetNs);
+    }
+    if (target != targetNs_)
+    {
+        targetNs_ = target;
+        lastAdaptNs_ = nowNs;
+        // Misses are judged with the new target from here on.
+        repeatCount_ = 0;
+        std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
+    }
+    return false;
+}
+
+int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
+{
+    ++stats_.frames;
+    history_[historyNext_] = {frameNs, offsetNs_};
+    historyNext_ = (historyNext_ + 1) % kHistory;
+    historyCount_ = std::min(historyCount_ + 1, kHistory);
+
+    if (forgetReports_.exchange(false, std::memory_order_acq_rel))
+    {
+        phases_.clear();
+        phaseNext_ = 0;
+        newestArrivalNs_ = 0;
+        repeatCount_ = 0;
+        std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
+        lastMismatchNs_ = 0;
+        // Another headset, or the same one again: its reports count anew, but nothing of the guard is renewed (no new
+        // budget, no early retry), or a peer could reconnect its way past the bound. Only the lock in progress ends.
+        lockedSinceNs_ = 0;
+        worseSinceNs_ = 0;
+        raiseOnTrial_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        draining_.swap(pending_);
+        stats_.invalid += pendingInvalid_;
+        pendingInvalid_ = 0;
+    }
+    for (const Report& report : draining_)
+    {
+        Use(report, frameNs, periodNs);
+    }
+    draining_.clear();
+
+    if (gaveUpUntilNs_ != 0)
+    {
+        if (frameNs < gaveUpUntilNs_)
+        {
+            state_ = State::GaveUp;
+            return 0;
+        }
+        // Try again, with reports from now on only.
+        gaveUpUntilNs_ = 0;
+        phases_.clear();
+        phaseNext_ = 0;
+        repeatCount_ = 0;
+        std::fill(repeats_.begin(), repeats_.end(), 0);
+        std::fill(skipped_.begin(), skipped_.end(), 0);
+    }
+
+    const bool mismatch = lastMismatchNs_ != 0 && lastMismatchNs_ >= newestArrivalNs_;
+    if (newestArrivalNs_ == 0 || frameNs - newestArrivalNs_ > settings_.forgetNs)
+    {
+        phases_.clear();
+        phaseNext_ = 0;
+        newestArrivalNs_ = 0;
+        state_ = mismatch ? State::PeriodMismatch : State::NoData;
+        return 0;
+    }
+    if (mismatch)
+    {
+        state_ = State::PeriodMismatch;
+        return 0;
+    }
+    if (phases_.size() < settings_.minReports || frameNs - newestArrivalNs_ > settings_.staleNs || periodNs <= 0)
+    {
+        state_ = State::Holding;
+        return 0;
+    }
+
+    std::array<int64_t, 256> errors = {};
+    const size_t count = std::min(phases_.size(), errors.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        errors[i] = Wrap(phases_[i].valueNs - offsetNs_ - targetNs_, periodNs);
+    }
+    std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
+    const int64_t errorNs = errors[count / 2];
+
+    const int64_t step = std::clamp<int64_t>(std::llround(settings_.gain * static_cast<double>(errorNs)),
+                                             -settings_.maxStepNs, settings_.maxStepNs);
+    const bool locked = std::llabs(errorNs) < settings_.lockedNs;
+    if (Guard(frameNs, periodNs, offsetNs_ + step, locked))
+    {
+        return 0;
+    }
+    offsetNs_ += step;
+    state_ = locked ? State::Locked : State::Acquiring;
+
+    const double errorMs = Ms(errorNs);
+    stats_.errorMinMs = statsErrorSeen_ ? std::min(stats_.errorMinMs, errorMs) : errorMs;
+    stats_.errorMaxMs = statsErrorSeen_ ? std::max(stats_.errorMaxMs, errorMs) : errorMs;
+    stats_.errorMs = errorMs;
+    stats_.errorKnown = true;
+    statsErrorSeen_ = true;
+    stats_.movedMs += Ms(step);
+
+    if (state_ == State::Locked)
+    {
+        AdaptTarget(frameNs, periodNs); // may give up: then this frame's step is the last one until the retry
+    }
+    return step;
+}
+
+void Controller::ResetGrid()
+{
+    historyCount_ = 0;
+    historyNext_ = 0;
+    offsetNs_ = 0;
+    phases_.clear();
+    phaseNext_ = 0;
+    newestArrivalNs_ = 0;
+    repeatCount_ = 0;
+    std::fill(repeats_.begin(), repeats_.end(), 0);
+    std::fill(skipped_.begin(), skipped_.end(), 0);
+    lastMismatchNs_ = 0;
+    ResetGuard(); // a give-up stays: the reseed does not come from the headset
+    state_ = gaveUpUntilNs_ != 0 ? State::GaveUp : State::NoData;
+}
+
+Stats Controller::TakeStats()
+{
+    Stats out = stats_;
+    out.state = state_;
+    out.targetMs = Ms(targetNs_);
+    out.offsetMs = Ms(offsetNs_);
+    out.lastGiveUp = lastGiveUp_;
+    out.retryAtNs = gaveUpUntilNs_;
+    stats_ = {};
+    statsErrorSeen_ = false;
+    return out;
+}
+
+} // namespace oxrsys::phase_lock

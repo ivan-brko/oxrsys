@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "PacketPacer.h"
+#include "PhaseLock.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
 #include "KeyframeRequestPolicy.h"
@@ -395,6 +396,7 @@ public:
     }
     State GetState() const { return state_.load(); }
     uint32_t GetTargetRefreshRateHz() const override { return targetRefreshRateHz_.load(); }
+    oxrsys::phase_lock::Controller* GetPhaseLock() override { return phaseLock_.get(); }
 
     // Get the connected client info
     std::string GetClientName() const override;
@@ -509,6 +511,7 @@ private:
     void HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request);
     void ResetKeyframeRequests();
     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
+    void HandleFrameTiming(const oxr::protocol::FrameTiming& timing);
     void HandleNackRequest(const oxr::protocol::NackRequest& request);
     void HandleControlPayload(const uint8_t* data, size_t size);
     void UpdatePredictionHorizon();
@@ -572,6 +575,7 @@ private:
     std::atomic_bool appSubmittedAlphaBlendFrame_{false};
     std::atomic<oxr::protocol::VideoCodec> activeVideoCodec_{oxr::protocol::VideoCodec::H265};
     std::atomic<uint32_t> targetRefreshRateHz_{90};
+    std::unique_ptr<oxrsys::phase_lock::Controller> phaseLock_;
     std::atomic<float> clientPipelineLatencyMs_{18.0f};
     std::atomic<float> serverPipelineLatencyMs_{10.0f};
     std::atomic<float> clientReceiveToSubmitMs_{0.0f};

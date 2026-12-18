@@ -83,6 +83,14 @@ encoder_10bit = false
 # when the session ends or this is set back to "default".
 pacing_thread = "default"
 
+# Phase lock to the headset (lab): move the frame grid above, by at most 0.1 ms per frame, so that
+# each picture is decoded just before the headset's next frame picks it up, instead of waiting a
+# random 0-11 ms there. Needs a headset client that reports its frame timing; without one nothing
+# moves. phase_sync_target_ms is the margin at the start (0.5-5); it then adapts between 1 and 5 ms by the
+# misses, and the lock gives up (log: gave_up) where it does worse than no lock. Off: phase_sync = false.
+phase_sync = true
+phase_sync_target_ms = 1.5
+
 # UDP video pacing (WiFi and usb_ncm; USB ADB TCP is not paced): spread each encoded frame's
 # datagrams, data and FEC parity, evenly over this many ms instead of one burst. 0 = burst
 # (default), up to 10. Capped at 0.8 of the frame period; the rest of a frame goes at once when a

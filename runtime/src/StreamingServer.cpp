@@ -571,6 +571,13 @@ StreamingServer::StreamingServer()
     : frameQueue_([this](StreamingFrame& frame) { ReleaseStreamingFrame(frame); }),
       packetDispatchState_(std::make_shared<PacketDispatchState>())
 {
+    oxrsys::phase_lock::Settings phaseSettings;
+    const float targetMs = Config::Get().GetValues().phaseSyncTargetMs;
+    phaseSettings.targetNs = static_cast<int64_t>(std::llround(static_cast<double>(targetMs) * 1.0e6));
+    // The target adapts between 1 and 5 ms, or around a target set outside that range.
+    phaseSettings.minTargetNs = std::min<int64_t>(phaseSettings.minTargetNs, phaseSettings.targetNs);
+    phaseSettings.maxTargetNs = std::max<int64_t>(phaseSettings.maxTargetNs, phaseSettings.targetNs);
+    phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
 }
 
 StreamingServer::~StreamingServer()
@@ -2247,6 +2254,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         }
     }
     Recorder::Get().AddEvent(lab::EventType::Connected, SteadyClockNowNs());
+    phaseLock_->ForgetReports();
     ResetClientLiveness();
 
     {
@@ -2611,6 +2619,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         }
     }
     Recorder::Get().AddEvent(lab::EventType::Connected, SteadyClockNowNs());
+    phaseLock_->ForgetReports();
     ResetClientLiveness();
 
     {
@@ -3725,6 +3734,28 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
         std::memcpy(&ack, data, sizeof(ack));
         HandleStreamConfigAck(ack);
     }
+    else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::FrameTiming) &&
+             size >= oxr::protocol::FRAME_TIMING_BASE_SIZE)
+    {
+        // A longer, later version: the known prefix counts.
+        oxr::protocol::FrameTiming timing = {};
+        std::memcpy(&timing, data, std::min(size, sizeof(timing)));
+        HandleFrameTiming(timing);
+    }
+}
+
+void StreamingServer::HandleFrameTiming(const oxr::protocol::FrameTiming& timing)
+{
+    if (phaseLock_ == nullptr || !Config::Get().GetValues().phaseSync || timing.version < 1)
+    {
+        return;
+    }
+    oxrsys::phase_lock::Report report;
+    report.presentationTimeNs = timing.presentationTimeNs;
+    report.decodedBeforeWakeNs = timing.decodedBeforeWakeNs;
+    report.displayPeriodNs = timing.displayPeriodNs;
+    report.refreshes = timing.refreshes;
+    phaseLock_->Push(report); // checks the bounds
 }
 
 void StreamingServer::UpdatePredictionHorizon()

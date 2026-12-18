@@ -68,6 +68,14 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     static_assert(offsetof(NackRequest, missingBitmask) == 16);
     STATIC_REQUIRE(sizeof(StreamConfigUpdate) == 68);
     STATIC_REQUIRE(sizeof(StreamConfigAck) == 16);
+    STATIC_REQUIRE(sizeof(FrameTiming) == FRAME_TIMING_BASE_SIZE);
+    STATIC_REQUIRE(static_cast<uint8_t>(ControlType::FrameTiming) == 0xA1);
+    STATIC_REQUIRE(offsetof(FrameTiming, version) == 1);
+    STATIC_REQUIRE(offsetof(FrameTiming, refreshes) == 2);
+    STATIC_REQUIRE(offsetof(FrameTiming, displayPeriodNs) == 4);
+    STATIC_REQUIRE(offsetof(FrameTiming, presentationTimeNs) == 8);
+    STATIC_REQUIRE(offsetof(FrameTiming, decodedBeforeWakeNs) == 16);
+    STATIC_REQUIRE(offsetof(FrameTiming, sequence) == 20);
     STATIC_REQUIRE(SERVER_FEATURE_STREAM_RECONFIGURE == 0x00000010);
     STATIC_REQUIRE(CLIENT_CAPABILITY_STREAM_RECONFIGURE == 0x00000010);
 
