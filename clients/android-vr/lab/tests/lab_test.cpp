@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Tests of the lab code that needs no headset and no other file of the Quest client.
 
+#include "DecoderHealth.h"
 #include "LabMotion.h"
 #include "LabOrder.h"
 #include "LabRecorder.h"
@@ -112,6 +113,24 @@ static void TestOrder()
     CHECK(Take(Replace(Good(), "created_s=1799999990", "created_s=1799999880")) == OrderResult::Accepted);
     CHECK(Take(Replace(Good(), "end_s=1800000300", "end_s=1800001490")) == OrderResult::Accepted);
 
+    // The optional eighth line puts a fault into the decoder. Without it there is none.
+    CHECK(order.decoderFault == DecoderFault::None);
+    Order faulty;
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\n", kBuiltIn, &faulty) == OrderResult::Accepted);
+    CHECK(faulty.decoderFault == DecoderFault::RefuseFirstInput);
+    faulty = {};
+    CHECK(Take(Good() + "decoder_fault=first_keyframe_without_parameters\n", kBuiltIn, &faulty) ==
+          OrderResult::Accepted);
+    CHECK(faulty.decoderFault == DecoderFault::FirstKeyframeWithoutParameters);
+    CHECK(Take(Good() + "decoder_fault=other\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\nx=1\n") == OrderResult::Refused);
+    CHECK(Take(Good() + "decoder_fault=refuse_first_input\ndecoder_fault=refuse_first_input\n") ==
+          OrderResult::Refused);
+    CHECK(Take(Replace(Good(), "end_s=1800000300\n", "decoder_fault=refuse_first_input\nend_s=1800000300\n")) ==
+          OrderResult::Refused);
+
     std::string reason;
     CHECK(TakeOrder((folder + "/no-such-file").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::None);
 
@@ -130,6 +149,82 @@ static void TestOrder()
     CHECK(symlink((folder + "/target").c_str(), (folder + "/link").c_str()) == 0);
     CHECK(TakeOrder((folder + "/link").c_str(), kNow, kBuiltIn, &order, &reason) == OrderResult::Refused);
     CHECK(Exists(folder + "/target"));
+}
+
+// --- Decoder health -------------------------------------------------------------------------------------------------
+
+static void TestDecoderHealth()
+{
+    using namespace oxr::decoder_health;
+    constexpr int64_t ms = 1000000;
+    const int64_t now = 100000 * ms;
+    // Drawing without a break since long ago, and at this moment.
+    Drawing drawing;
+    NoteDrawn(&drawing, now - 60000 * ms);
+    for (int64_t t = now - 60000 * ms; t <= now; t += 11 * ms)
+    {
+        NoteDrawn(&drawing, t);
+    }
+    NoteDrawn(&drawing, now);
+    CHECK(drawing.sinceNs == now - 60000 * ms && drawing.lastNs == now);
+    CHECK(Evaluate({}, now, 0, drawing) == Rebuild::No);
+
+    State failed;
+    failed.failed = true;
+    CHECK(Evaluate(failed, now, 0, {}) == Rebuild::Failed);
+    CHECK(Evaluate(failed, now, now - 999 * ms, drawing) == Rebuild::No); // at most one new decoder a second
+    CHECK(Evaluate(failed, now, now - 1000 * ms, drawing) == Rebuild::Failed);
+
+    State keyframe;
+    keyframe.keyframeWithoutOutputNs = now - 499 * ms;
+    CHECK(Evaluate(keyframe, now, 0, drawing) == Rebuild::No);
+    keyframe.keyframeWithoutOutputNs = now - 500 * ms;
+    CHECK(Evaluate(keyframe, now, 0, drawing) == Rebuild::NoPictureAfterKeyframe);
+    // Only while the app draws: else the full image reader stops the decoder, and that is no fault of the decoder.
+    Drawing stopped = drawing;
+    stopped.lastNs = now - 200 * ms;
+    CHECK(Evaluate(keyframe, now, 0, stopped) == Rebuild::NoPictureAfterKeyframe);
+    stopped.lastNs = now - 201 * ms;
+    CHECK(Evaluate(keyframe, now, 0, stopped) == Rebuild::No);
+    CHECK(Evaluate(keyframe, now, 0, {}) == Rebuild::No);
+
+    // Refusals count from the first to the latest, without a buffer taken in between: one refusal long ago is no reason.
+    State refused;
+    refused.inputRefusedFirstNs = now - 5000 * ms;
+    refused.inputRefusedLastNs = now - 5000 * ms;
+    CHECK(Evaluate(refused, now, 0, drawing) == Rebuild::No);
+    refused.inputRefusedLastNs = refused.inputRefusedFirstNs + 999 * ms;
+    CHECK(Evaluate(refused, now, 0, drawing) == Rebuild::No);
+    refused.inputRefusedLastNs = refused.inputRefusedFirstNs + 1000 * ms;
+    CHECK(Evaluate(refused, now, 0, drawing) == Rebuild::InputRefused);
+
+    // A break in drawing (the app paused for 2 s, shouldRender false): the reader filled up, the decoder stopped, and
+    // its keyframe and its refusals from then do not count. Only time since drawing began again does.
+    Drawing resumed;
+    NoteDrawn(&resumed, now - 3000 * ms);
+    NoteDrawn(&resumed, now - 2000 * ms); // a break of 1 s: a new period
+    CHECK(resumed.sinceNs == now - 2000 * ms);
+    NoteDrawn(&resumed, now - 1800 * ms); // 200 ms: the same period
+    CHECK(resumed.sinceNs == now - 2000 * ms);
+    NoteDrawn(&resumed, now - 11 * ms);   // drawing again after 1.8 s
+    CHECK(resumed.sinceNs == now - 11 * ms && resumed.lastNs == now - 11 * ms);
+    State paused;
+    paused.inputRefusedFirstNs = now - 1900 * ms;
+    paused.inputRefusedLastNs = now - 5 * ms;
+    paused.keyframeWithoutOutputNs = now - 1700 * ms;
+    CHECK(Evaluate(paused, now, 0, resumed) == Rebuild::No);
+    // A decoder that still refuses everything and gives nothing is replaced: no picture 500 ms into the new period...
+    CHECK(Evaluate(paused, now - 11 * ms + 499 * ms, 0, {resumed.sinceNs, now + 480 * ms}) == Rebuild::No);
+    CHECK(Evaluate(paused, now - 11 * ms + 500 * ms, 0, {resumed.sinceNs, now + 480 * ms}) ==
+          Rebuild::NoPictureAfterKeyframe);
+    // ... and input refused for 1 s of it.
+    paused.keyframeWithoutOutputNs = 0;
+    paused.inputRefusedLastNs = now - 11 * ms + 999 * ms;
+    CHECK(Evaluate(paused, now + 990 * ms, 0, {resumed.sinceNs, now + 985 * ms}) == Rebuild::No);
+    paused.inputRefusedLastNs = now - 11 * ms + 1000 * ms;
+    CHECK(Evaluate(paused, now + 990 * ms, 0, {resumed.sinceNs, now + 985 * ms}) == Rebuild::InputRefused);
+
+    CHECK(std::string(Text(Rebuild::Failed)) == "it reported an error");
 }
 
 // --- Records --------------------------------------------------------------------------------------------------------
@@ -414,6 +509,7 @@ int main()
     char name[] = "/tmp/lab_test.XXXXXX";
     folder = mkdtemp(name);
     TestOrder();
+    TestDecoderHealth();
     TestPieces();
     TestRing();
     TestFrames();

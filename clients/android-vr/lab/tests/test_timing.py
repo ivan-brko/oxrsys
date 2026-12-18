@@ -38,6 +38,35 @@ class Timing(client.ClientTest):
         self.assertIn(2, [t[REFRESHES] for t in timing])
         self.assertEqual(sum(t[REFRESHES] for t in timing[1:]), firsts[len(timing) - 1] - firsts[0])
 
+    def test_a_decoder_rebuild_keeps_the_reports_right(self):
+        # The first codec goes into its error state and a new one is built (DecoderHealth.h). The pending metadata of
+        # the old codec goes with it; the pictures of the new one are reported as before, each once, with its own
+        # output time.
+        out = self.client(client.order_text(), refreshes=900, keyframe_every=10, codec_error_at=200)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("FAKE codec 2 first input: keyframe", out.log)
+        timing = out.timing
+        self.assertEqual([t[SEQUENCE] for t in timing], list(range(len(timing))))
+        intervals = out.records["intervals"]
+        frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
+        firsts = [i for i, v in enumerate(intervals) if v["acquire_ns"] != 0 and v["end_result"] == 0]
+        self.assertIn(len(firsts) - len(timing), (0, 1))
+        rebuilt_at = min(f["first_receive_ns"] for f in out.records["frames"] if f["fail_picture"] != 0)
+        after = 0
+        for report, i in zip(timing, firsts):
+            shown = intervals[i]
+            self.assertEqual(report[PRESENTATION_NS], shown["presentation_time_us"] * 1000)
+            decoded = frames[shown["presentation_time_us"]]["decoder_output_ns"]
+            wake_to_acquire = shown["acquire_ns"] - decoded - report[BEFORE_WAKE_NS]
+            self.assertGreater(wake_to_acquire, 0)
+            self.assertLess(wake_to_acquire, 50_000_000)
+            after += decoded > rebuilt_at
+        self.assertGreater(after, 400)
+        for report, (before, i) in zip(timing[1:], zip(firsts, firsts[1:])):
+            self.assertEqual(report[REFRESHES], i - before)
+        # The refreshes without a new picture while the decoder was dead count in the first report after it.
+        self.assertGreater(max(t[REFRESHES] for t in timing), 2)
+
     def test_the_normal_build_reports_too(self):
         client.PROGRAM = os.environ["FAKE_NORMAL"]
         try:

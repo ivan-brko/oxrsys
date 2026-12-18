@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "LabOrder.h"
 #include "LabRecorder.h"
 
 #include <lab/lab_motion.h>
@@ -78,6 +79,8 @@ public:
     // At process start, before anything is drawn. filesFolder is ANativeActivity.externalDataPath.
     void TakeOrder(const char* filesFolder);
     bool IsActive() const { return active_; }
+    // The decoder fault that the accepted order asks for. None without an order.
+    DecoderFault DecoderFaultWanted() const { return decoderFault_; }
     // When the room space is known and before the network starts: writes the file headers.
     void Begin(RoomSpace roomSpace);
 
@@ -119,6 +122,7 @@ private:
     void AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
 
     bool active_ = false;
+    DecoderFault decoderFault_ = DecoderFault::None;
     QuestFileHeader header_;
     int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
     std::atomic<ExitReason> endReason_{ExitReason::Unknown};
