@@ -92,6 +92,7 @@ void Controller::ResetGuard()
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    slowCheckNs_ = 0;
     locked_ = false;
     holdPending_ = true;
     holdActive_ = false;
@@ -193,6 +194,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
         unlockedSinceValid_ = true;
         unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         lockedSinceNs_ = 0;
+        slowCheckNs_ = 0;
         leadStableValid_ = leadKnown_;
         leadStableNs_ = leadMedianNs_;
     }
@@ -208,6 +210,7 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    slowCheckNs_ = 0;
     locked_ = false;
     holdActive_ = false; // a retry has no hold: that is once per seeded grid
     // The retry starts clean: no "worse" timer, no raise on trial or blocked from before.
@@ -288,6 +291,36 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
                 return true;
             }
         }
+        // A steady slide, second by second.
+        if (slowCheckNs_ == 0)
+        {
+            slowCheckNs_ = frameNs;
+            slowCheckOffsetNs_ = nextAdjustedNs;
+            slowCount_ = 0;
+        }
+        else if (frameNs - slowCheckNs_ >= 1'000'000'000)
+        {
+            const int64_t movedNs = nextAdjustedNs - slowCheckOffsetNs_;
+            if (std::llabs(movedNs) <= settings_.slowSlideStepNs)
+            {
+                slowCount_ = 0;
+            }
+            else if (movedNs > 0)
+            {
+                slowCount_ = slowCount_ > 0 ? slowCount_ + 1 : 1;
+            }
+            else
+            {
+                slowCount_ = slowCount_ < 0 ? slowCount_ - 1 : -1;
+            }
+            slowCheckNs_ = frameNs;
+            slowCheckOffsetNs_ = nextAdjustedNs;
+            if (std::abs(slowCount_) >= settings_.slowSlideSeconds)
+            {
+                GiveUp(GiveUpReason::Slide, frameNs);
+                return true;
+            }
+        }
         if (frameNs - lockedSinceNs_ >= settings_.fastSlideWindowNs)
         {
             unlockedSinceOffsetNs_ = nextAdjustedNs; // an established lock
@@ -296,6 +329,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     else
     {
         lockedSinceNs_ = 0;
+        slowCheckNs_ = 0;
     }
     if (static_cast<double>(std::llabs(nextAdjustedNs - unlockedSinceOffsetNs_)) >
         settings_.noLockPeriods * static_cast<double>(periodNs))
@@ -547,6 +581,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         // Another headset, or the same one again: its reports count anew, but nothing of the guard is renewed (no new
         // budget, no early retry), or a peer could reconnect its way past the bound. Only the lock in progress ends.
         lockedSinceNs_ = 0;
+        slowCheckNs_ = 0;
         locked_ = false;
         worseSinceNs_ = 0;
         raiseOnTrial_ = false;
@@ -641,8 +676,10 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     }
 
     // Locked as of the last frame: the slower loop (fineGain) for small errors.
-    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, locked_ && frameNs >= fastUntilNs_)),
-                                             -settings_.maxStepNs, settings_.maxStepNs);
+    // Locked as of the last frame: the slower loop (fineGain) for small errors.
+    const bool settled = locked_ && frameNs >= fastUntilNs_;
+    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -settings_.maxStepNs,
+                                             settings_.maxStepNs);
     const int64_t magnitudeNs = std::llabs(errorNs);
     const bool locked = magnitudeNs < settings_.lockedNs || (locked_ && magnitudeNs <= settings_.unlockedNs);
     if (Guard(frameNs, periodNs, offsetNs_ + step, locked))

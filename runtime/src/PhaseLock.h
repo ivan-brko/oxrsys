@@ -119,6 +119,14 @@ struct Settings
     int64_t slideLimitNs = 5'000'000;
     int64_t fastSlideWindowNs = 2'000'000'000; // the same over a shorter time
     int64_t fastSlideLimitNs = 3'000'000;
+    // A steady slide while locked (v3, review SF1): the offset moved more than slowSlideStepNs in the same direction in
+    // each of slowSlideSeconds consecutive locked seconds. 600 ppm, held for 5 s: no clock, and more than a target raise
+    // (0.25 ms per 2 s at most) and the drift (200 ppm) together. Simulated real headsets (Mac pipeline tail, median
+    // steps, sd up to 1.6 ms, +-150 ppm, 600 s, 90 and 120 Hz) did it for at most 4 seconds in a row. A stuck stamp near
+    // the target slides 0.75-3 ms every second with the slower locked loop (D): under the 3 ms in 2 s above, so before
+    // this rule only the 10 s window caught it, after 10-12 ms per retry.
+    int64_t slowSlideStepNs = 600'000;
+    int slowSlideSeconds = 5;
     double budgetPeriods = 1.0;              // |moves since the anchor| <= budgetPeriods x period + budgetPpm x elapsed
     double budgetPpm = 200.0;
     int64_t retryAfterNs = 30'000'000'000;   // first wait after giving up; doubles up to maxRetryAfterNs
@@ -307,6 +315,9 @@ private:
     bool unlockedSinceValid_ = false;
     int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
     int64_t lockedSinceNs_ = 0;      // 0: not locked
+    int64_t slowCheckNs_ = 0;        // steady slide: start of the current second (0: none)
+    int64_t slowCheckOffsetNs_ = 0;  // adjusted offset then
+    int slowCount_ = 0;              // consecutive seconds with a move > slowSlideStepNs, signed by direction
     bool locked_ = false;            // the locked state with its hysteresis
     int64_t gaveUpUntilNs_ = 0;      // 0: not given up
     int64_t retryWaitNs_ = 0;
