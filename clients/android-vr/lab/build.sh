@@ -75,18 +75,20 @@ wait "$GRADLE" || { tail -40 "$OUT/gradle.log"; echo "ERROR: Gradle failed, see 
 # The display rate that the native code of this package asks for at the start: from the CMake cache of the build
 # whose library is in the package (same ELF build ID). The newest cache need not be it: Gradle leaves an up-to-date
 # build of another rate untouched.
-build_id() { "$NDK_BIN/llvm-readelf" -n "$1" | sed -n 's/.*Build ID: //p'; }
+build_id() { { "$NDK_BIN/llvm-readelf" -n "$1" 2>/dev/null || true; } | sed -n 's/.*Build ID: //p'; }
 PACKAGED_SO="$OUT/packaged-liboxrsys_android.so"
 unzip -p "$CLIENT_DIR/app/build/outputs/apk/optimizedRelease/app-optimizedRelease.apk" lib/arm64-v8a/liboxrsys_android.so \
-  >"$PACKAGED_SO"
+  >"$PACKAGED_SO" || true
 PACKAGED_ID="$(build_id "$PACKAGED_SO")"
+rm -f "$PACKAGED_SO"
+[ -n "$PACKAGED_ID" ] || { echo "FAIL the package has no native library with a build ID"; exit 1; }
 CACHE=""
 for SO in "$CLIENT_DIR"/app/build/intermediates/cxx/*/*/obj/arm64-v8a/liboxrsys_android.so; do
   [ "$(build_id "$SO")" = "$PACKAGED_ID" ] || continue
   HASH="$(basename "$(dirname "$(dirname "$(dirname "$SO")")")")"
-  CACHE="$(ls "$CLIENT_DIR"/app/.cxx/*/"$HASH"/arm64-v8a/CMakeCache.txt)"
+  CACHE="$(ls "$CLIENT_DIR"/app/.cxx/*/"$HASH"/arm64-v8a/CMakeCache.txt 2>/dev/null || true)"
 done
-[ -n "$PACKAGED_ID" ] && [ -n "$CACHE" ] || { echo "FAIL the native build of the package is not found"; exit 1; }
+[ -n "$CACHE" ] || { echo "FAIL the native build of the package is not found"; exit 1; }
 grep -q "^OXRSYS_ANDROID_APP_ID:STRING=$ID\$" "$CACHE" || { echo "FAIL the package's native build is not for $ID"; exit 1; }
 RATE="$(sed -n 's/^OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ:STRING=//p' "$CACHE")"
 WANT=72; [ "$MODE" = normal ] || WANT=$LAB_DISPLAY_RATE_HZ

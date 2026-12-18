@@ -210,6 +210,14 @@ class Records(ClientTest):
         errors = {int(n): int(e) for n, e in re.findall(r"FAKE codec (\d+) deleted after (\d+) error returns", out.log)}
         return made, errors
 
+    def race_codecs(self, out):
+        """The H.264 codec of a codec change and the H.265 one of a rebuild that raced it, by number."""
+        avc = [int(n) for n in re.findall(r"FAKE codec (\d+) made: \S*avc", out.log)]
+        hevc = [int(n) for n in re.findall(r"FAKE codec (\d+) made: \S*hevc", out.log)]
+        self.assertEqual((len(avc), len(hevc)), (1, 2), "one H.264 codec, and the first and the rebuild's H.265 ones")
+        self.assertEqual(hevc[0], 1)
+        return avc[0], hevc[1]
+
     def pictures_at_the_end(self, out):
         return sum(f["decoder_output_ns"] != 0 for f in out.records["frames"][-60:])
 
@@ -347,11 +355,13 @@ class Records(ClientTest):
         # thread has made an H.264 decoder. That one is not taken out for the fallback.
         out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_error_at=50, codec_start_ms=300,
                           codec_start_fails=1, switch_codec_on_rebuild=1)
-        self.assertIn("FAKE codec 2 does not start", out.log)
+        # The worker and the network thread make their codecs at about the same time, in either order.
+        avc, hevc = self.race_codecs(out)
+        self.assertIn(f"FAKE codec {hevc} does not start", out.log)
         self.assertIn("Video codec changed from 0 to 1; recreating decoder", out.log)
         self.assertNotIn("the old one is shut down first", out.log)
         self.assertEqual(self.codecs(out)[0], 3)
-        self.assertIn("FAKE codec 3 first input: keyframe", out.log)
+        self.assertIn(f"FAKE codec {avc} first input: keyframe", out.log)
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
     def test_rebuild_races_a_codec_change(self):
@@ -363,7 +373,9 @@ class Records(ClientTest):
         self.assertIn("Video codec changed from 0 to 1; recreating decoder", out.log)
         self.assertIn("the new one is not used", out.log)
         self.assertEqual(self.codecs(out)[0], 3)
-        self.assertIn("FAKE codec 3 first input: keyframe", out.log)
+        avc, hevc = self.race_codecs(out)
+        self.assertIn(f"FAKE codec {avc} first input: keyframe", out.log)
+        self.assertNotIn(f"FAKE codec {hevc} first input", out.log)
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
     def test_rebuild_in_the_middle_of_a_keyframe(self):

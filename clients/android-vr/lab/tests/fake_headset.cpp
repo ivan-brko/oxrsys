@@ -106,12 +106,14 @@ struct Options
     long strict_parameters = 0; // 1: a keyframe slice without both parameter sets in its buffer puts the codec into
                                 // its error state, as the Quest's decoder seems to do
     long first_input_after_us = 0; // a new codec has its first input buffer only this long after start
-    long codec_start_ms = 0;    // starting a codec after the first one takes so long
+    long codec_start_ms = 0;    // starting a codec after the first one, of the first one's kind, takes so long
     long codec_limit = 0;       // while the first codec exists, no other starts if that makes more than so many
     long cut_first_keyframe = 0; // 1: the first keyframe comes without its VPS (SPS for H.264), as a decoder built in
                                  // the middle of a keyframe gets it
     long codec_stop_ms = 0;     // stopping the first codec takes so long
-    long codec_start_fails = 0; // so many codecs after the first one do not start
+    long codec_start_fails = 0; // so many codecs after the first one, of the first one's kind, do not start. A codec of
+                                // the other kind (an H.264 one after a change from H.265) starts at once and works, so
+                                // that a rebuild that races a codec change always loses to it
     long h264_from = 0;         // the Mac sends H.264 from this frame on (from a keyframe)
     long switch_codec_on_rebuild = 0; // 1: the Mac changes to H.264 as soon as the client asks for a new decoder
     long rebuild_mid_keyframe = 0; // 1: the first keyframe after the client asks for a new decoder is cut after its
@@ -744,6 +746,8 @@ static long codecsMade = 0;
 static long codecsAlive = 0;
 static bool firstCodecAlive = false;
 
+static bool IsAvc(const std::string& name) { return name.find("avc") != std::string::npos; }
+static int firstCodecKind = -1; // IsAvc of codec 1
 static AMediaCodec* MakeCodec(std::string name, bool refuses)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
@@ -751,11 +755,14 @@ static AMediaCodec* MakeCodec(std::string name, bool refuses)
     codec->number = ++codecsMade;
     ++codecsAlive;
     firstCodecAlive = firstCodecAlive || codec->number == 1;
-    Log("FAKE codec %ld made", codec->number);
+    if (codec->number == 1) firstCodecKind = IsAvc(codec->name);
+    Log("FAKE codec %ld made: %s", codec->number, codec->name.c_str());
     return codec;
 }
 
 static bool Faulty(const AMediaCodec* codec) { return codec->number == 1; }
+// Slow and failing starts are for the new decoders of a rebuild: those of the first codec's kind.
+static bool SlowKind(const AMediaCodec* codec) { return codec->number > 1 && (int)IsAvc(codec->name) == firstCodecKind; }
 
 extern "C"
 {
@@ -787,7 +794,7 @@ media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* for
 }
 media_status_t AMediaCodec_start(AMediaCodec* codec)
 {
-    if (codec->number > 1 && options.codec_start_ms)
+    if (SlowKind(codec) && options.codec_start_ms)
     {
         Log("FAKE codec %ld starts slowly", codec->number);
         std::this_thread::sleep_for(std::chrono::milliseconds(options.codec_start_ms));
@@ -795,7 +802,7 @@ media_status_t AMediaCodec_start(AMediaCodec* codec)
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
         static long startsFailed = 0;
-        if (codec->number > 1 && startsFailed < options.codec_start_fails)
+        if (SlowKind(codec) && startsFailed < options.codec_start_fails)
         {
             ++startsFailed;
             Log("FAKE codec %ld does not start", codec->number);
