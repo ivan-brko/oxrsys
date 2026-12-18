@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <future>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -25,6 +26,7 @@
 
 #include "LabPerf.h"
 #include "LabRun.h"
+#include "LabSurface.h"
 #if OXRSYS_LAB_MOTION
 #include "LabMotion.h"
 #endif
@@ -638,6 +640,55 @@ private:
     uint64_t labImageCacheGeneration_ = 0;
     uint64_t labImageUses_ = 0;
     lab::PerfStats labPerfStats_;
+
+    // Lab option "surface" (LabSurface.h): the decoder writes into a surface swapchain, read by the compositor when it
+    // composes; nothing is drawn by the app while there is video. Session start, frame thread.
+    bool LabCreateSurfaceSwapchain();
+    void LabDestroySurfaceSwapchain();
+    // The picture the compositor is expected to take for this refresh, with its pose. False: no video on the surface,
+    // the normal path draws (the local shell).
+    bool LabSurfaceFrame(XrTime displayTime);
+    // The layer of this refresh: one projection view per eye, each half of the surface, or a quad per eye once the
+    // runtime has refused the projection layer.
+    uint32_t LabSurfaceLayers(XrCompositionLayerProjectionView views[2], XrCompositionLayerQuad quads[2],
+                              const XrCompositionLayerBaseHeader** layers, uint32_t layerCount);
+    void LabSurfaceEnded(XrTime displayTime, XrResult endResult, bool submitted);
+    int64_t LabSurfaceSteadyNs(XrTime time) const { return time - labSurfaceXrMinusSteadyNs_; }
+    PFN_xrCreateSwapchainAndroidSurfaceKHR xrCreateSwapchainAndroidSurfaceKHR_ = nullptr;
+    JavaVM* labJavaVm_ = nullptr;
+    bool labSurfaceAvailable_ = false;           // asked for, and the runtime has the extensions
+    XrSwapchain labSurfaceSwapchain_ = XR_NULL_HANDLE;
+    ANativeWindow* labSurfaceWindow_ = nullptr;  // a reference of ours (ANativeWindow_fromSurface)
+    int32_t labSurfaceWidth_ = 0;
+    int32_t labSurfaceHeight_ = 0;
+    int64_t labSurfaceXrMinusSteadyNs_ = 0;
+    bool labSurfaceQuads_ = false;               // the runtime refused the projection layer of the surface
+    bool labSurfaceLayer_ = false;               // this refresh submits the surface
+    lab::SurfaceChoice labSurfaceChoice_;        // of this refresh
+    int64_t labSurfaceSeenReleaseNs_ = 0;        // newest release seen by the frame loop
+    bool labSurfaceNewPicture_ = false;          // this refresh submits a picture for the first time
+    int32_t labStreamEncodedWidth_ = 0;          // of the stream configuration: the decoder's picture
+    int32_t labStreamEncodedHeight_ = 0;
+    bool labSurfaceStreamWarned_ = false;
+    struct LabSurfaceTiming
+    {
+        int64_t ptsUs = 0;
+        int64_t wakeNs = 0;
+        uint32_t refreshes = 0;
+        int64_t wakeLeadNs = 0;
+        int64_t displayPeriodNs = 0;
+    };
+    // FrameTimings that wait for their pictures' decoder output, oldest first: a picture submitted ahead of its release
+    // has none yet. One goes to the Mac per refresh.
+    std::deque<LabSurfaceTiming> labSurfaceTimings_;
+
+    // Lab option "metrics": XR_META_performance_metrics counters with every stats line.
+    void LabStartMetrics();
+    std::string LabMetricsText();
+    PFN_xrEnumeratePerformanceMetricsCounterPathsMETA xrEnumeratePerformanceMetricsCounterPathsMETA_ = nullptr;
+    PFN_xrSetPerformanceMetricsStateMETA xrSetPerformanceMetricsStateMETA_ = nullptr;
+    PFN_xrQueryPerformanceMetricsCounterMETA xrQueryPerformanceMetricsCounterMETA_ = nullptr;
+    std::vector<std::pair<XrPath, std::string>> labMetricsCounters_;
 #endif
 };
 

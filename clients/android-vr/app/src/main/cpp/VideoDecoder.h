@@ -66,6 +66,9 @@ public:
         uint32_t maxHeight = 0;
         protocol::VideoCodec codec = protocol::VideoCodec::H265;
         uint64_t generation = 0;
+#if OXRSYS_LAB
+        ANativeWindow* surface = nullptr; // lab option "surface": the codec writes here, without an image reader
+#endif
     };
     struct Parts
     {
@@ -118,6 +121,16 @@ public:
     // (AImage_deleteAsync), which closes it.
     bool AcquireFrame(DecodedFrame* outFrame, int (*releasePrevious)(void*), void* context);
     void ReleaseFrame();
+
+#if OXRSYS_LAB
+    // Lab option "surface" (LabSurface.h), before the first Initialize: every codec of this decoder writes into the
+    // surface of a surface swapchain, which the caller keeps until the decoder is shut down. A surface has one producer
+    // at a time, so a new codec is never configured beside the old one: Initialize takes the old one out first, and a
+    // rebuild goes the way of DetachForRebuild. Pictures go into the surface at their time (lab::Surface().PlanRelease);
+    // AcquireFrame has none.
+    void UseSurface(ANativeWindow* surface) { surface_ = surface; }
+    bool UsesSurface() const { return surface_ != nullptr; }
+#endif
 
     bool IsInitialized() const { return codec_ != nullptr; }
     protocol::VideoCodec GetCodec() const { return activeCodec_; }
@@ -172,6 +185,8 @@ private:
     std::atomic<uint32_t> skippedFramesBeforeAcquire_{0};
 #if OXRSYS_LAB
     std::atomic<bool> labBufferLogged_{false};
+    ANativeWindow* surface_ = nullptr;
+    void ReleaseIntoSurface(ssize_t bufferIndex, int64_t ptsUs, int64_t outputNs);
 #endif
     // Health of the current codec (decoder_health::State), and what the log has said about it
     std::atomic<bool> failed_{false};

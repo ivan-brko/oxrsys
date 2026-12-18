@@ -13,6 +13,7 @@
 #include <Protocol.h>
 #if OXRSYS_LAB
 #include "LabRun.h"
+#include "LabSurface.h"
 #endif
 
 #define LOG_TAG "OXRSys-Decoder"
@@ -198,6 +199,16 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     plan.maxWidth = maxWidth;
     plan.maxHeight = maxHeight;
     plan.codec = codec;
+#if OXRSYS_LAB
+    plan.surface = surface_;
+    if (surface_ != nullptr && codec_ != nullptr)
+    {
+        // The surface takes the new codec only once the old one has let it go.
+        Parts old;
+        Detach(&old);
+        Release(&old);
+    }
+#endif
     Parts parts;
     if (!Prepare(plan, &parts))
     {
@@ -235,6 +246,9 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
     AImageReader* newImageReader = nullptr;
     ANativeWindow* newOutputWindow = nullptr;
     AMediaCodec* newCodec = nullptr;
+#if OXRSYS_LAB
+    const bool toSurface = plan.surface != nullptr;
+#endif
 
     auto cleanupLocal = [&]() {
         if (newCodec != nullptr)
@@ -251,6 +265,15 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
         }
     };
 
+#if OXRSYS_LAB
+    if (toSurface)
+    {
+        newOutputWindow = plan.surface; // the caller's, not released here
+        LOGI("LAB surface: the decoder writes into the surface swapchain, max %ux%u", newMaxWidth, newMaxHeight);
+    }
+    else
+    {
+#endif
     // Create AImageReader as the output surface for MediaCodec.
     // We use AHardwareBuffer from the decoded AImage for zero-copy GPU rendering
     // via EGLImage + GL_TEXTURE_EXTERNAL_OES. This avoids CPU YUV access which
@@ -283,6 +306,7 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
     {
         LOGI("LAB decoder image reader: %ux%u format=0x%x maxImages=3 usage=default", newMaxWidth, newMaxHeight,
              static_cast<unsigned>(AIMAGE_FORMAT_YUV_420_888));
+    }
     }
 #endif
 
@@ -425,6 +449,12 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
     parts->imageReader = newImageReader;
     parts->outputWindow = newOutputWindow;
     parts->codec = newCodec;
+#if OXRSYS_LAB
+    if (toSurface)
+    {
+        newOutputWindow = nullptr; // the codec's output is not this decoder's to release
+    }
+#endif
     LOGI("%s decoder started with AImageReader surface: %ux%u mime=%s maxInput=%llu",
          CodecDisplayName(videoCodec), width, height, mimeType,
          (unsigned long long)maxInputSize);
@@ -471,6 +501,12 @@ void VideoDecoder::Detach(Parts* old)
     {
         outputThread_.join();
     }
+#if OXRSYS_LAB
+    if (surface_ != nullptr && codec_ != nullptr)
+    {
+        lab::Surface().ProducerGone();
+    }
+#endif
 
     if (currentImage_ != nullptr)
     {
@@ -525,6 +561,9 @@ bool VideoDecoder::PlanRebuild(Plan* plan) const
     plan->maxHeight = maxHeight_;
     plan->codec = activeCodec_;
     plan->generation = generation_;
+#if OXRSYS_LAB
+    plan->surface = surface_;
+#endif
     return true;
 }
 
@@ -793,6 +832,14 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
         const int64_t outputTimeNs = SteadyClockNowNs();
         NoteDecoderOutput(info.presentationTimeUs, outputTimeNs);
 #if OXRSYS_LAB
+        if (surface_ != nullptr)
+        {
+            ReleaseIntoSurface(bufferIndex, info.presentationTimeUs, outputTimeNs);
+            releasedCount++;
+            continue;
+        }
+#endif
+#if OXRSYS_LAB
         lab::Records().DecoderOutput(info.presentationTimeUs, outputTimeNs);
 #endif
         // Release to surface (render = true) so AImageReader receives the frame
@@ -803,6 +850,34 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
 
     return releasedCount;
 }
+
+#if OXRSYS_LAB
+// Into the surface swapchain at the picture's time, as ALVR releases its decoder's output
+// (alvr/client_core/src/video_decoder/android.rs, MIT licence). Only the output thread releases: the frame loop never
+// waits for it. Never more than lab::kSurfaceMaxQueued untaken pictures, so that the synchronous queue always has a free
+// buffer; one more is dropped instead.
+void VideoDecoder::ReleaseIntoSurface(ssize_t bufferIndex, int64_t ptsUs, int64_t outputNs)
+{
+    lab::Records().DecoderOutput(ptsUs, outputNs);
+    int64_t timestampNs = 0;
+    if (!lab::Surface().PlanRelease(ptsUs, outputNs, &timestampNs))
+    {
+        AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(bufferIndex), false);
+        lab::Surface().Dropped();
+        return;
+    }
+    const int64_t callNs = SteadyClockNowNs();
+    const media_status_t released =
+        AMediaCodec_releaseOutputBufferAtTime(codec_, static_cast<size_t>(bufferIndex), timestampNs);
+    const int64_t queuedNs = SteadyClockNowNs();
+    if (released != AMEDIA_OK)
+    {
+        NoteError("releaseOutputBufferAtTime", released);
+        return;
+    }
+    lab::Surface().Released({ptsUs, timestampNs, queuedNs, outputNs}, queuedNs - callNs);
+}
+#endif
 
 void VideoDecoder::OutputThreadMain()
 {
