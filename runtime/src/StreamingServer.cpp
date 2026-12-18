@@ -199,12 +199,14 @@ bool IsGraphicsContextValid(const GraphicsContext& context)
     return false;
 }
 
-// The headset's display rate from ClientConnect: one of the rates a Quest offers, else the server's own. A peer that
-// reports any other number would otherwise set the frame grid's period (and reseed it) to whatever it likes.
+// The headset's display rate from ClientConnect: one of the rates the settings accept (Config.cpp,
+// IsSupportedRefreshRate), else the server's own. A peer that reports any other number would otherwise set the frame
+// grid's period (and reseed it) to whatever it likes.
 uint32_t NegotiatedRefreshHz(uint32_t reportedHz, uint32_t serverHz)
 {
     switch (reportedHz)
     {
+    case 60:
     case 72:
     case 80:
     case 90:
