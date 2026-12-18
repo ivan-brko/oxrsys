@@ -123,6 +123,11 @@ struct Settings
     double marginQuantile = 0.02; // of the on-time waits in the window: what a picture needs after its stamp
     double lagSkippedShare = 0.5; // more of the reports skipped a wake: raise by two steps at once, without a trial
     int64_t worseAfterNs = 10'000'000'000;
+    // Locked must cost less than free running by this much, or it counts as worse: the window's estimates are noisy
+    // (review of pl3d: the locked side read 0.6 ms low on average, up to 2.9 ms in a noisy pipeline), and a lock that
+    // saves less than this is not worth its moves. Over 5 seeds of 24 pipelines: the excess over the better of locked
+    // and free 0.053 -> 0.026 ms, no lock given up that saved more (r4 sweep).
+    int64_t keepMarginNs = 250'000;
     // Giving up (see above).
     double noLockPeriods = 0.75;             // moved this many periods since last locked
     int64_t slideWindowNs = 10'000'000'000;  // locked this long, but moved more than slideLimitNs in that time
@@ -212,6 +217,7 @@ struct Stats
     uint32_t lateReports = 0;      // decoded after the wake-up it was aimed at (shown one refresh later)
     uint32_t refreshes = 0;        // refreshes that the used reports cover
     uint32_t repeatedRefreshes = 0; // of these, the ones without a new picture
+    uint32_t unsentRepeats = 0;     // of these, the ones for which the Mac sent no frame (see Controller::NoteSent)
     uint32_t skippedWakes = 0;     // reports decoded a whole period or more before their wake: the picture was not
                                    // usable at the first wake after its stamp (it is usable only some time later)
     bool errorKnown = false;
@@ -245,6 +251,11 @@ public:
 
     // Any thread (the control receive thread). Invalid reports are counted and dropped.
     void Push(const Report& report);
+
+    // Any thread (the encoder's): a frame with this presentationTimeNs went to the headset. Once any is noted, a
+    // repeated refresh for which the Mac sent no frame (the app did not submit one, or the encoder dropped it) is no
+    // miss of the lock's (see Use).
+    void NoteSent(int64_t presentationTimeNs);
 
     // Pacing thread, once per frame, right after the wait for the deadline: frameNs is the time of this frame (the Mac's
     // steady clock), periodNs the grid's period. Returns the time to add to the next deadline, in [-maxStep, maxStep].
@@ -319,6 +330,8 @@ private:
     uint32_t pendingInvalid_ = 0;     // guarded
     uint32_t pendingInvalidLeads_ = 0; // guarded
     std::vector<Report> draining_;    // pacing thread
+    std::vector<int64_t> pendingSent_; // guarded: NoteSent
+    std::vector<int64_t> drainingSent_; // pacing thread
 
     // Pacing thread from here on.
     static constexpr size_t kHistory = 2048; // 23 s at 90 Hz, 17 s at 120 Hz: more than the slide window
@@ -335,6 +348,12 @@ private:
     std::vector<int64_t> margins_;  // each report's decodedBeforeWake (see AdaptTarget)
     std::vector<int64_t> marginScratch_;
     std::vector<int64_t> lateScratch_;
+    // NoteSent: the newest frames sent, oldest first, and the newest used report's presentation time.
+    static constexpr size_t kSent = 256; // 2 s at 120 Hz: more than a report's way back
+    std::array<int64_t, kSent> sent_ = {};
+    size_t sentNext_ = 0;
+    size_t sentCount_ = 0;
+    int64_t lastShownNs_ = 0;           // 0: none since the reports were forgotten
     size_t repeatNext_ = 0;
     size_t repeatCount_ = 0;
     int64_t lastAdaptNs_ = 0;

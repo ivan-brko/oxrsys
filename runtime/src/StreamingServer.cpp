@@ -4225,6 +4225,11 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
                            nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec,
                            &pacer) && sent;
     }
+    if (sent && phaseLock_ != nullptr)
+    {
+        // A repeat on the headset with no frame sent for it is the app's or the encoder's, not the phase lock's.
+        phaseLock_->NoteSent(frame.timestampNs);
+    }
     if (frame.labToken != 0)
     {
         sent = sent && firstWriteNs != 0;

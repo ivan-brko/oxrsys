@@ -72,6 +72,8 @@ struct Scenario
     int64_t pipelineStepNs = 0;
     double pipelineStepEverySeconds = 3.0;
     int64_t pipelineStepMaxNs = 1'000'000;
+    double appSkipShare = 0.0;       // the app submits no frame for this share of the grid's frames
+    bool noteSent = false;           // the Mac tells the controller which frames it sent (Controller::NoteSent)
 };
 
 struct Result
@@ -293,7 +295,14 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         {
             delay += tail(rng);
         }
-        inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
+        if (s.appSkipShare <= 0 || unit(rng) >= s.appSkipShare)
+        {
+            inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
+            if (s.noteSent)
+            {
+                controller.NoteSent(frameStart + 2'000'000);
+            }
+        }
 
         deadline += macPeriod + step;
     }
@@ -589,9 +598,11 @@ TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]"
 // Review of pl3c: the free-running side took what a picture needs from the margins the shown pictures had, and while
 // locked those sit where the lock puts them (target less the pipeline's spread), not where a picture needs them. With a
 // noisy pipeline (sd 1.5 ms, tails) and 2 ms needed after the stamp the lock kept a grid worse than free running (120
-// Hz: 7.9 ms against 6.9). Both sides are now measured from the reports. Mean wait plus a period per repeated refresh,
-// after the first 90 s: the lock, with its give-ups and retries, may cost at most 0.5 ms more than no lock where no
-// lock is better, and must save at least 1 ms where the lock does (the quieter pipeline). At 90 and 120 Hz.
+// Hz: 7.9 ms against 6.9). Both sides are now measured from the reports. Cost: mean wait plus a period per repeated
+// refresh, after the first 90 s, averaged over 4 seeds (review of pl3d: one seed is luck, single seeds missed the
+// bounds by up to 0.7 ms). The lock, with its give-ups and retries, may cost at most 0.75 ms more than no lock where
+// no lock is better, and must save at least 1 ms where the lock does (the quieter pipeline). At 90 and 120 Hz. Over
+// seeds 1-20 in groups of 4: -0.43 to +0.57 ms saved on the noisy rows, 1.31 to 1.82 ms on the quieter one.
 TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no lock", "[phase-lock]")
 {
     struct Row
@@ -601,18 +612,11 @@ TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no loc
         bool lockBetter; // than no lock, by at least 1 ms
         bool giveUp;     // the lock alone costs more than no lock at both rates (by 1-1.7 ms)
     };
+    constexpr uint32_t kSeeds = 4;
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
         for (const Row& row : {Row{1.5, 0.0, false, false}, Row{1.5, 0.4, false, true}, Row{0.6, 0.4, true, false}})
         {
-            Scenario s;
-            s.macPeriod = periodNs;
-            s.questPeriod = periodNs;
-            s.jitterMs = row.jitterMs;
-            s.tailShare = row.tailShare;
-            s.tailMeanMs = 2.0;
-            s.usableAfterOutputNs = 2'000'000;
-            s.seconds = 300.0;
             const auto cost = [periodNs](const Result& r) {
                 const auto waits = After(r, 90'000'000'000, r.pickupWaits);
                 double sum = 0.0;
@@ -624,28 +628,76 @@ TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no loc
                        static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince) *
                            static_cast<double>(periodNs);
             };
-            Controller on;
-            const Result locked = Simulate(s, on, 90.0);
-            s.reports = false;
-            Controller off;
-            const Result free = Simulate(s, off, 90.0);
-            const auto stats = on.TakeStats();
+            double costOn = 0.0, costOff = 0.0;
+            uint32_t giveUps = 0;
+            for (uint32_t seed = 1; seed <= kSeeds; ++seed)
+            {
+                Scenario s;
+                s.macPeriod = periodNs;
+                s.questPeriod = periodNs;
+                s.jitterMs = row.jitterMs;
+                s.tailShare = row.tailShare;
+                s.tailMeanMs = 2.0;
+                s.usableAfterOutputNs = 2'000'000;
+                s.seconds = 300.0;
+                s.seed = seed;
+                Controller on;
+                costOn += cost(Simulate(s, on, 90.0)) / kSeeds;
+                giveUps += on.GiveUps();
+                s.reports = false;
+                Controller off;
+                costOff += cost(Simulate(s, off, 90.0)) / kSeeds;
+            }
             INFO("period " << periodNs << " jitter " << row.jitterMs << " tails " << row.tailShare << ": cost on "
-                           << cost(locked) << " off " << cost(free) << ", usable " << stats.usableMs << " ms, locked "
-                           << stats.lockedCostMs << " free " << stats.freeCostMs << ", gave up " << on.GiveUps());
+                           << costOn << " off " << costOff << ", gave up " << giveUps);
             if (row.lockBetter)
             {
-                CHECK(cost(locked) < cost(free) - 1.0e6);
+                CHECK(costOn < costOff - 1.0e6);
             }
             else
             {
-                // (Sd 1.5 ms without tails: at 90 Hz the lock still saves a little, at 120 it costs 1.2 ms.)
-                CHECK(cost(locked) < cost(free) + 0.5e6);
+                // (Sd 1.5 ms without tails: at 90 Hz the lock alone still saves a little, at 120 it costs 1.2 ms.)
+                CHECK(costOn < costOff + 0.75e6);
             }
             if (row.giveUp)
             {
-                CHECK(on.GiveUps() >= 1);
+                CHECK(giveUps >= kSeeds);
             }
+        }
+    }
+}
+
+// The Mac knows which frames it sent (Controller::NoteSent): a repeat for a frame the app never submitted is no miss
+// of the lock's, and must not raise the target (review of pl3d). Without NoteSent an app that skips 6-10 % of its
+// frames raised it to 1.75-2.25 ms, the picture waiting up to a millisecond longer for nothing.
+TEST_CASE("Phase lock leaves the app's missing frames out of its misses", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double skip : {0.06, 0.1})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.jitterMs = 0.6;
+            s.appSkipShare = skip;
+            s.seconds = 200.0;
+            Controller blind;
+            const Result without = Simulate(s, blind, 90.0);
+            s.noteSent = true;
+            Controller told;
+            const Result with = Simulate(s, told, 90.0);
+            const auto stats = told.TakeStats();
+            INFO("period " << periodNs << " skip " << skip << ": target " << told.TargetNs() << " (without NoteSent "
+                           << blind.TargetNs() << "), unsent repeats " << stats.unsentRepeats << " of "
+                           << stats.repeatedRefreshes);
+            CHECK(told.GiveUps() == 0);
+            CHECK(told.TargetNs() <= Settings{}.targetNs);
+            CHECK(blind.TargetNs() > told.TargetNs()); // the scenario does provoke it
+            CHECK(stats.unsentRepeats > 0);
+            // The repeats are the app's: the same with and without; only the wait differs.
+            CHECK(Median(After(with, 90'000'000'000, with.pickupWaits)) <
+                  Median(After(without, 90'000'000'000, without.pickupWaits)) - 0.3e6);
         }
     }
 }

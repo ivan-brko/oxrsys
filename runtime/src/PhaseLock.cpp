@@ -447,6 +447,15 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     return false;
 }
 
+void Controller::NoteSent(int64_t presentationTimeNs)
+{
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    if (presentationTimeNs > 0 && pendingSent_.size() < kMaxPending)
+    {
+        pendingSent_.push_back(presentationTimeNs);
+    }
+}
+
 void Controller::Push(const Report& report)
 {
     std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -581,10 +590,28 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     // Repeated refreshes: a late picture is usually overtaken by the next one and never reported, so only the
     // headset's count of refreshes without a new picture shows the misses.
     const bool freeze = report.refreshes > settings_.freezeRefreshes;
+    // Repeats for which the Mac sent no frame are no misses of the lock's: the grid's slots since the picture shown
+    // before, less the frames sent in them. (A late picture overtaken by the next one was sent: its repeat counts.)
+    uint32_t unsent = 0;
+    if (!freeze && report.refreshes > 1 && sentCount_ > 0 && lastShownNs_ > 0 &&
+        report.presentationTimeNs > lastShownNs_)
+    {
+        const int64_t slots = (report.presentationTimeNs - lastShownNs_ + periodNs / 2) / periodNs;
+        int64_t sentIn = 0;
+        for (size_t i = 0; i < sentCount_; ++i)
+        {
+            const int64_t sent = sent_[(sentNext_ + kSent - 1 - i) % kSent];
+            sentIn += sent > lastShownNs_ && sent <= report.presentationTimeNs ? 1 : 0;
+        }
+        unsent = static_cast<uint32_t>(
+            std::clamp<int64_t>(slots - sentIn, 0, static_cast<int64_t>(report.refreshes) - 1));
+    }
+    lastShownNs_ = std::max(lastShownNs_, report.presentationTimeNs);
     if (!freeze)
     {
         stats_.refreshes += report.refreshes;
         stats_.repeatedRefreshes += report.refreshes - 1;
+        stats_.unsentRepeats += unsent;
     }
     // Decoded a whole period or more before the wake that showed it: by its stamp it was there one wake earlier, so
     // it was not usable then. Every picture of a lock at too small a margin does this, without a single repeat. Counted
@@ -594,7 +621,7 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     skipped_[repeatNext_] = skipped ? 1 : 0;
     // How long it waited for the wake that showed it (see AdaptTarget).
     margins_[repeatNext_] = report.decodedBeforeWakeNs;
-    repeats_[repeatNext_] = freeze ? 0 : report.refreshes;
+    repeats_[repeatNext_] = freeze ? 0 : report.refreshes - unsent;
     repeatNext_ = (repeatNext_ + 1) % settings_.repeatWindow;
     repeatCount_ = std::min(repeatCount_ + 1, settings_.repeatWindow);
 }
@@ -657,12 +684,13 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
             (skipped_[i] != 0 ? late : onTime).push_back(skipped_[i] != 0 ? margins_[i] - periodNs : margins_[i]);
             // Consecutive reports: their difference is the jitter's step (a report after a repeat is not next to the
             // one before it).
-            if (havePrevious && repeats_[i] == 1)
+            if (havePrevious && repeats_[i] == 1 && skipped_[i] == 0)
             {
                 jitterStepNs += static_cast<double>(std::llabs(margins_[i] - previous));
                 ++steps;
             }
-            havePrevious = true;
+            // A picture that skipped a wake (a lock at too small a margin) is a period further: no step of the jitter.
+            havePrevious = skipped_[i] == 0;
             previous = margins_[i];
         }
         lockedWaitNs /= static_cast<double>(std::max<size_t>(count, 1));
@@ -684,11 +712,15 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     stats_.usableMs = static_cast<double>(usableNs) / 1e6;
     stats_.lockedCostMs = lockedCost / 1e6;
     stats_.freeCostMs = freeCost / 1e6;
-    // Only once raising cannot help any more: at the highest target, or after a raise that did not pay.
-    const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_;
-    if (lockedCost > freeCost && cannotRaise)
+    // Only once raising cannot help any more: at the highest target, after a raise that did not pay, or with too few
+    // misses for a raise (review of pl3d: else a lock between 1 and 4 % repeats never judged its cost).
+    const bool wouldRaise =
+        share > settings_.raiseRepeatShare ||
+        static_cast<double>(skipped) > settings_.lagSkippedShare * static_cast<double>(repeatCount_);
+    const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_ || !wouldRaise;
+    if (lockedCost > freeCost - static_cast<double>(settings_.keepMarginNs) && cannotRaise)
     {
-        if (!raiseRetried_ && targetNs_ < settings_.maxTargetNs)
+        if (!raiseRetried_ && targetNs_ < settings_.maxTargetNs && wouldRaise)
         {
             // Worse while raises are blocked: a trial did not pay, which a noisy window can also make it look (a
             // pipeline with tails at 90 Hz gave up at 1.5 ms where 3 ms saved a millisecond). One more trial before
@@ -772,6 +804,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         std::fill(repeats_.begin(), repeats_.end(), 0);
         std::fill(skipped_.begin(), skipped_.end(), 0);
         lastMismatchNs_ = 0;
+        lastShownNs_ = 0;
         // Another headset, or the same one again: its reports count anew, but nothing of the guard is renewed (no new
         // budget, no early retry), or a peer could reconnect its way past the bound. Only the lock in progress ends.
         lockedSinceNs_ = 0;
@@ -787,11 +820,19 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         draining_.swap(pending_);
+        drainingSent_.swap(pendingSent_);
         stats_.invalid += pendingInvalid_;
         pendingInvalid_ = 0;
         stats_.invalidLeads += pendingInvalidLeads_;
         pendingInvalidLeads_ = 0;
     }
+    for (int64_t sent : drainingSent_)
+    {
+        sent_[sentNext_] = sent;
+        sentNext_ = (sentNext_ + 1) % kSent;
+        sentCount_ = std::min(sentCount_ + 1, kSent);
+    }
+    drainingSent_.clear();
     for (const Report& report : draining_)
     {
         Use(report, frameNs, periodNs);
