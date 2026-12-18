@@ -4228,6 +4228,9 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
     if (sent && phaseLock_ != nullptr)
     {
         // A repeat on the headset with no frame sent for it is the app's or the encoder's, not the phase lock's.
+        // Every path that sends video must call this: a frame sent without it, or one counted here whose send failed
+        // in part and that the headset still showed, makes the lock leave real misses out (at most refreshes - 1 per
+        // report, see PhaseLock Use).
         phaseLock_->NoteSent(frame.timestampNs);
     }
     if (frame.labToken != 0)
