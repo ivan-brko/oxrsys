@@ -123,6 +123,13 @@ struct Options
                                 // + kXrMinusMonotonic): xrWaitFrame returns so long before the predicted display time.
                                 // 0: XrTime counts refreshes from kXrBase
     long mac_reads_v1 = 0;      // 1: the fake Mac reads FrameTiming as a Mac of version 1 does, the first 24 bytes
+    long perf_ext = 1;          // the runtime has XR_EXT_performance_settings
+    long thread_ext = 1;        // the runtime has XR_KHR_android_thread_settings
+    long perf_notice_at = 0;    // the runtime says that the GPU gets warm, and 10 refreshes later that the CPU is slow
+    long buffers = 3;           // buffers behind the image reader, handed out in turn; new ones with every new reader
+    long native_fence = 1;      // EGL has EGL_ANDROID_native_fence_sync
+    long fence_fails = 0;       // and still makes no fence
+    long image_fails = 0;       // the first so many EGLImages cannot be made
 } options;
 
 static std::string folder;
@@ -959,7 +966,96 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool)
     decoderWake.notify_all();
     return AMEDIA_OK;
 }
-media_status_t AImageReader_new(int32_t, int32_t, int32_t, int32_t, AImageReader** reader) { *reader = (AImageReader*)1; return AMEDIA_OK; }
+// The pictures and their buffers. A picture that goes back to the decoder while the GPU may still read it is counted:
+// glFinish or a fence made after the last draw must come between. Only the previous picture, which AcquireFrame gives
+// back, is judged; at the decoder's shutdown the client gives its picture back without either, as before.
+struct FakeImage
+{
+    int buffer;
+    int64_t us;
+};
+struct Gpu
+{
+    std::mutex mutex;
+    long readers = 0;              // AImageReader_new
+    long handedOut = 0;            // pictures acquired
+    std::map<FakeImage*, bool> images; // live pictures
+    bool acquiring = false;        // between acquireLatestImage and the first look at the new picture: the release
+    FakeImage* acquired = nullptr; // the newest picture
+    long sequence = 0;             // GL commands that count: draws, glFinish, fences
+    long finished = 0;             // sequence of the last glFinish
+    std::map<int, long> lastDraw;  // buffer -> sequence of its last draw
+    int boundBuffer = -1;          // the buffer of the video texture
+    long finishes = 0, unsafe = 0, shutdownReleases = 0, wrongBinding = 0, destroyedBound = 0;
+    long imagesMade = 0, imagesDestroyed = 0, fencesMade = 0, fencesUsed = 0, mostBuffersHeld = 0;
+    std::map<int, long> refs;      // buffer -> references the client holds
+    std::map<long, int> imageBuffer; // EGLImage -> buffer; erased when destroyed
+    long nextImage = 0;
+    struct Fence { long sequence; bool flushed; };
+    std::map<long, Fence> syncs;   // EGLSync -> fence
+    long nextSync = 0;
+    std::map<int, long> fenceFds;  // fd -> sequence
+} gpu;
+static char bufferMemory[64];
+static AHardwareBuffer* BufferHandle(int buffer) { return (AHardwareBuffer*)&bufferMemory[buffer % 64]; }
+static int BufferOf(const AHardwareBuffer* handle) { return (int)((const char*)handle - bufferMemory); }
+
+static void GiveBack(AImage* image, int fenceFd)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    auto* fake = (FakeImage*)image;
+    if (gpu.images.erase(fake) == 0)
+    {
+        Log("FAKE ERROR a picture given back twice");
+        return;
+    }
+    long safeFrom = gpu.finished;
+    if (fenceFd >= 0)
+    {
+        const auto found = gpu.fenceFds.find(fenceFd);
+        if (found == gpu.fenceFds.end())
+        {
+            Log("FAKE ERROR a fence fd that EGL did not make");
+        }
+        else
+        {
+            safeFrom = std::max(safeFrom, found->second);
+            gpu.fenceFds.erase(found);
+            ++gpu.fencesUsed;
+        }
+        close(fenceFd); // AImage_deleteAsync owns it
+    }
+    if (!gpu.acquiring)
+    {
+        ++gpu.shutdownReleases;
+    }
+    else if (gpu.lastDraw[fake->buffer] > safeFrom)
+    {
+        ++gpu.unsafe;
+    }
+    delete fake;
+}
+
+static void GpuSummary()
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    long refsLeft = 0;
+    for (const auto& [buffer, count] : gpu.refs) refsLeft += count;
+    Log("FAKE gpu: pictures=%ld readers=%ld unsafe_releases=%ld shutdown_releases=%ld glFinish=%ld images_made=%ld "
+        "images_destroyed=%ld wrong_binding=%ld destroyed_bound=%ld buffer_refs_left=%ld fences_made=%ld fences_used=%ld "
+        "fence_fds_left=%zu most_buffers_held=%ld",
+        gpu.handedOut, gpu.readers, gpu.unsafe, gpu.shutdownReleases, gpu.finishes, gpu.imagesMade,
+        gpu.imagesDestroyed, gpu.wrongBinding, gpu.destroyedBound, refsLeft, gpu.fencesMade, gpu.fencesUsed,
+        gpu.fenceFds.size(), gpu.mostBuffersHeld);
+}
+
+media_status_t AImageReader_new(int32_t, int32_t, int32_t, int32_t, AImageReader** reader)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    ++gpu.readers;
+    *reader = (AImageReader*)1;
+    return AMEDIA_OK;
+}
 void AImageReader_delete(AImageReader*) {}
 media_status_t AImageReader_getWindow(AImageReader*, ANativeWindow** window) { *window = (ANativeWindow*)1; return AMEDIA_OK; }
 media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
@@ -972,17 +1068,50 @@ media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
     }
     acquiredUs = pictures.back();
     pictures.clear();
-    *image = (AImage*)1;
+    std::lock_guard<std::mutex> gpuLock(gpu.mutex);
+    // The decoder writes into the buffers in turn; a new reader has buffers of its own.
+    const int buffer = (int)((gpu.readers * options.buffers + gpu.handedOut++ % options.buffers) % 64);
+    for (const auto& [held, live] : gpu.images)
+    {
+        if (held->buffer == buffer) Log("FAKE ERROR the decoder writes into a buffer that the client still holds");
+    }
+    auto* fake = new FakeImage{buffer, acquiredUs};
+    gpu.images[fake] = true;
+    gpu.acquired = fake;
+    gpu.acquiring = true;
+    *image = (AImage*)fake;
     return AMEDIA_OK;
 }
-void AImage_delete(AImage*) {}
-media_status_t AImage_getHardwareBuffer(const AImage*, AHardwareBuffer** buffer) { *buffer = (AHardwareBuffer*)1; return AMEDIA_OK; }
-media_status_t AImage_getTimestamp(const AImage*, int64_t* timeNs) { *timeNs = acquiredUs * 1000; return AMEDIA_OK; }
+void AImage_delete(AImage* image) { GiveBack(image, -1); }
+void AImage_deleteAsync(AImage* image, int releaseFenceFd) { GiveBack(image, releaseFenceFd); }
+media_status_t AImage_getHardwareBuffer(const AImage* image, AHardwareBuffer** buffer)
+{
+    *buffer = BufferHandle(((const FakeImage*)image)->buffer);
+    return AMEDIA_OK;
+}
+media_status_t AImage_getTimestamp(const AImage* image, int64_t* timeNs)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    gpu.acquiring = false; // the picture before has gone back
+    *timeNs = ((const FakeImage*)image)->us * 1000;
+    return AMEDIA_OK;
+}
 media_status_t AImage_getWidth(const AImage*, int32_t* width) { *width = 3360; return AMEDIA_OK; }
 media_status_t AImage_getHeight(const AImage*, int32_t* height) { *height = 1760; return AMEDIA_OK; }
 media_status_t AImage_getCropRect(const AImage*, AImageCropRect* rect) { *rect = {0, 0, 3360, 1760}; return AMEDIA_OK; }
-void AHardwareBuffer_acquire(AHardwareBuffer*) {}
-void AHardwareBuffer_release(AHardwareBuffer*) {}
+void AHardwareBuffer_acquire(AHardwareBuffer* buffer)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    ++gpu.refs[BufferOf(buffer)];
+    long held = 0;
+    for (const auto& [handle, count] : gpu.refs) held += count > 0 ? 1 : 0;
+    gpu.mostBuffersHeld = std::max(gpu.mostBuffersHeld, held);
+}
+void AHardwareBuffer_release(AHardwareBuffer* buffer)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    if (--gpu.refs[BufferOf(buffer)] < 0) Log("FAKE ERROR a buffer released more often than acquired");
+}
 void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc* description)
 {
     *description = {};
@@ -1006,8 +1135,91 @@ EGLContext eglGetCurrentContext() { return currentContext; }
 EGLBoolean eglDestroyContext(EGLDisplay, EGLContext) { return EGL_TRUE; }
 EGLBoolean eglTerminate(EGLDisplay) { return EGL_TRUE; }
 EGLint eglGetError() { return 0; }
+const char* eglQueryString(EGLDisplay, EGLint name)
+{
+    if (name != EGL_EXTENSIONS) return "";
+    return options.native_fence ? "EGL_KHR_image_base EGL_ANDROID_get_native_client_buffer EGL_KHR_fence_sync "
+                                  "EGL_ANDROID_native_fence_sync"
+                                : "EGL_KHR_image_base EGL_ANDROID_get_native_client_buffer";
+}
 static void* AnyHandle() { return (void*)1; }
-__eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*) { return (__eglMustCastToProperFunctionPointerType)AnyHandle; }
+static EGLClientBuffer GetNativeClientBuffer(const AHardwareBuffer* buffer) { return (EGLClientBuffer)buffer; }
+static EGLImageKHR CreateImage(EGLDisplay, EGLContext, EGLenum target, EGLClientBuffer buffer, const EGLint*)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    if (target != EGL_NATIVE_BUFFER_ANDROID) Log("FAKE ERROR an image of something else than a buffer");
+    if (options.image_fails > 0)
+    {
+        --options.image_fails;
+        return EGL_NO_IMAGE_KHR;
+    }
+    ++gpu.imagesMade;
+    gpu.imageBuffer[++gpu.nextImage] = BufferOf((const AHardwareBuffer*)buffer);
+    return (EGLImageKHR)gpu.nextImage;
+}
+static EGLBoolean DestroyImage(EGLDisplay, EGLImageKHR image)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    if (gpu.imageBuffer.erase((long)image) == 0) Log("FAKE ERROR an image destroyed that does not exist");
+    ++gpu.imagesDestroyed;
+    return EGL_TRUE;
+}
+static void ImageTargetTexture(GLenum, GLeglImageOES image)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    const auto found = gpu.imageBuffer.find((long)image);
+    if (found == gpu.imageBuffer.end())
+    {
+        ++gpu.destroyedBound;
+        return;
+    }
+    gpu.boundBuffer = found->second;
+    if (gpu.acquired == nullptr || gpu.images.count(gpu.acquired) == 0 || gpu.acquired->buffer != found->second)
+    {
+        ++gpu.wrongBinding;
+    }
+}
+static EGLSyncKHR CreateSync(EGLDisplay, EGLenum type, const EGLint* attributes)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    if (!options.native_fence || options.fence_fails || type != EGL_SYNC_NATIVE_FENCE_ANDROID ||
+        attributes == nullptr || attributes[0] != EGL_SYNC_NATIVE_FENCE_FD_ANDROID ||
+        attributes[1] != EGL_NO_NATIVE_FENCE_FD_ANDROID)
+    {
+        return EGL_NO_SYNC_KHR;
+    }
+    gpu.syncs[++gpu.nextSync] = {++gpu.sequence, false};
+    ++gpu.fencesMade;
+    return (EGLSyncKHR)gpu.nextSync;
+}
+static EGLBoolean DestroySync(EGLDisplay, EGLSyncKHR sync)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    return gpu.syncs.erase((long)sync) == 1 ? EGL_TRUE : EGL_FALSE;
+}
+static EGLint DupNativeFenceFd(EGLDisplay, EGLSyncKHR sync)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    const auto found = gpu.syncs.find((long)sync);
+    if (found == gpu.syncs.end() || !found->second.flushed)
+    {
+        return EGL_NO_NATIVE_FENCE_FD_ANDROID; // as on Android: the fd exists once the fence has been flushed
+    }
+    const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    gpu.fenceFds[fd] = found->second.sequence;
+    return fd;
+}
+__eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name)
+{
+    const std::string wanted = name;
+    const std::map<std::string, void*> functions = {
+        {"eglGetNativeClientBufferANDROID", (void*)GetNativeClientBuffer}, {"eglCreateImageKHR", (void*)CreateImage},
+        {"eglDestroyImageKHR", (void*)DestroyImage}, {"glEGLImageTargetTexture2DOES", (void*)ImageTargetTexture},
+        {"eglCreateSyncKHR", (void*)CreateSync}, {"eglDestroySyncKHR", (void*)DestroySync},
+        {"eglDupNativeFenceFDANDROID", (void*)DupNativeFenceFd}};
+    const auto found = functions.find(wanted);
+    return (__eglMustCastToProperFunctionPointerType)(found != functions.end() ? found->second : (void*)AnyHandle);
+}
 void glActiveTexture(GLenum) {}
 void glAttachShader(GLuint, GLuint) {}
 void glBindBuffer(GLenum, GLuint) {}
@@ -1028,10 +1240,24 @@ void glDeleteShader(GLuint) {}
 void glDeleteTextures(GLsizei, const GLuint*) {}
 void glDeleteVertexArrays(GLsizei, const GLuint*) {}
 void glDisable(GLenum) {}
-void glDrawArrays(GLenum, GLint, GLsizei) {}
+void glDrawArrays(GLenum, GLint, GLsizei)
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    if (gpu.boundBuffer >= 0) gpu.lastDraw[gpu.boundBuffer] = ++gpu.sequence; // it may sample the video texture
+}
 void glEnable(GLenum) {}
 void glEnableVertexAttribArray(GLuint) {}
-void glFinish() {}
+void glFinish()
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    ++gpu.finishes;
+    gpu.finished = ++gpu.sequence;
+}
+void glFlush()
+{
+    std::lock_guard<std::mutex> lock(gpu.mutex);
+    for (auto& [sync, fence] : gpu.syncs) fence.flushed = true;
+}
 void glFramebufferTexture2D(GLenum, GLenum, GLenum, GLuint, GLint) {}
 static void Names(GLsizei count, GLuint* names) { for (GLsizei i = 0; i < count; ++i) names[i] = 1; }
 void glGenBuffers(GLsizei n, GLuint* names) { Names(n, names); }
@@ -1064,6 +1290,24 @@ static const char* const kExtensions[] = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME
                                           XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME,
                                           XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
 static bool timespecEnabled = false;
+static bool perfEnabled = false, threadEnabled = false;
+static int perfNoticesSent = 0;
+static std::atomic<int> nextThreadNumber{1000};
+extern "C" pid_t gettid(void)
+{
+    static thread_local const int number = nextThreadNumber++;
+    return number;
+}
+static XrResult SetPerformanceLevel(XrSession, XrPerfSettingsDomainEXT domain, XrPerfSettingsLevelEXT level)
+{
+    Log("FAKE performance level %s %d", domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? "cpu" : "gpu", (int)level);
+    return XR_SUCCESS;
+}
+static XrResult SetApplicationThread(XrSession, XrAndroidThreadTypeKHR type, uint32_t thread)
+{
+    Log("FAKE thread type %d, thread %u", (int)type, thread);
+    return XR_SUCCESS;
+}
 
 // On its stand, not quite still, and neither level nor in the middle of the room.
 static void RealHead(lab::Pose* head)
@@ -1162,14 +1406,19 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrCreateHandTrackerEXT") *function = (PFN_xrVoidFunction)CreateHandTracker;
     if (wanted == "xrDestroyHandTrackerEXT") *function = (PFN_xrVoidFunction)DestroyHandTracker;
     if (wanted == "xrLocateHandJointsEXT") *function = (PFN_xrVoidFunction)LocateHandJoints;
+    if (wanted == "xrPerfSettingsSetPerformanceLevelEXT" && perfEnabled) *function = (PFN_xrVoidFunction)SetPerformanceLevel;
+    if (wanted == "xrSetAndroidApplicationThreadKHR" && threadEnabled) *function = (PFN_xrVoidFunction)SetApplicationThread;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
 {
-    *count = options.rates ? 4 : options.timespec ? 3 : 2;
+    std::vector<const char*> names(kExtensions, kExtensions + (options.rates ? 4 : options.timespec ? 3 : 2));
+    if (options.perf_ext) names.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (options.thread_ext) names.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    *count = (uint32_t)names.size();
     for (uint32_t i = 0; i < capacity && i < *count; ++i)
     {
-        strcpy(properties[i].extensionName, kExtensions[i]);
+        strcpy(properties[i].extensionName, names[i]);
     }
     return XR_SUCCESS;
 }
@@ -1178,11 +1427,21 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
     {
         timespecEnabled |= strcmp(info->enabledExtensionNames[i], kExtensions[2]) == 0;
+        perfEnabled |= strcmp(info->enabledExtensionNames[i], XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0;
+        threadEnabled |= strcmp(info->enabledExtensionNames[i], XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME) == 0;
     }
+    Log("FAKE performance settings %s, thread settings %s", perfEnabled ? "enabled" : "not enabled",
+        threadEnabled ? "enabled" : "not enabled");
     *instance = (XrInstance)1;
     return XR_SUCCESS;
 }
-XrResult xrDestroyInstance(XrInstance) { Log("FAKE xrDestroyInstance"); FlushFiles(); return XR_SUCCESS; }
+XrResult xrDestroyInstance(XrInstance)
+{
+    GpuSummary();
+    Log("FAKE xrDestroyInstance");
+    FlushFiles();
+    return XR_SUCCESS;
+}
 XrResult xrGetSystem(XrInstance, const XrSystemGetInfo*, XrSystemId* system) { *system = 1; return XR_SUCCESS; }
 XrResult xrGetSystemProperties(XrInstance, XrSystemId, XrSystemProperties* properties)
 {
@@ -1242,6 +1501,19 @@ XrResult xrReleaseSwapchainImage(XrSwapchain, const XrSwapchainImageReleaseInfo*
 
 XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 {
+    // Two notices: the GPU gets warm, and later the CPU cannot keep up with the rendering.
+    if (perfEnabled && options.perf_notice_at != 0 && perfNoticesSent < 2 &&
+        refresh >= options.perf_notice_at + 10 * perfNoticesSent)
+    {
+        const bool first = perfNoticesSent++ == 0;
+        auto* notice = (XrEventDataPerfSettingsEXT*)event;
+        *notice = {XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT};
+        notice->domain = first ? XR_PERF_SETTINGS_DOMAIN_GPU_EXT : XR_PERF_SETTINGS_DOMAIN_CPU_EXT;
+        notice->subDomain = first ? XR_PERF_SETTINGS_SUB_DOMAIN_THERMAL_EXT : XR_PERF_SETTINGS_SUB_DOMAIN_RENDERING_EXT;
+        notice->fromLevel = first ? XR_PERF_SETTINGS_NOTIF_LEVEL_NORMAL_EXT : XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT;
+        notice->toLevel = first ? XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT : XR_PERF_SETTINGS_NOTIF_LEVEL_IMPAIRED_EXT;
+        return XR_SUCCESS;
+    }
     if (sessionStates.empty())
     {
         return XR_EVENT_UNAVAILABLE;
@@ -1255,7 +1527,11 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
-    if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
+    if (frameThread == std::thread::id{})
+    {
+        frameThread = std::this_thread::get_id();
+        Log("FAKE the frame loop is thread %d", gettid());
+    }
     const long late = options.real_time ? std::min<long>(options.mac_late_us, basePeriodNs / 1000) : 0;
     if (late > 0) usleep(late);
     MacFrame();
@@ -1418,7 +1694,8 @@ int main(int count, char** arguments)
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
         OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
-        OPTION(xr_lead_us), OPTION(mac_reads_v1)};
+        OPTION(xr_lead_us), OPTION(mac_reads_v1),
+        OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

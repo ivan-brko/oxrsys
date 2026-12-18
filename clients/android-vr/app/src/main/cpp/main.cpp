@@ -103,6 +103,10 @@ void android_main(struct android_app* app)
     AppState appState;
 #if OXRSYS_LAB
     lab::TheRun().TakeOrder(app->activity->externalDataPath);
+    if (lab::TheRun().IsActive()) // without an accepted order a lab build is the normal app
+    {
+        lab::TakePerfOptions(app->activity->externalDataPath);
+    }
 #endif
 
     if (!appState.xrApp.Initialize(app))

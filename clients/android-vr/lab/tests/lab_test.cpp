@@ -4,6 +4,7 @@
 #include "DecoderHealth.h"
 #include "LabMotion.h"
 #include "LabOrder.h"
+#include "LabPerf.h"
 #include "LabRecorder.h"
 #include "LabRun.h"
 
@@ -504,6 +505,75 @@ static void TestConstantPath()
     CHECK(Near(none[0], path.head.pose) && Near(none[1], path.head.pose));
 }
 
+// --- Lab options of LabPerf.h ----------------------------------------------------------------------------------------
+
+static std::string Described(const std::string& text)
+{
+    PerfOptions options;
+    std::string reason;
+    return ParsePerfOptions(text, &options, &reason) ? options.Describe() : "refused: " + reason;
+}
+
+static void TestPerf()
+{
+    CHECK(Described("") == "none");
+    CHECK(Described(" \n") == "none");
+    CHECK(Described("p1") == "cpu=high gpu=high");
+    CHECK(Described("p1boost") == "cpu=boost gpu=boost");
+    CHECK(Described("p2") == "fence cache");
+    CHECK(Described("p3") == "thread");
+    CHECK(Described("p1,p2 p3\n") == "cpu=high gpu=high fence cache thread");
+    CHECK(Described("cpu=save gpu=low") == "cpu=save gpu=low");
+    CHECK(Described("p1 cpu=boost") == "cpu=boost gpu=high"); // the later word counts
+    CHECK(Described("watch\tfence") == "watch fence");
+    CHECK(Described("cache") == "cache");
+    CHECK(Described("P1") == "refused: unknown word 'P1'");
+    CHECK(Described("cpu=max") == "refused: unknown word 'cpu=max'");
+    CHECK(Described("cpu=") == "refused: unknown word 'cpu='");
+    CHECK(Described("fence;cache") == "refused: unknown word 'fence;cache'");
+
+    PerfOptions options;
+    options.cache = true;
+    std::string reason;
+    CHECK(!ParsePerfOptions("fence nonsense", &options, &reason) && options.cache && !options.fence);
+    CHECK(!options.UsesPerfSettings());
+    options.watch = true;
+    CHECK(options.UsesPerfSettings());
+    CHECK(PerfOptions{25, -1}.UsesPerfSettings() && PerfOptions{-1, 0}.UsesPerfSettings());
+
+    const std::string file = folder + "/lab-perf.txt";
+    CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::None);
+    std::ofstream(file) << "p2\n";
+    CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::Accepted && options.Describe() == "fence cache");
+    CHECK(Exists(file)); // kept for the next start
+    std::ofstream(file) << std::string(257, ' ');
+    CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::Refused && reason == "too long");
+    std::ofstream(file) << std::string(256, ' ');
+    CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::Accepted && options.Describe() == "none");
+    unlink(file.c_str());
+
+    PerfStats stats;
+    CHECK(!stats.Due(1000, 100));
+    CHECK(!stats.Due(1099, 100));
+    CHECK(stats.Due(1100, 100));
+    CHECK(!stats.Due(1150, 100));
+    for (int64_t us = 100; us >= 1; --us)
+    {
+        stats.Add(PerfStats::WakeToEnd, us * 1000);
+    }
+    stats.Add(PerfStats::Import, 7000);
+    stats.Add(PerfStats::Import, -1); // a clock that went back is left out
+    stats.CountImageMade();
+    stats.CountImageReused();
+    stats.CountImageReused();
+    stats.CountFence(true);
+    stats.CountFence(false);
+    CHECK(stats.Report() == "wake_end_us=50/90/100 n=100 render_us=- acquire_us=- import_us=7/7/7 n=1 images_made=1 "
+                            "images_reused=2 fences=1 fence_failures=1");
+    CHECK(stats.Report() == "wake_end_us=- render_us=- acquire_us=- import_us=- images_made=0 images_reused=0 fences=0 "
+                            "fence_failures=0");
+}
+
 int main()
 {
     char name[] = "/tmp/lab_test.XXXXXX";
@@ -517,6 +587,7 @@ int main()
     TestMoved();
     TestStartClock();
     TestConstantPath();
+    TestPerf();
     std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
 }
