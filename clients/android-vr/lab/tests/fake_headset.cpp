@@ -649,7 +649,12 @@ static void SurfaceCompose(int64_t nowNs)
             if (distance < best) best = distance, nearest = us;
         }
         if (nearest == surface.shown.us) ++surface.match;
-        else ++surface.mismatch;
+        else
+        {
+            if (surface.mismatch++ < 5)
+                Log("FAKE surface: refresh %ld shows picture %lld with the pose of %lld", composition.refresh,
+                    (long long)surface.shown.us, (long long)nearest);
+        }
     }
 }
 

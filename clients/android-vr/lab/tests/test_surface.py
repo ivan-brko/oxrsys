@@ -135,9 +135,7 @@ class Surface(ClientTest):
         self.assertEqual(s["most_ahead_us"], 0)  # due at once
         self.assertGreater(c["ahead"], 560)
         self.assertGreater(s["match"], 560)
-        # A picture held up more than those margins on a busy Mac misses its composition: the client counts that as
-        # the fake does (assertAgrees). On a quiet Mac there were none; under load some 2 to 4 %.
-        self.assertLess(s["mismatch"], 30)
+        self.assertEqual(s["mismatch"], 0)
         shown = {i["presentation_time_us"] for i in out.records["intervals"] if i["presentation_time_us"]}
         self.assertGreater(len(shown), 560)
         # Records: acquire_ns is when the picture went into the surface, so 0 for one submitted before that: only the
@@ -154,8 +152,8 @@ class Surface(ClientTest):
         self.assertClean(out)
         s, c = self.assertAgrees(out)
         self.assertGreater(s["mismatch"], 560)
-        # The surface is made when the first piece comes: the first two pictures may wait in it together, and the
-        # second is then shown at its own refresh.
+        # At the stream start the first two pictures may wait in the surface together (seen in about half the runs),
+        # and the second is then shown at its own refresh.
         self.assertLessEqual(s["match"], 1)
         self.assertLessEqual(s["not_rendered"], 1)
 

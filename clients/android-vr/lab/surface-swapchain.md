@@ -13,9 +13,12 @@ runtime's numbers and not only by ours.
 - The surface swapchain is declared at the size of the decoder's pictures: both eyes side by side, as the server
   announced them (or as a stream configuration changes them). Each eye's `imageRect` is half of that. A view's
   rectangle then means the same whether the runtime measures it in the declared size or in the producer's buffers.
-  - The decoder asks for a surface of its size when it is made. The frame thread makes the surface at the start of
-    its next refresh, with `SYNCHRONOUS | USE_TIMESTAMPS`, and attaches to the VM only while it does.
-  - A new size takes a new decoder and a new surface. The old surface goes only once no codec writes into it.
+  - The client asks for a surface of the announced size when it connects, and a decoder asks for one of its size
+    when it is made. The frame thread makes the surface at the start of its next refresh, with
+    `SYNCHRONOUS | USE_TIMESTAMPS`, and attaches to the VM only while it does. A decoder's thread waits for it (up to
+    250 ms, and only while the frame thread runs refreshes) without the decoder's lock, which the frame thread takes.
+  - A new size takes a new decoder and a new surface. The old codec is stopped without the decoder's lock, and the
+    old surface goes only once no codec writes into it. A rebuild holds the surface while it has no codec in it.
 - MediaCodec writes into that window instead of an `AImageReader`. Its output thread releases each picture with
   `AMediaCodec_releaseOutputBufferAtTime`, as ALVR does (`alvr/client_core/src/video_decoder/android.rs`, MIT). The
   timestamp is the picture's lab id, minus 4 ms. The lab id is the display time of the refresh in which the tracking
@@ -35,7 +38,8 @@ runtime's numbers and not only by ours.
   `lab::SurfaceLatch` models the queue as BufferQueue does with presentation times: first in, first out, with a
   composition 4 ms before the display time. It counts pictures already queued, and also pictures whose render pose has
   come but which the decoder has not given yet. The model expects those after the learned delay from render pose to
-  release, plus two deviations.
+  release, plus two deviations. For a render pose that came before the codec started, the delay counts from the
+  codec's start: that picture waited for the codec, not for the stream.
 - Only the decoder's output thread releases pictures. At most 2 pictures that no composition took are queued; any
   further one is dropped (`surface_dropped`).
 - Rebuilds: the old codec always goes before the new one connects, because a surface has one producer at a time.

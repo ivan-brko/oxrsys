@@ -694,6 +694,21 @@ static void TestSurface()
     choice = latch.Expect(220 * kMs, 221 * kMs); // more than kSurfaceLateNs after it was expected: not any more
     CHECK(choice.found && choice.picture.pts_us == 30);
 
+    // A pose that came before the codec started counts from the codec's start: its picture waited for the codec. So the
+    // next picture is expected after 10 ms, not after 60.
+    latch.Start(kXrMinusSteady, true);
+    Announce(latch, 35, 100 * kMs, 100 * kMs);
+    latch.ProducerConnected(150 * kMs);
+    CHECK(Release(latch, 35, 160 * kMs)); // 60 ms after its pose, 10 ms after the codec's start
+    Announce(latch, 36, 184 * kMs, 170 * kMs);
+    choice = latch.Expect(185 * kMs, 171 * kMs); // latch at 181 ms; expected at 180 ms
+    CHECK(choice.found && !choice.released && choice.picture.pts_us == 36);
+    CHECK(Release(latch, 36, 180 * kMs)); // 10 ms
+    Announce(latch, 37, 215 * kMs + kSurfaceEarlyNs, 200 * kMs);
+    choice = latch.Expect(220 * kMs, 201 * kMs); // latch at 216 ms; expected at 210 ms
+    CHECK(choice.found && !choice.released && choice.picture.pts_us == 37);
+    latch.ProducerDisconnected();
+
     // The codec goes: what it queued is not shown; the picture shown stays.
     latch.Forget();
     Announce(latch, 40, 10 * kMs, 1 * kMs);
@@ -726,15 +741,20 @@ static void TestSurface()
         CHECK(windows.AwaitWindow(3360, 1760, 2000 * kMs) == first);
         frame.join();
         CHECK(!windows.WindowWanted(&w, &h));
-        windows.ProducerConnected();
+        windows.ProducerConnected(0);
         CHECK(windows.AwaitWindow(2880, 1440, 1 * kMs) == nullptr); // another size: the frame thread makes it ...
         CHECK(windows.WindowWanted(&w, &h) && w == 2880 && !windows.MayTakeWindow()); // ... once no codec writes
         windows.ProducerDisconnected();
         CHECK(windows.MayTakeWindow());
         windows.OfferWindow(second, 2880, 1440);
         CHECK(windows.AwaitWindow(2880, 1440, 0) == second);
+        // A rebuild holds the window it had while no codec is in it: then it does not go.
+        CHECK(!windows.HoldWindow(first) && windows.HoldWindow(second) && !windows.MayTakeWindow());
+        windows.ProducerDisconnected();
+        CHECK(windows.MayTakeWindow());
         windows.Stop();
         CHECK(windows.AwaitWindow(2880, 1440, 1000 * kMs) == nullptr && !windows.WindowWanted(&w, &h));
+        CHECK(!windows.HoldWindow(second)); // the option ended
     }
 
     // Off: poses are not kept.
