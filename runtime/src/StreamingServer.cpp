@@ -199,6 +199,22 @@ bool IsGraphicsContextValid(const GraphicsContext& context)
     return false;
 }
 
+// The headset's display rate from ClientConnect: one of the rates a Quest offers, else the server's own. A peer that
+// reports any other number would otherwise set the frame grid's period (and reseed it) to whatever it likes.
+uint32_t NegotiatedRefreshHz(uint32_t reportedHz, uint32_t serverHz)
+{
+    switch (reportedHz)
+    {
+    case 72:
+    case 80:
+    case 90:
+    case 120:
+        return reportedHz;
+    default:
+        return serverHz;
+    }
+}
+
 bool SendAll(SocketHandle socket, const void* data, size_t size)
 {
     const auto* bytes = static_cast<const uint8_t*>(data);
@@ -2231,9 +2247,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         packetDispatchState_->videoUsesTcp = false;
         packetDispatchState_->acceptingPackets = true;
     }
-    uint32_t negotiatedRefresh = clientConnect.refreshRateHz > 0
-        ? clientConnect.refreshRateHz
-        : refreshRateHz_;
+    uint32_t negotiatedRefresh = NegotiatedRefreshHz(clientConnect.refreshRateHz, refreshRateHz_);
     spdlog::info("StreamingServer: WiFi client '{}' refresh report={}Hz server_target={}Hz negotiated={}Hz",
                  clientName,
                  clientConnect.refreshRateHz,
@@ -2596,9 +2610,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         packetDispatchState_->videoUsesTcp = true;
         packetDispatchState_->acceptingPackets = true;
     }
-    uint32_t negotiatedRefresh = clientConnect.refreshRateHz > 0
-        ? clientConnect.refreshRateHz
-        : refreshRateHz_;
+    uint32_t negotiatedRefresh = NegotiatedRefreshHz(clientConnect.refreshRateHz, refreshRateHz_);
     spdlog::info("StreamingServer: USB client '{}' refresh report={}Hz server_target={}Hz negotiated={}Hz",
                  clientName,
                  clientConnect.refreshRateHz,
