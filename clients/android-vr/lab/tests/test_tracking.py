@@ -96,7 +96,10 @@ class Tracking(client.ClientTest):
         self.assertLessEqual(max(s["sent_ns"] for s in samples), exit_ns)
 
     def test_path_drives_every_sample(self):
-        out = self.client(motion_order(), refreshes=PATH_START + 450, real_time=1, hands=1)
+        # The fake Mac draws half a refresh after the frame loop's sample, so that the newest sample it has is mostly
+        # an extra one. At the start of the refresh it nearly always had the frame loop's own: whether an extra one
+        # came first was a race (1-4 pictures of 435), which the client's extra lab work (lab/all-quest) made rarer.
+        out = self.client(motion_order(), refreshes=PATH_START + 450, real_time=1, hands=1, mac_late_us=PERIOD // 2000)
         self.assertEqual(self.exit_reason(out), "SessionStopped")
         start = client.DISPLAY_0 + PATH_START * PERIOD
         self.assertEqual({e[0]: e[1] for e in out.events}["PathStart"], start)

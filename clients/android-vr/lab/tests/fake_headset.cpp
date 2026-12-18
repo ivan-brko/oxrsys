@@ -95,6 +95,7 @@ struct Options
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
     long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
+    long mac_late_us = 0;       // with real_time: the Mac draws this long into the refresh instead of at its start
 } options;
 
 static std::string folder;
@@ -963,11 +964,13 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
     if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
+    const long late = options.real_time ? std::min<long>(options.mac_late_us, kPeriodNs / 1000) : 0;
+    if (late > 0) usleep(late);
     MacFrame();
     std::unique_lock<std::mutex> frameStateLock(frameStateMutex);
     ++refresh;
     frameStateLock.unlock();
-    if (options.real_time) usleep(kPeriodNs / 1000);
+    if (options.real_time) usleep(kPeriodNs / 1000 - late);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
@@ -1109,7 +1112,7 @@ int main(int count, char** arguments)
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency), OPTION(mac_late_us)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
