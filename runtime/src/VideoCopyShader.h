@@ -114,7 +114,9 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
 
 // encoder_input = "nv12" (VideoInputFormat.h): one thread per 2x2 block of the destination. Each of the four
 // pixels gets exactly the colour video_copy_kernel would write; Y is BT.709 video range per pixel, Cb and Cr
-// come from the average of the block's four R'G'B' values (chroma sited at the block centre). The luma
+// come from the average of the block's four R'G'B' values (chroma sited at the block centre: the slots carry
+// ChromaLocation Center, and VideoToolbox then writes chroma_sample_loc_type 1 into the HEVC VUI, checked on
+// macOS 26 / M3 Pro; without that attachment no chroma location is signalled and decoders assume type 0). The luma
 // texture is plane 0 (R8) and the chroma texture plane 1 (RG8, half size) of a 420v surface. The destination
 // origin and size must be even.
 kernel void video_copy_nv12_kernel(texture2d<float, access::sample> sourceTexture [[texture(0)]],
@@ -135,11 +137,17 @@ kernel void video_copy_nv12_kernel(texture2d<float, access::sample> sourceTextur
     {
         for (uint dx = 0; dx < 2u; ++dx)
         {
-            const uint2 pixel = min(block + uint2(dx, dy), params.destinationSize - uint2(1));
+            // A block that runs past an odd destination edge repeats the edge pixel for chroma and writes no
+            // luma outside the destination (the host only uses even sizes; this keeps the other eye intact).
+            const uint2 target = block + uint2(dx, dy);
+            const uint2 pixel = min(target, params.destinationSize - uint2(1));
             const float3 rgb = clamp(video_copy_source_color(sourceTexture, params, pixel).rgb, float3(0.0), float3(1.0));
             sum += rgb;
-            const float y = dot(rgb, lumaWeights);
-            lumaTexture.write(float4((16.0 + 219.0 * y) / 255.0), params.destinationOrigin + block + uint2(dx, dy));
+            if (target.x < params.destinationSize.x && target.y < params.destinationSize.y)
+            {
+                const float y = dot(rgb, lumaWeights);
+                lumaTexture.write(float4((16.0 + 219.0 * y) / 255.0), params.destinationOrigin + target);
+            }
         }
     }
     const float3 rgb = sum * 0.25;
