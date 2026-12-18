@@ -5,7 +5,7 @@
 #include <cstdint>
 
 // Metal source of the encoder's copy kernels (compiled at run time by VideoEncoder.mm): video_copy_kernel
-// (BGRA) and alpha_pack_kernel.
+// (BGRA), video_copy_nv12_kernel (encoder_input = "nv12", VideoInputFormat.h) and alpha_pack_kernel.
 // A header of its own so that a standalone test can compile and run the same source.
 namespace oxrsys::video
 {
@@ -110,6 +110,43 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
         return;
     }
     outputTexture.write(video_copy_source_color(sourceTexture, params, gid), params.destinationOrigin + gid);
+}
+
+// encoder_input = "nv12" (VideoInputFormat.h): one thread per 2x2 block of the destination. Each of the four
+// pixels gets exactly the colour video_copy_kernel would write; Y is BT.709 video range per pixel, Cb and Cr
+// come from the average of the block's four R'G'B' values (chroma sited at the block centre). The luma
+// texture is plane 0 (R8) and the chroma texture plane 1 (RG8, half size) of a 420v surface. The destination
+// origin and size must be even.
+kernel void video_copy_nv12_kernel(texture2d<float, access::sample> sourceTexture [[texture(0)]],
+                                   texture2d<float, access::write> lumaTexture [[texture(1)]],
+                                   texture2d<float, access::write> chromaTexture [[texture(2)]],
+                                   sampler linearSampler [[sampler(0)]],
+                                   constant VideoCopyUniforms& params [[buffer(0)]],
+                                   uint2 gid [[thread_position_in_grid]])
+{
+    const uint2 block = gid * 2u;
+    if (block.x >= params.destinationSize.x || block.y >= params.destinationSize.y)
+    {
+        return;
+    }
+    const float3 lumaWeights = float3(0.2126, 0.7152, 0.0722);
+    float3 sum = float3(0.0);
+    for (uint dy = 0; dy < 2u; ++dy)
+    {
+        for (uint dx = 0; dx < 2u; ++dx)
+        {
+            const uint2 pixel = min(block + uint2(dx, dy), params.destinationSize - uint2(1));
+            const float3 rgb = clamp(video_copy_source_color(sourceTexture, params, pixel).rgb, float3(0.0), float3(1.0));
+            sum += rgb;
+            const float y = dot(rgb, lumaWeights);
+            lumaTexture.write(float4((16.0 + 219.0 * y) / 255.0), params.destinationOrigin + block + uint2(dx, dy));
+        }
+    }
+    const float3 rgb = sum * 0.25;
+    const float y = dot(rgb, lumaWeights);
+    const float cb = (128.0 + 224.0 * (rgb.b - y) / 1.8556) / 255.0;
+    const float cr = (128.0 + 224.0 * (rgb.r - y) / 1.5748) / 255.0;
+    chromaTexture.write(float4(cb, cr, 0.0, 0.0), (params.destinationOrigin + block) / 2u);
 }
 
 struct AlphaPackUniforms

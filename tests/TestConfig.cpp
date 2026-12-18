@@ -679,3 +679,24 @@ dynamic_resolution_min_scale = 0.50
         CHECK(values.dynamicResolutionMinScale == 0.50f);
     }
 }
+
+TEST_CASE("Config encoder_input is bgra by default and takes only bgra or nv12", "[config]")
+{
+    CHECK(ConfigValues{}.encoderInput == "bgra");
+
+    std::istringstream nv12("[streaming]\nencoder_input = \"nv12\"\n");
+    CHECK(ParseConfigToml(nv12).encoderInput == "nv12");
+
+    ConfigValues nv12Defaults;
+    nv12Defaults.encoderInput = "nv12";
+    std::istringstream bgra("[streaming]\nencoder_input = bgra\n");
+    CHECK(ParseConfigToml(bgra, nv12Defaults).encoderInput == "bgra");
+
+    for (const char* refused : {"\"NV12\"", "\"p010\"", "\"420v\"", "\"\"", "1"})
+    {
+        std::istringstream input(std::string("[streaming]\nencoder_input = ") + refused + "\n");
+        CHECK(ParseConfigToml(input, nv12Defaults).encoderInput == "nv12");
+        std::istringstream again(std::string("[streaming]\nencoder_input = ") + refused + "\n");
+        CHECK(ParseConfigToml(again).encoderInput == "bgra");
+    }
+}

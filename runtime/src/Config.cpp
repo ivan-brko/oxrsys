@@ -513,6 +513,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.encoderPreset = value;
             }
         }
+        else if (key == "encoder_input")
+        {
+            value = ParseString(value);
+            if (value == "bgra" || value == "nv12")
+            {
+                values.encoderInput = value;
+            }
+        }
         else if (key == "encoder_10bit")
         {
             values.encoder10Bit = ParseBool(value);
@@ -796,7 +804,7 @@ bool Config::ReloadIfChangedLocked(bool force)
         uint32_t baseEyeHeight = 0;
         RenderBaseEyeResolution(newValues, baseEyeWidth, baseEyeHeight);
         spdlog::info(
-            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
+            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} input={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
             configFilePath,
             newValues.runtimeEnabled,
             newValues.bitrateMbps,
@@ -810,6 +818,7 @@ bool Config::ReloadIfChangedLocked(bool force)
             newValues.keyframeIntervalSec,
             newValues.videoCodec,
             newValues.encoderPreset,
+            newValues.encoderInput,
             newValues.streamingTransport,
             newValues.wifiPeerToPeer,
             newValues.foveatedEncodingPreset,
@@ -965,12 +974,12 @@ void Config::SetupLogging()
     spdlog::info("OXRSys Runtime starting (config from {})", configFilePath);
     spdlog::info("  runtime_enabled={} file_logging={} quest_logcat={}",
                   values_.runtimeEnabled, values_.fileLogging, values_.questLogcat);
-    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
+    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} input={} transport={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
                   values_.renderDevice, baseEyeWidth, baseEyeHeight,
                   values_.bitrateMbps, values_.fovDegrees, values_.refreshRateHz,
                   values_.resolutionScale, values_.dynamicResolutionMinScale,
                   values_.keyframeIntervalSec,
-                  values_.encoderPreset, values_.streamingTransport,
+                  values_.encoderPreset, values_.encoderInput, values_.streamingTransport,
                   values_.wifiPeerToPeer,
                   values_.foveatedEncodingPreset, values_.clientFoveationPreset,
                   values_.clientUpscaling, values_.clientSharpening, values_.clientReprojectionMode,

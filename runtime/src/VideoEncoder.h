@@ -176,13 +176,15 @@ public:
     }
     uint32_t GetInFlightFrameCount() const { return inFlightFrameCount_.load(); }
 
+    bool Nv12Input() const { return nv12Input_; } // encoder_input = "nv12" in use (after Initialize)
 private:
     bool EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
                          bool stereo, bool eyesSideBySide);
     struct BufferSlot
     {
         void* pixelBuffer = nullptr;      // CVPixelBufferRef
-        void* metalTexture = nullptr;     // CVMetalTextureRef
+        void* metalTexture = nullptr;     // CVMetalTextureRef: BGRA, or plane 0 (Y) with encoder_input = "nv12"
+        void* chromaTexture = nullptr;    // CVMetalTextureRef: plane 1 (CbCr) with encoder_input = "nv12", else null
         void* tmpLeftTexture = nullptr;   // id<MTLTexture>
         void* tmpRightTexture = nullptr;  // id<MTLTexture>
         void* foveatedScratchTexture = nullptr; // id<MTLTexture>
@@ -242,6 +244,7 @@ private:
         void* scaler = nullptr;           // MPSImageBilinearScale*
         void* copyPipeline = nullptr;      // id<MTLComputePipelineState>
         void* copySampler = nullptr;       // id<MTLSamplerState>
+        void* nv12CopyPipeline = nullptr;  // id<MTLComputePipelineState>, encoder_input = "nv12" only
         void* foveationPipeline = nullptr; // id<MTLComputePipelineState>
         void* foveationSampler = nullptr;  // id<MTLSamplerState>
         void* alphaPackPipeline = nullptr; // id<MTLComputePipelineState>
@@ -264,6 +267,7 @@ private:
     bool packedAlpha_ = false;
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
+    bool nv12Input_ = false;     // encoder_input = "nv12" granted (VideoInputFormat.h), decided in Initialize
     std::atomic<bool> inProcessTenBitActive_{false};
     std::atomic<bool> helperTenBitActive_{false};
 
