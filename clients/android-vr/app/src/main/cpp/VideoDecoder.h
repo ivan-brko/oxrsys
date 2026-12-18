@@ -124,12 +124,13 @@ public:
 
 #if OXRSYS_LAB
     // Lab option "surface" (LabSurface.h), before the first Initialize: every codec of this decoder writes into the
-    // surface of a surface swapchain, which the caller keeps until the decoder is shut down. A surface has one producer
-    // at a time, so a new codec is never configured beside the old one: Initialize takes the old one out first, and a
-    // rebuild goes the way of DetachForRebuild. Pictures go into the surface at their time (lab::Surface().PlanRelease);
-    // AcquireFrame has none.
-    void UseSurface(ANativeWindow* surface) { surface_ = surface; }
-    bool UsesSurface() const { return surface_ != nullptr; }
+    // surface of a surface swapchain of its pictures' size, which the caller has waited for without the decoder's lock
+    // (lab::Surface().AwaitWindow); Initialize fails without it. A surface has one producer at a time, so a new codec
+    // is never configured beside the old one: Initialize takes the old one out first, and a rebuild goes the way of
+    // DetachForRebuild. Pictures go into the surface at their time (lab::Surface().PlanRelease); AcquireFrame has
+    // none. Off again: the next Initialize makes an image reader.
+    void UseSurface(bool on) { surfaceMode_ = on; }
+    bool UsesSurface() const { return surfaceMode_; }
 #endif
 
     bool IsInitialized() const { return codec_ != nullptr; }
@@ -185,8 +186,10 @@ private:
     std::atomic<uint32_t> skippedFramesBeforeAcquire_{0};
 #if OXRSYS_LAB
     std::atomic<bool> labBufferLogged_{false};
-    ANativeWindow* surface_ = nullptr;
+    bool surfaceMode_ = false;
+    ANativeWindow* surface_ = nullptr; // of codec_
     void ReleaseIntoSurface(ssize_t bufferIndex, int64_t ptsUs, int64_t outputNs);
+    static void OnSurfaceRendered(AMediaCodec* codec, void* context, int64_t mediaTimeUs, int64_t systemNano);
 #endif
     // Health of the current codec (decoder_health::State), and what the log has said about it
     std::atomic<bool> failed_{false};

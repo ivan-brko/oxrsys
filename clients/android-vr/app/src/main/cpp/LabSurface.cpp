@@ -3,6 +3,7 @@
 #include "LabSurface.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,85 @@ void SurfaceLatch::Stop()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     on_ = false;
+    window_ = nullptr;
+    windowWidth_ = windowHeight_ = 0;
+    wantedWidth_ = wantedHeight_ = 0;
+    windowChanged_.notify_all();
+}
+
+ANativeWindow* SurfaceLatch::AwaitWindow(int32_t width, int32_t height, int64_t timeoutNs)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!on_ || width <= 0 || height <= 0)
+    {
+        return nullptr;
+    }
+    wantedWidth_ = width;
+    wantedHeight_ = height;
+    const auto ready = [&] { return !on_ || (window_ != nullptr && windowWidth_ == width && windowHeight_ == height); };
+    windowChanged_.wait_for(lock, std::chrono::nanoseconds(timeoutNs), ready);
+    return on_ && window_ != nullptr && windowWidth_ == width && windowHeight_ == height ? window_ : nullptr;
+}
+
+bool SurfaceLatch::WindowWanted(int32_t* width, int32_t* height) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    *width = wantedWidth_;
+    *height = wantedHeight_;
+    return on_ && wantedWidth_ > 0 && (window_ == nullptr || wantedWidth_ != windowWidth_ || wantedHeight_ != windowHeight_);
+}
+
+bool SurfaceLatch::MayTakeWindow() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return producers_ == 0;
+}
+
+void SurfaceLatch::OfferWindow(ANativeWindow* window, int32_t width, int32_t height)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    window_ = window;
+    windowWidth_ = window != nullptr ? width : 0;
+    windowHeight_ = window != nullptr ? height : 0;
+    // A new surface has a new queue.
+    pictures_.clear();
+    submissions_.clear();
+    currentSeq_ = 0;
+    currentPtsUs_ = 0;
+    windowChanged_.notify_all();
+}
+
+void SurfaceLatch::ProducerConnected()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++producers_;
+}
+
+void SurfaceLatch::ProducerDisconnected()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    producers_ = std::max(producers_ - 1, 0);
+}
+
+void SurfaceLatch::Rendered(int64_t ptsUs, int64_t renderedNs)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const Queued& queued : pictures_)
+    {
+        if (queued.picture.pts_us != ptsUs)
+        {
+            continue;
+        }
+        CountLocked(&SurfaceCounts::rendered);
+        if (queued.shown)
+        {
+            CountLocked(&SurfaceCounts::model_shown);
+        }
+        const int64_t after = renderedNs - queued.picture.release_ns;
+        period_.rendered_after_release_ns = std::max(period_.rendered_after_release_ns, after);
+        total_.rendered_after_release_ns = std::max(total_.rendered_after_release_ns, after);
+        return;
+    }
 }
 
 bool SurfaceLatch::IsOn() const
@@ -165,7 +245,8 @@ void SurfaceLatch::AdvanceLocked(int64_t nowNs)
         }
         if (taken >= 0)
         {
-            const Queued& shown = pictures_[queue[static_cast<size_t>(taken)].index];
+            Queued& shown = pictures_[queue[static_cast<size_t>(taken)].index];
+            shown.shown = true;
             currentSeq_ = shown.seq;
             currentPtsUs_ = shown.picture.pts_us;
         }
@@ -361,12 +442,14 @@ void SurfaceLatch::Forget()
 
 std::string Describe(const SurfaceCounts& counts)
 {
-    char text[256];
+    char text[384];
     std::snprintf(text, sizeof(text),
                   "surface_released=%u surface_dropped=%u surface_match=%u surface_mismatch=%u surface_none=%u "
-                  "surface_ahead=%u surface_slow=%u surface_call_max_us=%lld",
+                  "surface_ahead=%u surface_slow=%u surface_call_max_us=%lld surface_rendered=%u "
+                  "surface_rendered_model_shown=%u surface_rendered_after_release_max_us=%lld",
                   counts.released, counts.dropped, counts.match, counts.mismatch, counts.none, counts.ahead,
-                  counts.slow, static_cast<long long>(counts.longest_call_ns / 1000));
+                  counts.slow, static_cast<long long>(counts.longest_call_ns / 1000), counts.rendered,
+                  counts.model_shown, static_cast<long long>(counts.rendered_after_release_ns / 1000));
     return text;
 }
 

@@ -5,6 +5,7 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -200,13 +201,23 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     plan.maxHeight = maxHeight;
     plan.codec = codec;
 #if OXRSYS_LAB
-    plan.surface = surface_;
-    if (surface_ != nullptr && codec_ != nullptr)
+    if (surfaceMode_)
     {
         // The surface takes the new codec only once the old one has let it go.
-        Parts old;
-        Detach(&old);
-        Release(&old);
+        if (codec_ != nullptr)
+        {
+            Parts old;
+            Detach(&old);
+            Release(&old);
+        }
+        // The caller waited for it without the decoder's lock (XrApp::LabAwaitSurface): the frame thread that makes it
+        // takes that lock. Asked for here too, so that the next try finds it.
+        plan.surface = lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), 0);
+        if (plan.surface == nullptr)
+        {
+            LOGE("LAB surface: no surface of %ux%u came in time; no decoder", width, height);
+            return false;
+        }
     }
 #endif
     Parts parts;
@@ -427,6 +438,19 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
         return false;
     }
 #if OXRSYS_LAB
+    if (toSurface)
+    {
+        // A producer of the surface until Release deletes the codec. What the consumer really took, where the system
+        // says it (Android 13): MediaCodec's frame-rendered callback. Looked up, as the app supports older systems.
+        lab::Surface().ProducerConnected();
+        using SetRendered = media_status_t (*)(AMediaCodec*, void (*)(AMediaCodec*, void*, int64_t, int64_t), void*);
+        static const auto setRendered =
+            reinterpret_cast<SetRendered>(dlsym(RTLD_DEFAULT, "AMediaCodec_setOnFrameRenderedCallback"));
+        const media_status_t rendered = setRendered != nullptr ? setRendered(newCodec, OnSurfaceRendered, nullptr)
+                                                               : AMEDIA_ERROR_UNSUPPORTED;
+        LOGI("LAB surface: frame-rendered callback %s (%d)", rendered == AMEDIA_OK ? "set" : "not available",
+             static_cast<int>(rendered));
+    }
     // What the component took from the format: keys it does not know are usually left out here.
     AMediaFormat* labInput = AMediaCodec_getInputFormat(newCodec);
     LabLogFormat("input format", labInput);
@@ -477,6 +501,7 @@ void VideoDecoder::Swap(Parts* parts)
     outputWindow_ = parts->outputWindow;
     codec_ = parts->codec;
 #if OXRSYS_LAB
+    surface_ = parts->plan.surface;
     labBufferLogged_.store(false);
 #endif
 
@@ -515,6 +540,10 @@ void VideoDecoder::Detach(Parts* old)
     }
 
     *old = {};
+#if OXRSYS_LAB
+    old->plan.surface = surface_;
+    surface_ = nullptr;
+#endif
     old->imageReader = imageReader_;
     old->outputWindow = outputWindow_;
     old->codec = codec_;
@@ -540,6 +569,12 @@ void VideoDecoder::Release(Parts* parts)
         AMediaCodec_stop(parts->codec);
         AMediaCodec_delete(parts->codec);
         parts->codec = nullptr;
+#if OXRSYS_LAB
+        if (parts->plan.surface != nullptr)
+        {
+            lab::Surface().ProducerDisconnected(); // the frame thread may take the surface away now
+        }
+#endif
     }
     parts->outputWindow = nullptr;
     if (parts->imageReader != nullptr)
@@ -852,6 +887,11 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
 }
 
 #if OXRSYS_LAB
+void VideoDecoder::OnSurfaceRendered(AMediaCodec*, void*, int64_t mediaTimeUs, int64_t systemNano)
+{
+    lab::Surface().Rendered(mediaTimeUs, systemNano);
+}
+
 // Into the surface swapchain at the picture's time, as ALVR releases its decoder's output
 // (alvr/client_core/src/video_decoder/android.rs, MIT licence). Only the output thread releases: the frame loop never
 // waits for it. Never more than lab::kSurfaceMaxQueued untaken pictures, so that the synchronous queue always has a free

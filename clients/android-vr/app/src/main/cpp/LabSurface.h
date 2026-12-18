@@ -5,9 +5,15 @@
 // queue whose timestamp is not later than that refresh's display time. The app submitted the layer of that refresh
 // earlier, with the pose of the picture it expected there.
 //
-// Each picture goes into the surface at the display time of the tracking sample it was drawn with (its lab id), the way
-// ALVR releases its decoder's output (alvr/client_core/src/video_decoder/android.rs, MIT licence): a picture that came
-// early waits for its refresh, a late one is taken by the next composition.
+// Each picture goes into the surface timestamped a little before the display time of the tracking sample it was drawn
+// with (its lab id), the way ALVR releases its decoder's output (alvr/client_core/src/video_decoder/android.rs, MIT
+// licence). With the real Mac that time has passed when the picture comes (the stream takes longer than the client's
+// lead), so USE_TIMESTAMPS changes nothing there: the compositor takes the newest picture queued before it composes.
+// Only a picture drawn for a later display time would wait.
+//
+// The surface swapchain is declared at the size of the decoder's pictures, so that a view's imageRect means the same in
+// the declared size and in the buffer's. The frame thread makes it (OfferWindow) when a decoder asks for that size
+// (AwaitWindow), and never takes away a surface a codec still writes into.
 //
 // SurfaceLatch keeps the pictures given to the surface and the render poses that came for them:
 //   PlanRelease  when a picture goes into the surface, and whether it goes: never while kSurfaceMaxQueued pictures are
@@ -18,18 +24,23 @@
 //   Check        afterwards, which picture it took by the same model; counts whether the submitted pose was its pose
 // The model: the compositor takes a picture kSurfaceLatchLeadNs before the display time (an estimate: the Quest's
 // timewarp takes 2.7 ms, persist.oculus.timewarpRenderTime), only for refreshes whose layers the app submitted, and
-// retires every older picture that was due then.
+// retires every older picture that was due then. The counts of Check are this model's, not the compositor's: a real
+// latch at another time is not seen in them. What the compositor really did comes from MediaCodec's frame-rendered
+// callback where the system has it (Android 13): Rendered, surface_rendered in the report.
 // No Android here: lab/tests/lab_test.cpp. All times are steady_clock (CLOCK_MONOTONIC) nanoseconds, display times too:
 // the caller converts them from XrTime.
 
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
+
+struct ANativeWindow;
 
 namespace lab
 {
@@ -73,6 +84,9 @@ struct SurfaceCounts
     uint32_t ahead = 0;    // refreshes submitted with the pose of a picture not yet released
     uint32_t slow = 0;     // releaseOutputBufferAtTime took longer than 2 ms
     int64_t longest_call_ns = 0;
+    uint32_t rendered = 0;     // MediaCodec says the consumer took the picture (frame-rendered callback)
+    uint32_t model_shown = 0;  // ... and the model had it shown by a composition
+    int64_t rendered_after_release_ns = 0; // longest
 };
 
 class SurfaceLatch
@@ -102,9 +116,23 @@ public:
     int64_t NewestReleaseNs() const;
     // The connection is gone: none of its pictures is shown any more.
     void Forget();
+    // MediaCodec's frame-rendered callback (any thread): the consumer took the picture at renderedNs.
+    void Rendered(int64_t ptsUs, int64_t renderedNs);
+
+    // The surface's window. A decoder thread asks for one of its pictures' size and waits for it; nullptr when none came
+    // in time or the option is off. The frame thread offers one for the size asked for, and may take it away only while
+    // no codec writes into it. Every successful Prepare with the window is a producer until its codec is deleted.
+    ANativeWindow* AwaitWindow(int32_t width, int32_t height, int64_t timeoutNs);
+    // Frame thread: the size asked for, when it is not the window's (true), and whether the window may go now.
+    bool WindowWanted(int32_t* width, int32_t* height) const;
+    bool MayTakeWindow() const;
+    void OfferWindow(ANativeWindow* window, int32_t width, int32_t height);
+    void ProducerConnected();
+    void ProducerDisconnected();
 
     // "surface_released=N surface_dropped=N surface_match=N surface_mismatch=N surface_none=N surface_ahead=N
-    // surface_slow=N surface_call_max_us=N" since the last report.
+    // surface_slow=N surface_call_max_us=N surface_rendered=N surface_rendered_model_shown=N
+    // surface_rendered_after_release_max_us=N" since the last report.
     std::string Report();
     SurfaceCounts Totals() const;
 
@@ -123,6 +151,7 @@ private:
         SurfacePicture picture;
         uint64_t seq = 0;
         bool taken = false; // latched or retired by a composition
+        bool shown = false; // latched (model)
         bool gone = false;  // its producer is gone
     };
     struct Pose
@@ -146,6 +175,11 @@ private:
     void CountLocked(uint32_t SurfaceCounts::*field);
 
     mutable std::mutex mutex_;
+    std::condition_variable windowChanged_;
+    ANativeWindow* window_ = nullptr;
+    int32_t windowWidth_ = 0, windowHeight_ = 0;
+    int32_t wantedWidth_ = 0, wantedHeight_ = 0;
+    int producers_ = 0;
     bool on_ = false;
     bool clockKnown_ = false;
     int64_t xrMinusSteadyNs_ = 0;

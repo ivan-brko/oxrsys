@@ -643,8 +643,15 @@ private:
 
     // Lab option "surface" (LabSurface.h): the decoder writes into a surface swapchain, read by the compositor when it
     // composes; nothing is drawn by the app while there is video. Session start, frame thread.
-    bool LabCreateSurfaceSwapchain();
+    bool LabStartSurface();
+    void LabServeSurface();
+    bool LabMakeSurfaceSwapchain(int32_t width, int32_t height);
+    void LabDropSurfaceSwapchain();
     void LabDestroySurfaceSwapchain();
+    void LabSurfaceRefused(XrResult endResult);
+    void LabAwaitSurface(protocol::VideoCodec videoCodec);
+    void LabSurfaceForNewSize(uint32_t width, uint32_t height);
+    static constexpr int64_t kLabSurfaceWaitNs = 250'000'000; // a few refreshes of a frame thread that is not stuck
     // The picture the compositor is expected to take for this refresh, with its pose. False: no video on the surface,
     // the normal path draws (the local shell).
     bool LabSurfaceFrame(XrTime displayTime);
@@ -662,13 +669,17 @@ private:
     int32_t labSurfaceWidth_ = 0;
     int32_t labSurfaceHeight_ = 0;
     int64_t labSurfaceXrMinusSteadyNs_ = 0;
-    bool labSurfaceQuads_ = false;               // the runtime refused the projection layer of the surface
+    enum class LabSurfaceKind
+    {
+        Projection, // the layer of the surface
+        Quads,      // the runtime refused the projection layer: a quad per eye
+        Off,        // it refused the quads too: the normal path again
+    };
+    LabSurfaceKind labSurfaceKind_ = LabSurfaceKind::Projection;
     bool labSurfaceLayer_ = false;               // this refresh submits the surface
     lab::SurfaceChoice labSurfaceChoice_;        // of this refresh
     int64_t labSurfaceSeenReleaseNs_ = 0;        // newest release seen by the frame loop
     bool labSurfaceNewPicture_ = false;          // this refresh submits a picture for the first time
-    int32_t labStreamEncodedWidth_ = 0;          // of the stream configuration: the decoder's picture
-    int32_t labStreamEncodedHeight_ = 0;
     bool labSurfaceStreamWarned_ = false;
     struct LabSurfaceTiming
     {
