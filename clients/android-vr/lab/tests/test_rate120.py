@@ -12,16 +12,17 @@ import unittest
 
 import client
 from test_motion import motion_order
+from test_perf import gpu, options
 from test_timing import BEFORE_WAKE_NS, PERIOD_NS, REFRESHES, SEQUENCE, SIZE, VERSION
 
 PERIOD = 8_333_333  # round(1e9 / 120), as OpenXR gives it
 
 
 class Rate120(client.ClientTest):
-    def run_program(self, program, order, **options):
+    def run_program(self, program, order, prepare=None, **options):
         client.PROGRAM = os.environ[program]
         try:
-            return self.client(order, **options)
+            return self.client(order, prepare, **options)
         finally:
             client.PROGRAM = os.environ["FAKE_HEADSET"]
 
@@ -103,6 +104,20 @@ class Rate120(client.ClientTest):
             self.assertGreater(min(offsets[k]), want - 100_000, k)
             self.assertLess(min(offsets[k]), want + 450_000, k)
             self.assertLess(statistics.median(offsets[k]), want + PERIOD / 3, k)
+
+    def test_lab_options_at_120_hz(self):
+        """lab-perf.txt (test_perf.py) works the same: the stats come every 10 s of display time, 1200 refreshes."""
+        out = self.run_program("FAKE_PLAIN120", client.order_text(), options("p1 p2 p3"), refreshes=2600, hz=120)
+        self.assertIn("LAB perf options: cpu=high gpu=high fence cache thread", out.log)
+        self.assertEqual(re.findall(r"^FAKE performance level (cpu|gpu) (\d+)$", out.log, re.M),
+                         [("cpu", "50"), ("gpu", "50")])
+        g = gpu(out)
+        self.assertEqual((g["unsafe_releases"], g["wrong_binding"], g["glFinish"], g["images_made"]), (0, 0, 0, 3))
+        self.assertEqual({v["display_period_ns"] for v in out.records["intervals"]}, {PERIOD})
+        refreshes = [int(n) for n in re.findall(r"LAB perf stats: wake_end_us=\S+ n=(\d+)", out.log)]
+        self.assertEqual(len(refreshes), 2)
+        for n in refreshes:
+            self.assertIn(n, (1200, 1201, 1202))
 
 
 if __name__ == "__main__":
