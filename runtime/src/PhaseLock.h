@@ -25,6 +25,19 @@
 //            decoder tail, 20 % of the reports lost) moved at most 1.7 and 2.9 ms; a stuck stamp near the target 5.5 and 25;
 //   budget   the move since the anchor (the grid was seeded) would exceed one period + 200 ppm of the time since.
 // It tries again after 30 s, then after 60, 120, up to 300 s, and back to 30 s once it has been locked for 60 s.
+//
+// Start-up hold (v3). When an app starts, the headset's runtime moves the app's wake-up later by 6-8 ms over about 8 s
+// (Quest 3: VrApi's Prd 29 -> 23 ms). The lock follows, as it should, but that is a move of up to half a period plus
+// 8 ms, which no_lock and slide took for reports that do not follow the grid (about 1 run in 3 gave up at the start).
+// So after the grid is seeded, from the first report on, no_lock and slide are not checked until the reports' phase
+// (where the headset wakes, seen from the grid without its moves) has stayed within holdFlatBand for holdFlat, or
+// holdMax after the first report. The lock keeps moving towards the target meanwhile, but by at most half a period +
+// holdAllowance from where the hold began (more gives up: budget), and by at most noLockPeriods since the last frame
+// that was locked (no_lock: a ramp is followed locked, a stamp far from the target never locks). The reports' phase
+// itself may move by at most holdAllowance in the hold (no_lock): acquiring moves the grid, not that phase, so only a
+// ramp moves it, or reports that move with the grid (a stuck stamp near the target, which looks locked). The budget's anchor and the no_lock reference are
+// taken where the hold ends, so after it everything is as before. The bound over a grid: the hold's moves (at most
+// half a period + holdAllowance, once per seed) plus the budget from the end of the hold.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
@@ -86,6 +99,13 @@ struct Settings
     int64_t retryAfterNs = 30'000'000'000;   // first wait after giving up; doubles up to maxRetryAfterNs
     int64_t maxRetryAfterNs = 300'000'000'000;
     int64_t trustAfterNs = 60'000'000'000;   // locked this long: the wait is back to retryAfterNs
+    // Start-up hold (see above).
+    int64_t holdFlatNs = 2'000'000'000;      // the reports' phase flat this long ends the hold
+    int64_t holdMaxNs = 12'000'000'000;      // at the latest this long after the first report
+    int64_t holdFlatBandNs = 1'000'000;      // flat: the median phase stays within a band this wide
+    // The reports' phase moves at most this in the hold, the grid half a period more: the wake ramp (up to 8 ms), 150 ppm
+    // of drift (1.8 ms in 12 s), the Mac pipeline's median wandering (up to 1 ms) and the median's own noise.
+    int64_t holdAllowanceNs = 12'000'000;
 };
 
 struct Report
@@ -143,6 +163,7 @@ struct Stats
     uint32_t gaveUp = 0;           // times the lock gave up
     GiveUpReason lastGiveUp = GiveUpReason::None; // the reason of the latest give-up, ever
     int64_t retryAtNs = 0;         // GaveUp: frame time of the next try (the caller's clock)
+    bool holding = false;          // in the start-up hold: no_lock and slide not checked
 };
 
 // Wraps x into [-period/2, period/2).
@@ -173,6 +194,7 @@ public:
     int64_t TargetNs() const { return targetNs_; }
     int64_t OffsetNs() const { return offsetNs_; }
     uint32_t GiveUps() const { return giveUps_; }
+    bool InHold() const { return holdActive_; }
     // No raise on trial or blocked, no "worse" timer running: true in GaveUp, so that a retry starts clean (tests).
     bool AdaptationIdle() const { return !raiseOnTrial_ && worseSinceNs_ == 0 && raiseBlockedUntilNs_ == 0; }
 
@@ -196,6 +218,9 @@ private:
     bool Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked);
     void GiveUp(GiveUpReason reason, int64_t frameNs);
     void ResetGuard();
+    // Start-up hold: follows the reports' median phase, ends the hold when it has been flat (or after holdMax).
+    // Returns true when the lock gave up (the phase moved by more than holdAllowance).
+    bool TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs);
 
     Settings settings_;
 
@@ -237,6 +262,17 @@ private:
     int64_t retryWaitNs_ = 0;
     uint32_t giveUps_ = 0;
     GiveUpReason lastGiveUp_ = GiveUpReason::None;
+    // Start-up hold (pacing thread).
+    bool holdPending_ = true;        // a seeded grid waits for its first report
+    bool holdActive_ = false;
+    int64_t holdStartNs_ = 0;
+    int64_t holdStartOffsetNs_ = 0;
+    int64_t holdLockedOffsetNs_ = 0; // offset at the last frame of the hold that was locked
+    bool holdPhaseValid_ = false;
+    int64_t holdPhaseNs_ = 0;        // the median phase, unwrapped from frame to frame
+    int64_t holdFirstPhaseNs_ = 0;
+    int64_t holdFlatSinceNs_ = 0;
+    int64_t holdFlatMinNs_ = 0, holdFlatMaxNs_ = 0;
     Stats stats_;
     bool statsErrorSeen_ = false;
 };

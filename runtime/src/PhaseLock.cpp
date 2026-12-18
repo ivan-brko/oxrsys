@@ -90,6 +90,49 @@ void Controller::ResetGuard()
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    holdPending_ = true;
+    holdActive_ = false;
+}
+
+bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
+{
+    if (!holdPhaseValid_)
+    {
+        holdPhaseValid_ = true;
+        holdPhaseNs_ = phaseNs;
+        holdFirstPhaseNs_ = phaseNs;
+        holdFlatSinceNs_ = frameNs;
+        holdFlatMinNs_ = holdFlatMaxNs_ = phaseNs;
+    }
+    else
+    {
+        holdPhaseNs_ += Wrap(phaseNs - holdPhaseNs_, periodNs);
+        holdFlatMinNs_ = std::min(holdFlatMinNs_, holdPhaseNs_);
+        holdFlatMaxNs_ = std::max(holdFlatMaxNs_, holdPhaseNs_);
+        if (holdFlatMaxNs_ - holdFlatMinNs_ > settings_.holdFlatBandNs)
+        {
+            holdFlatSinceNs_ = frameNs;
+            holdFlatMinNs_ = holdFlatMaxNs_ = holdPhaseNs_;
+        }
+        // The headset's wake moved further than any start-up ramp: or the reports move with the grid (a stamp near the
+        // target that looks locked while it slides). Reaching the target needs no move of this phase at all.
+        if (std::llabs(holdPhaseNs_ - holdFirstPhaseNs_) > settings_.holdAllowanceNs)
+        {
+            GiveUp(GiveUpReason::NoLock, frameNs);
+            return true;
+        }
+    }
+    if (frameNs - holdFlatSinceNs_ >= settings_.holdFlatNs || frameNs - holdStartNs_ >= settings_.holdMaxNs)
+    {
+        // The hold ends: the guard starts from here, with its budget and the no_lock reference where the grid is now.
+        holdActive_ = false;
+        anchorNs_ = frameNs;
+        anchorOffsetNs_ = offsetNs_;
+        unlockedSinceValid_ = true;
+        unlockedSinceOffsetNs_ = offsetNs_;
+        lockedSinceNs_ = 0;
+    }
+    return false;
 }
 
 void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
@@ -101,6 +144,7 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
     unlockedSinceValid_ = false;
     lockedSinceNs_ = 0;
+    holdActive_ = false; // a retry has no hold: that is once per seeded grid
     // The retry starts clean: no "worse" timer, no raise on trial or blocked from before.
     worseSinceNs_ = 0;
     raiseOnTrial_ = false;
@@ -110,6 +154,27 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
 
 bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked)
 {
+    if (holdActive_)
+    {
+        // Start-up hold: its own bound, and no_lock against the last frame that was locked at all (a wake ramp is
+        // followed locked; a stamp far from the target never locks and gives up as it would without the hold).
+        if (std::llabs(nextOffsetNs - holdStartOffsetNs_) > periodNs / 2 + settings_.holdAllowanceNs)
+        {
+            GiveUp(GiveUpReason::Budget, frameNs);
+            return true;
+        }
+        if (locked)
+        {
+            holdLockedOffsetNs_ = nextOffsetNs;
+        }
+        if (static_cast<double>(std::llabs(nextOffsetNs - holdLockedOffsetNs_)) >
+            settings_.noLockPeriods * static_cast<double>(periodNs))
+        {
+            GiveUp(GiveUpReason::NoLock, frameNs);
+            return true;
+        }
+        return false;
+    }
     if (anchorNs_ == 0)
     {
         anchorNs_ = frameNs;
@@ -215,6 +280,16 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         return;
     }
     ++stats_.used;
+    if (holdPending_ && gaveUpUntilNs_ == 0)
+    {
+        // The first report on a seeded grid: the start-up hold begins.
+        holdPending_ = false;
+        holdActive_ = true;
+        holdStartNs_ = nowNs;
+        holdStartOffsetNs_ = offsetNs_;
+        holdLockedOffsetNs_ = offsetNs_;
+        holdPhaseValid_ = false;
+    }
 
     const Phase phase = {report.decodedBeforeWakeNs + offsetNs, nowNs};
     if (phases_.size() < settings_.window)
@@ -412,6 +487,14 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
+    if (holdActive_)
+    {
+        // The median phase of the reports without the moves: errors are taken against offset + target.
+        if (TrackHold(frameNs, errorNs + offsetNs_ + targetNs_, periodNs))
+        {
+            return 0;
+        }
+    }
 
     const int64_t step = std::clamp<int64_t>(std::llround(settings_.gain * static_cast<double>(errorNs)),
                                              -settings_.maxStepNs, settings_.maxStepNs);
@@ -462,6 +545,7 @@ Stats Controller::TakeStats()
     out.offsetMs = Ms(offsetNs_);
     out.lastGiveUp = lastGiveUp_;
     out.retryAtNs = gaveUpUntilNs_;
+    out.holding = holdActive_;
     stats_ = {};
     statsErrorSeen_ = false;
     return out;
