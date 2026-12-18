@@ -518,8 +518,10 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
             break;  // No more output buffers available
         }
 
+        const int64_t outputTimeNs = SteadyClockNowNs();
+        NoteDecoderOutput(info.presentationTimeUs, outputTimeNs);
 #if OXRSYS_LAB
-        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());
+        lab::Records().DecoderOutput(info.presentationTimeUs, outputTimeNs);
 #endif
         // Release to surface (render = true) so AImageReader receives the frame
         AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);
@@ -646,6 +648,7 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
     {
         outFrame->localReceiveTimeNs = metadata.receiveTimeNs;
         outFrame->localSubmitTimeNs = metadata.submitTimeNs;
+        outFrame->localDecoderOutputTimeNs = metadata.outputTimeNs;
         outFrame->alphaBlend = metadata.alphaBlend;
     }
 
@@ -679,10 +682,24 @@ void VideoDecoder::RememberSubmittedFrame(int64_t presentationTimeUs, int64_t re
         }
     }
 
-    pendingFrames_.push_back({presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend});
+    pendingFrames_.push_back({presentationTimeUs, receiveTimeNs, submitTimeNs, 0, alphaBlend});
     while (pendingFrames_.size() > 64)
     {
         pendingFrames_.pop_front();
+    }
+}
+
+// Decoder output thread. For the phase lock (FrameTiming): when the picture left the decoder.
+void VideoDecoder::NoteDecoderOutput(int64_t presentationTimeUs, int64_t outputTimeNs)
+{
+    std::lock_guard<std::mutex> lock(metadataMutex_);
+    for (PendingFrameMetadata& metadata : pendingFrames_)
+    {
+        if (metadata.presentationTimeUs == presentationTimeUs)
+        {
+            metadata.outputTimeNs = metadata.outputTimeNs == 0 ? outputTimeNs : metadata.outputTimeNs;
+            return;
+        }
     }
 }
 
