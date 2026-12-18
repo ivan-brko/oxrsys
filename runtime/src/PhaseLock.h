@@ -48,9 +48,12 @@
 // part: the changes of the median lead, over 31 reports, from its first median of at least minReports leads on, summed
 // frame by frame modulo the period, so that a step of a whole period explains nothing). It is clamped to one period
 // around its value at the grid's first anchor (the end of the start-up hold; retries keep it), so a peer that lies about
-// it gains at most one period per grid: the bound is then the hold's bound + two periods + 200 ppm. A change of the lead by more than leadChange also starts a hold like the
-// start-up hold (the budget stays checked in it, and its end renews neither the anchor nor the no_lock reference), at
-// most once per leadHoldGap. Reports without a lead (version 1) explain nothing: the guard is the one above.
+// it gains at most one period per grid: the bound is then the hold's bound + two periods + 200 ppm. After a change, the
+// explained move is shifted by whole periods to the grid's own move (see AlignExplained), and no_lock and slide judge
+// the smaller of the grid's plain and adjusted moves (the explained move runs a few frames ahead of the lock). A change
+// of the lead by more than leadChange also starts a hold like the start-up hold (the budget stays checked in it, and its
+// end renews neither the anchor nor the no_lock reference), at most once per leadHoldGap. Reports without a lead
+// (version 1) explain nothing: the guard is the one above.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
@@ -147,11 +150,15 @@ struct Settings
     // of drift (1.8 ms in 12 s), the Mac pipeline's median wandering (up to 1 ms) and the median's own noise.
     int64_t holdAllowanceNs = 12'000'000;
     // Wake lead (see above).
-    double leadDiscountPeriods = 1.0;        // the most the leads explain, around their value at the budget's anchor
+    double leadDiscountPeriods = 1.0;        // the most the leads explain, around their value at the grid's first anchor
     int64_t leadChangeNs = 1'000'000;        // a change of the median lead by more than this starts a hold
     // Between the end of a hold and a hold for the lead: longer than the slide window + its 2 s (review SF2), so that a
     // peer that flips its lead cannot keep the slide windows from ever filling.
     int64_t leadHoldGapNs = 15'000'000'000;
+    int64_t alignSettleNs = 2'000'000'000;   // after a lead change, locked this long: the explained move is settled
+    int64_t alignLookbackNs = 1'000'000'000; // the reference for aligning it: the grid this long before the change
+    int64_t alignTransientNs = 1'000'000'000; // after a lead change, no_lock and slide judge the smaller of the plain
+                                              // and the adjusted move for this long (see Guard)
 };
 
 struct Report
@@ -220,6 +227,7 @@ struct Stats
     bool holding = false;          // in a hold: no_lock and slide not checked
     HoldKind holdKind = HoldKind::Start;
     uint32_t invalidLeads = 0;     // wake leads out of bounds (the reports were used without them)
+    uint32_t leadAlignments = 0;   // explained move shifted by whole periods to the grid's move (AlignExplained)
     bool leadKnown = false;
     double leadMs = 0.0;           // median wake lead
     double explainedMs = 0.0;      // the grid's move that the leads explain (positive = frames later)
@@ -251,6 +259,18 @@ public:
     Stats TakeStats();
     State CurrentState() const { return state_; }
     int64_t TargetNs() const { return targetNs_; }
+    // The guard's references, for tests: the budget's anchor and the no_lock reference (both less the explained move).
+    struct GuardReferences
+    {
+        int64_t anchorNs = 0;
+        int64_t anchorOffsetNs = 0;
+        bool noLockValid = false;
+        int64_t noLockOffsetNs = 0;
+    };
+    GuardReferences References() const
+    {
+        return {anchorNs_, anchorOffsetNs_, unlockedSinceValid_, unlockedSinceOffsetNs_};
+    }
     int64_t OffsetNs() const { return offsetNs_; }
     uint32_t GiveUps() const { return giveUps_; }
     bool InHold() const { return holdActive_; }
@@ -273,9 +293,11 @@ private:
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
     double StepFor(int64_t errorNs, bool locked) const; // before the clamp to maxStepNs
     bool AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const; // offset less what the leads explained then
+    const HistoryEntry* HistoryAt(int64_t timeNs) const; // the newest frame that began at or before timeNs
     void ForgetLeads(bool carry);
     void UpdateLead(int64_t periodNs);
     void StartHold(HoldKind kind, int64_t frameNs);
+    void AlignExplained(int64_t frameNs, int64_t periodNs);
     void Use(const Report& report, int64_t nowNs, int64_t periodNs);
     // Returns true when the lock gave up.
     bool AdaptTarget(int64_t nowNs, int64_t periodNs);
@@ -326,9 +348,11 @@ private:
     int64_t anchorOffsetNs_ = 0;
     bool unlockedSinceValid_ = false;
     int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
+    int64_t unlockedSinceRawNs_ = 0;
     int64_t lockedSinceNs_ = 0;      // 0: not locked
     int64_t slowCheckNs_ = 0;        // steady slide: start of the current second (0: none)
     int64_t slowCheckOffsetNs_ = 0;  // adjusted offset then
+    int64_t slowCheckRawNs_ = 0;
     int slowCount_ = 0;              // consecutive seconds with a move > slowSlideStepNs, signed by direction
     bool locked_ = false;            // the locked state with its hysteresis
     int64_t gaveUpUntilNs_ = 0;      // 0: not given up
@@ -343,6 +367,7 @@ private:
     int64_t holdStartNs_ = 0;
     int64_t holdStartOffsetNs_ = 0;
     int64_t holdLockedOffsetNs_ = 0; // offset at the last frame of the hold that was locked
+    int64_t holdLockedAdjustedNs_ = 0; // the same, less the explained move
     bool holdPhaseValid_ = false;
     int64_t holdPhaseNs_ = 0;        // the median phase, unwrapped from frame to frame
     int64_t holdFirstPhaseNs_ = 0;
@@ -353,6 +378,11 @@ private:
     std::vector<int64_t> leads_;     // ring of settings_.window
     size_t leadNext_ = 0;
     bool leadKnown_ = false;
+    bool alignPending_ = false;      // AlignExplained: the explained move changed; aligned until settled
+    int64_t alignRefAdjustedNs_ = 0;
+    int64_t alignRefExplainedNs_ = 0;
+    int64_t alignLockedSinceNs_ = 0;
+    int64_t alignChangedNs_ = 0;     // when the last lead change was seen (0: none)
     int64_t leadMedianNs_ = 0;
     bool leadOriginValid_ = false;
     int64_t leadPreviousNs_ = 0;     // the median lead at the previous update

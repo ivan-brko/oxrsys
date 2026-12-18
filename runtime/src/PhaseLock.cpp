@@ -101,6 +101,8 @@ void Controller::ResetGuard()
     ForgetLeads(false);
     explainedNs_ = 0;
     explainedAnchorNs_ = 0;
+    alignPending_ = false;
+    alignChangedNs_ = 0;
 }
 
 void Controller::ForgetLeads(bool carry)
@@ -147,6 +149,69 @@ void Controller::UpdateLead(int64_t periodNs)
     leadPreviousNs_ = leadMedianNs_;
 }
 
+void Controller::AlignExplained(int64_t frameNs, int64_t periodNs)
+{
+    // The leads say how much later the headset wakes only modulo the period, and the lock follows a change either
+    // way: the short way after a fast step (its errors are wrapped), the long way along a slow ramp. The explained move
+    // sums the lead's changes frame by frame, so a step that the 31-lead median passes in a few frames counts the long
+    // way while the lock went the short way (review of 0984fd7, F1: a real wake step of 0.75 P gave up, no_lock). So
+    // after the explained move changed by more than leadChange, it is shifted by whole periods to match the grid's own
+    // move since before the change: the adjusted offset (offset - explained) stays within half a period of where it was.
+    // A shift never leaves more than half a period + leadChange explained since the reference (a step near half a period
+    // may be followed either way), so a peer gains little by it, and the clamp around the anchor stays.
+    if (!leadKnown_ || anchorNs_ == 0)
+    {
+        return; // before the grid's first anchor (the start-up hold) there is nothing to align to
+    }
+    if (!alignPending_)
+    {
+        // The reference is where things were alignLookback ago: before the change, which the 31-lead median shows
+        // within a few frames (a reference that followed frame by frame would follow the change itself).
+        const HistoryEntry* then = HistoryAt(frameNs - settings_.alignLookbackNs);
+        if (then == nullptr || std::llabs(explainedNs_ - then->explainedNs) <= settings_.leadChangeNs)
+        {
+            return;
+        }
+        alignPending_ = true;
+        alignLockedSinceNs_ = 0;
+        alignChangedNs_ = frameNs;
+        alignRefAdjustedNs_ = then->offsetNs - then->explainedNs;
+        alignRefExplainedNs_ = then->explainedNs;
+    }
+    const int64_t adjustedNs = offsetNs_ - explainedNs_;
+    const int64_t periods = std::llround(static_cast<double>(adjustedNs - alignRefAdjustedNs_) /
+                                         static_cast<double>(periodNs));
+    if (periods != 0)
+    {
+        const int64_t candidateNs = explainedNs_ + periods * periodNs;
+        const int64_t limitNs = static_cast<int64_t>(settings_.leadDiscountPeriods * static_cast<double>(periodNs));
+        if (std::llabs(candidateNs - alignRefExplainedNs_) <= periodNs / 2 + settings_.leadChangeNs)
+        {
+            const int64_t shiftNs =
+                std::clamp(candidateNs, explainedAnchorNs_ - limitNs, explainedAnchorNs_ + limitNs) - explainedNs_;
+            explainedNs_ += shiftNs;
+            // A hold's own references move with it: its phase rule and its no_lock judge the move as before the shift.
+            holdFirstExplainedNs_ += shiftNs;
+            holdLockedAdjustedNs_ -= shiftNs;
+            ++stats_.leadAlignments;
+            alignLockedSinceNs_ = 0;
+        }
+    }
+    // Settled: locked for alignSettle since the change. The reference follows again.
+    if (locked_)
+    {
+        alignLockedSinceNs_ = alignLockedSinceNs_ == 0 ? frameNs : alignLockedSinceNs_;
+        if (frameNs - alignLockedSinceNs_ >= settings_.alignSettleNs)
+        {
+            alignPending_ = false;
+        }
+    }
+    else
+    {
+        alignLockedSinceNs_ = 0;
+    }
+}
+
 void Controller::StartHold(HoldKind kind, int64_t frameNs)
 {
     holdActive_ = true;
@@ -154,6 +219,7 @@ void Controller::StartHold(HoldKind kind, int64_t frameNs)
     holdStartNs_ = frameNs;
     holdStartOffsetNs_ = offsetNs_;
     holdLockedOffsetNs_ = offsetNs_;
+    holdLockedAdjustedNs_ = offsetNs_ - explainedNs_;
     holdPhaseValid_ = false;
 }
 
@@ -203,6 +269,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             explainedAnchorNs_ = explainedNs_;
             unlockedSinceValid_ = true;
             unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
+            unlockedSinceRawNs_ = offsetNs_;
         }
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
@@ -242,11 +309,17 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
             GiveUp(GiveUpReason::Budget, frameNs);
             return true;
         }
+        // Both as is and less what the leads explain (review of 0984fd7): a wake ramp that the leads report moves the
+        // offset with it, but the offset less the explained move only as far as the lock lags; while a fast step is
+        // followed, the explained move runs ahead of the lock for a few frames, the plain offset does not. no_lock
+        // only when both moved too far. Without leads the two are the same.
         if (locked)
         {
             holdLockedOffsetNs_ = nextOffsetNs;
+            holdLockedAdjustedNs_ = nextOffsetNs - explainedNs_;
         }
-        if (static_cast<double>(std::llabs(nextOffsetNs - holdLockedOffsetNs_)) >
+        if (static_cast<double>(std::min(std::llabs(nextOffsetNs - holdLockedOffsetNs_),
+                                         std::llabs(nextOffsetNs - explainedNs_ - holdLockedAdjustedNs_))) >
             settings_.noLockPeriods * static_cast<double>(periodNs))
         {
             GiveUp(GiveUpReason::NoLock, frameNs);
@@ -262,11 +335,12 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     const int64_t nextAdjustedNs = nextOffsetNs - explainedNs_;
     if (anchorNs_ == 0)
     {
-        // A retry's new anchor. What the leads may explain stays within one period of where it was at the grid's
-        // first anchor (the end of its start-up hold), not of this one (review of v3, SF2): a peer that lies about its
-        // lead gains that period once per grid, not once per retry.
+        // The grid's first anchor, when its start-up hold did not end but gave up (GiveUp keeps the anchor, so a retry
+        // never comes here once there is one): taken at the retry. What the leads may explain stays within one period
+        // of its value here, for the rest of the grid.
         anchorNs_ = frameNs;
         anchorOffsetNs_ = offsetNs_ - explainedNs_;
+        explainedAnchorNs_ = explainedNs_;
     }
     const double budget = settings_.budgetPeriods * static_cast<double>(periodNs) +
                           settings_.budgetPpm * 1e-6 * static_cast<double>(frameNs - anchorNs_);
@@ -281,11 +355,23 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     }
     // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" do
     // not count (with the hysteresis of lockedNs/unlockedNs a held lock no longer flickers out of them).
+    // no_lock and slide judge the smaller of two moves: of the offset less what the leads explain, and of the offset as
+    // it is (review of 0984fd7). A change of the lead shows in the explained move a few frames before the lock starts to
+    // follow it; meanwhile only the adjusted offset jumps, the grid does not. Where the grid itself did not move that
+    // far, nothing is lost by not giving up; where it did, the adjusted move judges as before. Without leads the two are
+    // the same. The budget (the bound) stays on the adjusted offset.
     if (!unlockedSinceValid_)
     {
         unlockedSinceValid_ = true;
         unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
+        unlockedSinceRawNs_ = offsetNs_;
     }
+    // The plain move counts only for alignTransient after a lead change: that is how long the explained move runs ahead.
+    const bool transient =
+        alignPending_ || (alignChangedNs_ != 0 && frameNs - alignChangedNs_ < settings_.alignTransientNs);
+    auto judged = [transient](int64_t adjustedMoveNs, int64_t rawMoveNs) {
+        return transient ? std::min(std::llabs(adjustedMoveNs), std::llabs(rawMoveNs)) : std::llabs(adjustedMoveNs);
+    };
     if (locked)
     {
         lockedSinceNs_ = lockedSinceNs_ == 0 ? frameNs : lockedSinceNs_;
@@ -296,9 +382,9 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         for (const auto& [windowNs, limitNs] : {std::pair{settings_.fastSlideWindowNs, settings_.fastSlideLimitNs},
                                                 std::pair{settings_.slideWindowNs, settings_.slideLimitNs}})
         {
-            int64_t thenNs = 0;
-            if (frameNs - lockedSinceNs_ >= windowNs && AdjustedOffsetAt(frameNs - windowNs, &thenNs) &&
-                std::llabs(nextAdjustedNs - thenNs) > limitNs)
+            const HistoryEntry* then = HistoryAt(frameNs - windowNs);
+            if (frameNs - lockedSinceNs_ >= windowNs && then != nullptr &&
+                judged(nextAdjustedNs - (then->offsetNs - then->explainedNs), nextOffsetNs - then->offsetNs) > limitNs)
             {
                 GiveUp(GiveUpReason::Slide, frameNs);
                 return true;
@@ -309,11 +395,15 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         {
             slowCheckNs_ = frameNs;
             slowCheckOffsetNs_ = nextAdjustedNs;
+            slowCheckRawNs_ = nextOffsetNs;
             slowCount_ = 0;
         }
         else if (frameNs - slowCheckNs_ >= 1'000'000'000)
         {
-            const int64_t movedNs = nextAdjustedNs - slowCheckOffsetNs_;
+            const int64_t movedAdjustedNs = nextAdjustedNs - slowCheckOffsetNs_;
+            const int64_t movedRawNs = nextOffsetNs - slowCheckRawNs_;
+            const int64_t movedNs =
+                transient && std::llabs(movedRawNs) < std::llabs(movedAdjustedNs) ? movedRawNs : movedAdjustedNs;
             if (std::llabs(movedNs) <= settings_.slowSlideStepNs)
             {
                 slowCount_ = 0;
@@ -328,6 +418,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
             }
             slowCheckNs_ = frameNs;
             slowCheckOffsetNs_ = nextAdjustedNs;
+            slowCheckRawNs_ = nextOffsetNs;
             if (std::abs(slowCount_) >= settings_.slowSlideSeconds)
             {
                 GiveUp(GiveUpReason::Slide, frameNs);
@@ -337,6 +428,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         if (frameNs - lockedSinceNs_ >= settings_.fastSlideWindowNs)
         {
             unlockedSinceOffsetNs_ = nextAdjustedNs; // an established lock
+            unlockedSinceRawNs_ = nextOffsetNs;
         }
     }
     else
@@ -344,7 +436,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
     }
-    if (static_cast<double>(std::llabs(nextAdjustedNs - unlockedSinceOffsetNs_)) >
+    if (static_cast<double>(judged(nextAdjustedNs - unlockedSinceOffsetNs_, nextOffsetNs - unlockedSinceRawNs_)) >
         settings_.noLockPeriods * static_cast<double>(periodNs))
     {
         GiveUp(GiveUpReason::NoLock, frameNs);
@@ -389,6 +481,19 @@ double Controller::StepFor(int64_t errorNs, bool locked) const
         return settings_.fineGain * error;
     }
     return std::copysign(settings_.fineGain * fine + settings_.gain * (std::fabs(error) - fine), error);
+}
+
+const Controller::HistoryEntry* Controller::HistoryAt(int64_t timeNs) const
+{
+    for (size_t i = 0; i < historyCount_; ++i)
+    {
+        const HistoryEntry& entry = history_[(historyNext_ + kHistory - 1 - i) % kHistory];
+        if (entry.frameNs <= timeNs)
+        {
+            return &entry;
+        }
+    }
+    return nullptr;
 }
 
 bool Controller::AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const
@@ -696,6 +801,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
+    AlignExplained(frameNs, periodNs);
     if (!holdActive_ && leadKnown_)
     {
         // The headset changed its wake lead (Meta retunes Prd or CFL): hold the soft rules until the phase is flat
@@ -720,7 +826,6 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         }
     }
 
-    // Locked as of the last frame: the slower loop (fineGain) for small errors.
     // Locked as of the last frame: the slower loop (fineGain) for small errors.
     const bool settled = locked_ && frameNs >= fastUntilNs_;
     const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -settings_.maxStepNs,

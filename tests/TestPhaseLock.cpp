@@ -787,7 +787,9 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
         CHECK(controller.GiveUps() >= 3);
         // Near the target a stamp looks locked at times: either rule may be the one that trips (3 ms at 120 Hz, a larger
         // share of the period, and 0.5 ms), and slide includes the steady slide.
-        CHECK((stats.lastGiveUp == c.reason || c.stuckNs <= 3'000'000));
+        CHECK((stats.lastGiveUp == c.reason ||
+               (c.stuckNs <= 3'000'000 &&
+                (stats.lastGiveUp == GiveUpReason::Slide || stats.lastGiveUp == GiveUpReason::NoLock))));
         // The budget holds at every frame: |moves| <= the start-up hold's bound + one period + 200 ppm of the time.
         for (size_t i = 0; i < r.offsets.size(); ++i)
         {
@@ -1277,6 +1279,39 @@ TEST_CASE("Phase lock follows a wake-lead change the headset reports", "[phase-l
     CHECK(stats.leadMs < 22.0);
 }
 
+// Review of 0984fd7, F1: a fast wake step of 0.6-0.75 of a period, over 1-3 frames, with the leads reported (with their
+// jitter). The 31-lead median passes in-between values, so the explained move summed the long way while the lock
+// followed the short way, and the adjusted offset jumped by a period: no_lock in 21-36 of 36 runs. The explained move is
+// now aligned to the grid's move by whole periods, and no_lock and slide judge the smaller of the plain and the adjusted
+// move.
+TEST_CASE("Phase lock rides out a fast wake step the leads report", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double share : {0.6, 0.75, -0.6, -0.75})
+        {
+            for (double tau : {0.01, 0.02})
+            {
+                for (int phase = 0; phase < 6; ++phase)
+                {
+                    Controller controller;
+                    const int64_t changeNs = static_cast<int64_t>(share * static_cast<double>(periodNs));
+                    const Result r = RunWakeChange(periodNs, changeNs, tau, 48.0, phase, true, controller);
+                    const auto stats = controller.TakeStats();
+                    INFO("period " << periodNs << " step " << changeNs << " tau " << tau << " phase " << phase
+                                   << ": gave up " << controller.GiveUps() << " ("
+                                   << GiveUpReasonName(stats.lastGiveUp) << "), explained " << stats.explainedMs
+                                   << " ms");
+                    CHECK(controller.GiveUps() == 0);
+                    CHECK(r.states.back() == State::Locked);
+                    // What stays explained is the step the short way, as the lock went.
+                    CHECK(std::fabs(stats.explainedMs) <= 0.5 * static_cast<double>(periodNs) / 1e6 + 1.0);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("Phase lock with version 1 reports: a wake change costs a retry at most", "[phase-lock]")
 {
     for (int64_t periodNs : {kPeriod, kPeriod120})
@@ -1528,8 +1563,11 @@ TEST_CASE("Phase lock: lead holds are rare and renew nothing", "[phase-lock]")
     int holds = 0;
     bool wasHold = false;
     int64_t holdEnd = 0, minGap = INT64_MAX;
+    int checkedEnds = 0;
+    Controller::GuardReferences before;
     for (int i = 0; i < 90 * 180; ++i)
     {
+        before = controller.References();
         const int64_t lead = (i / 90) % 2 == 0 ? 27'000'000 : 24'000'000; // flips every second
         if (frames.size() >= 4)
         {
@@ -1556,11 +1594,23 @@ TEST_CASE("Phase lock: lead holds are rare and renew nothing", "[phase-lock]")
         if (!hold && wasHold)
         {
             holdEnd = t;
+            // The end of the hold (a lead hold: the start-up hold ends before the first flip) takes no new anchor and
+            // no new no_lock reference.
+            const auto after = controller.References();
+            if (holds >= 2 && controller.CurrentState() != State::GaveUp)
+            {
+                ++checkedEnds;
+                CHECK(after.anchorNs == before.anchorNs);
+                CHECK(after.anchorOffsetNs == before.anchorOffsetNs);
+                CHECK(after.noLockValid == before.noLockValid);
+                CHECK(after.noLockOffsetNs == before.noLockOffsetNs);
+            }
         }
         wasHold = hold;
     }
     INFO("holds " << holds << " shortest gap " << minGap);
     CHECK(holds >= 2);
+    CHECK(checkedEnds >= 1);
     CHECK(minGap >= Settings{}.leadHoldGapNs);
 }
 
