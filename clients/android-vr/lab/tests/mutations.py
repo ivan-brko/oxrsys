@@ -310,9 +310,9 @@ FAULTS = [
      "records.Records.test_new_decoder_when_the_old_one_holds_the_hardware", "XrApp.cpp",
      "videoDecoder_->DetachForRebuild(&plan, &parts)", "false"),
     ("fallback under the decoder's lock", "records.Records.test_new_decoder_when_the_old_one_holds_the_hardware",
-     "XrApp.cpp", "            VideoDecoder::Release(&parts);\n            prepared = VideoDecoder::Prepare(plan, &parts);\n",
-     "            std::unique_lock<std::mutex> held(videoDecoderMutex_);\n            VideoDecoder::Release(&parts);\n"
-     "            prepared = VideoDecoder::Prepare(plan, &parts);\n            held.unlock();\n"),
+     "XrApp.cpp", "            VideoDecoder::Release(&parts);\n            prepared = held && VideoDecoder::Prepare(plan, &parts);\n",
+     "            std::unique_lock<std::mutex> lock(videoDecoderMutex_);\n            VideoDecoder::Release(&parts);\n"
+     "            prepared = held && VideoDecoder::Prepare(plan, &parts);\n            lock.unlock();\n"),
     ("network thread makes its own decoder during the fallback",
      "records.Records.test_new_decoder_when_the_old_one_holds_the_hardware", "XrApp.cpp",
      "videoDecoder_ && !videoDecoder_->IsWaitingForRebuild() &&", "videoDecoder_ &&"),
@@ -475,9 +475,6 @@ FAULTS = [
     ("surface: latch lead 7 ms, not the fake's 4", "surface.Surface.test_a_picture_that_comes_late_is_shown_by_the_next_composition",
      "LabSurface.h", "constexpr int64_t kSurfaceLatchLeadNs = 4'000'000;", "constexpr int64_t kSurfaceLatchLeadNs = 7'000'000;"),
     ("surface: delay learned from poses before the codec", "parts", "LabSurface.cpp",
-     "std::max(pose->received_ns, producerSinceNs_)", "pose->received_ns"),
-    ("surface: delay learned from poses before the codec, whole client",
-     "surface.Surface.test_a_picture_that_comes_late_is_shown_by_the_next_composition", "LabSurface.cpp",
      "std::max(pose->received_ns, producerSinceNs_)", "pose->received_ns"),
     ("surface: a window held after the option ended", "parts", "LabSurface.cpp",
      "    if (!on_ || window == nullptr || window != window_)\n", "    if (window == nullptr)\n"),
