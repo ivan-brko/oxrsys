@@ -76,6 +76,7 @@ Controller::Controller(Settings settings) : settings_(settings)
     leads_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
     skipped_.assign(settings_.repeatWindow, 0);
+    margins_.assign(settings_.repeatWindow, 0);
     pending_.reserve(64);
     draining_.reserve(64);
     settings_.retryAfterNs = std::max<int64_t>(settings_.retryAfterNs, 0);
@@ -484,6 +485,9 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
     stats_.skippedWakes += skipped ? 1 : 0;
     skipped_[repeatNext_] = skipped ? 1 : 0;
+    // The margin it was usable with: at most its decodedBeforeWake, and for one that skipped a wake at least that
+    // less a period (it was not usable a wake earlier). See AdaptTarget.
+    margins_[repeatNext_] = skipped ? report.decodedBeforeWakeNs - periodNs : report.decodedBeforeWakeNs;
     repeats_[repeatNext_] = freeze ? 0 : report.refreshes;
     repeatNext_ = (repeatNext_ + 1) % settings_.repeatWindow;
     repeatCount_ = std::min(repeatCount_ + 1, settings_.repeatWindow);
@@ -510,8 +514,34 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     const double share = std::min(1.0, static_cast<double>(missed) / static_cast<double>(refreshes));
     const double period = static_cast<double>(periodNs);
 
+    // Without the lock a picture waits for the next wake at which it is usable: the time it needs after its stamp
+    // (usable) and half a period on average. That time counts on both sides: a picture usable only 4 ms after its
+    // stamp waits 4 ms + half a period free running, so a lock at a 5 ms target still saves time (review of v3 at
+    // 120 Hz: without it the lock at the highest target compared 5 ms against 4.42 and always gave up there, though it
+    // saved 2.5 ms). Usable is the marginQuantile of the margins the pictures of the window were shown with (a picture
+    // that skipped a wake counts its margin less a period), at most the target.
+    int64_t usableNs = 0;
+    {
+        std::vector<int64_t>& margins = marginScratch_;
+        margins.clear();
+        for (size_t i = 0; i < repeats_.size(); ++i)
+        {
+            if (repeats_[i] > 0)
+            {
+                margins.push_back(margins_[i]);
+            }
+        }
+        if (!margins.empty())
+        {
+            const size_t k = std::min(margins.size() - 1, static_cast<size_t>(settings_.marginQuantile *
+                                                                              static_cast<double>(margins.size())));
+            std::nth_element(margins.begin(), margins.begin() + static_cast<std::ptrdiff_t>(k), margins.end());
+            usableNs = std::clamp<int64_t>(margins[k], 0, targetNs_);
+        }
+    }
     const double lockedCost = static_cast<double>(targetNs_) + share * period;
-    const double freeCost = period / 2 + settings_.freeMissShare * period;
+    const double freeCost = static_cast<double>(usableNs) + period / 2 + settings_.freeMissShare * period;
+    stats_.usableMs = static_cast<double>(usableNs) / 1e6;
     // Only once raising cannot help any more: at the highest target, or after a raise that did not pay.
     const bool cannotRaise = targetNs_ >= settings_.maxTargetNs || nowNs < raiseBlockedUntilNs_;
     if (lockedCost > freeCost && cannotRaise)

@@ -548,25 +548,69 @@ TEST_CASE("Phase lock raises its target for a picture that is usable late, or gi
     }
 }
 
+// Review of v3 at 120 Hz: the lock at the highest target compared its 5 ms with half a period + 3 % of one (4.42 ms at
+// 120 Hz), so it always gave up there, though a picture usable only L ms after its stamp waits L + half a period free
+// running. The reviewer's sweep: L from 3.5 to 5 ms, at 90 and at 120 Hz. The lock must hold and save time.
+TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t lag : {3'500'000LL, 4'000'000LL, 4'500'000LL, 5'000'000LL})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.jitterMs = 0.6;
+            s.usableAfterOutputNs = lag;
+            s.seconds = 300.0;
+            Controller on;
+            const Result locked = Simulate(s, on, 90.0);
+            s.reports = false;
+            Controller off;
+            const Result free = Simulate(s, off, 90.0);
+            const double repeatsOn =
+                static_cast<double>(locked.repeatsSince) / static_cast<double>(locked.refreshesSince);
+            const double repeatsOff = static_cast<double>(free.repeatsSince) / static_cast<double>(free.refreshesSince);
+            const double costOn = Median(After(locked, 90'000'000'000, locked.pickupWaits)) +
+                                  repeatsOn * static_cast<double>(periodNs);
+            const double costOff =
+                Median(After(free, 90'000'000'000, free.pickupWaits)) + repeatsOff * static_cast<double>(periodNs);
+            const auto stats = on.TakeStats();
+            INFO("period " << periodNs << " L " << lag << ": target " << on.TargetNs() << ", cost on " << costOn
+                           << " off " << costOff << ", usable " << stats.usableMs << " ms, gave up " << on.GiveUps());
+            CHECK(on.GiveUps() == 0);
+            CHECK(on.TargetNs() >= lag);
+            // Counting a repeat as a period: at least 1 ms less (measured 1.6-2.9 ms).
+            CHECK(costOn < costOff - 1.0e6);
+        }
+    }
+}
+
 TEST_CASE("Phase lock gives up when even the highest target repeats more than no lock", "[phase-lock]")
 {
-    // A margin of 7 ms would be needed: beyond the 5 ms the target may reach.
-    Scenario s;
-    s.jitterMs = 0.6;
-    s.usableAfterOutputNs = 7'000'000;
-    s.seconds = 200.0;
-    Controller controller;
-    const Result r = Simulate(s, controller, 100.0);
-    auto stats = controller.TakeStats();
-    CHECK(controller.GiveUps() >= 1);
-    CHECK(stats.lastGiveUp == GiveUpReason::Repeats);
-    // While it holds, the grid is the plain one: the moves after the give-up are only the retries'.
-    size_t held = 0;
-    for (State state : r.states)
+    // A margin of 7 ms would be needed: beyond the 5 ms the target may reach. At 90 and 120 Hz.
+    for (int64_t periodNs : {kPeriod, kPeriod120})
     {
-        held += state == State::GaveUp ? 1 : 0;
+        Scenario s;
+        s.macPeriod = periodNs;
+        s.questPeriod = periodNs;
+        s.jitterMs = 0.6;
+        s.usableAfterOutputNs = 7'000'000;
+        s.seconds = 200.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 100.0);
+        auto stats = controller.TakeStats();
+        INFO("period " << periodNs);
+        CHECK(controller.GiveUps() >= 1);
+        CHECK(stats.lastGiveUp == GiveUpReason::Repeats);
+        // While it holds, the grid is the plain one: the moves after the give-up are only the retries'.
+        size_t held = 0;
+        for (State state : r.states)
+        {
+            held += state == State::GaveUp ? 1 : 0;
+        }
+        CHECK(held > 0);
     }
-    CHECK(held > 0);
 }
 
 // Review 2, R3: a retry must start clean. A "worse" timer or a raise block left from before the give-up made the retry
