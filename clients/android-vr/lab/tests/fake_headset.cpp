@@ -79,6 +79,8 @@ struct Options
     long pause_at = 0;          // Android pauses the app
     long boot_jump_at = 0;      // the headset sleeps for an hour: only CLOCK_BOOTTIME goes on
     long no_render_at = 0;      // one refresh with shouldRender = false
+    long no_render_for = 1;     // or more. The app then takes no pictures: the image reader fills up, the decoder
+                                // stops giving pictures and then taking input, as on the headset
     long no_pose_every = 0;     // every n-th picture comes without its RenderPose message
     long no_id_every = 0;       // every n-th RenderPose message has id 0
     long keyframe_every = 100;  // frames
@@ -101,6 +103,10 @@ struct Options
     long strict_parameters = 0; // 1: a keyframe slice without both parameter sets in its buffer puts the codec into
                                 // its error state, as the Quest's decoder seems to do
     long first_input_after_us = 0; // a new codec has its first input buffer only this long after start
+    long codec_start_ms = 0;    // starting a codec after the first one takes so long
+    long codec_limit = 0;       // a codec does not start while so many others exist (the hardware's instances)
+    long cut_first_keyframe = 0; // 1: the first keyframe comes without its VPS, as a decoder built in the middle of a
+                                 // keyframe gets it
 } options;
 
 static std::string folder;
@@ -296,6 +302,7 @@ extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
 
 static std::vector<uint8_t> trackingBytes;
 static std::map<int, int> macSockets; // port -> our end
+static bool streamStarts = false;     // as the Mac, a new video connection starts with a keyframe
 
 static void SendRecord(int port, protocol::TcpRecordType type, const void* payload, size_t size)
 {
@@ -336,6 +343,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
     close(pair[0]);
     macSockets[port] = pair[1];
     if (port == protocol::TRACKING_PORT) trackingBytes.clear();
+    if (port == protocol::VIDEO_PORT) streamStarts = true;
     if (port == protocol::CONTROL_PORT)
     {
         protocol::ServerAnnounce announce = {};
@@ -464,12 +472,29 @@ static bool IsSilent()
            (options.silent_until == 0 || refresh < options.silent_until);
 }
 
-// One picture, drawn with the newest tracking sample exactly as it was sent.
+static bool IsDrawn(long at)
+{
+    return options.no_render_at == 0 || at < options.no_render_at || at >= options.no_render_at + options.no_render_for;
+}
+
+// One picture, drawn with the newest tracking sample exactly as it was sent. While the headset does not draw it sends
+// no samples, and the Mac's app goes on drawing with the last one.
 static void MacFrame()
 {
+    static protocol::TrackingPacket last;
+    static bool hasLast = false;
     protocol::TrackingPacket packet;
-    if (!ReadTracking(&packet) || macSockets.count(protocol::VIDEO_PORT) == 0 ||
-        IsSilent())
+    if (ReadTracking(&packet))
+    {
+        last = packet;
+        hasLast = true;
+    }
+    else if (IsDrawn(refresh) || !hasLast)
+    {
+        return;
+    }
+    packet = last;
+    if (macSockets.count(protocol::VIDEO_PORT) == 0 || IsSilent())
     {
         return;
     }
@@ -491,9 +516,15 @@ static void MacFrame()
         }
         SendRecord(protocol::VIDEO_PORT, protocol::TcpRecordType::RenderPose, &pose, sizeof(pose));
     }
-    if (frame % options.keyframe_every == 1 % options.keyframe_every)
+    if (frame % options.keyframe_every == 1 % options.keyframe_every || streamStarts)
     {
-        SendPiece(frame, timeNs, 32 << 1, false, true);
+        streamStarts = false;
+        static bool cut = options.cut_first_keyframe != 0;
+        if (!cut)
+        {
+            SendPiece(frame, timeNs, 32 << 1, false, true);
+        }
+        cut = false;
         SendPiece(frame, timeNs, 33 << 1, false, true);
         SendPiece(frame, timeNs, 19 << 1, true, true);
     }
@@ -517,6 +548,10 @@ static std::deque<int64_t> pictures;  // released to the image reader
 static int64_t outputUs = 0;
 static int64_t acquiredUs = 0;
 static uint8_t inputBuffer[4096];
+// As the client's AImageReader_new: with so many pictures in the reader the decoder can give no more.
+constexpr size_t kReaderImages = 3;
+// The decoder's input buffers. With so many pictures waiting for their output it takes no more input.
+constexpr size_t kInputBuffers = 8;
 
 static void WaitForPicture(int64_t presentationTimeUs)
 {
@@ -524,7 +559,9 @@ static void WaitForPicture(int64_t presentationTimeUs)
                         options.strict_parameters || options.first_input_after_us;
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(faults ? 20 : 2000);
     std::unique_lock<std::mutex> lock(decoderMutex);
-    decoderWake.wait_until(lock, until, [&] { return !pictures.empty() && pictures.back() >= presentationTimeUs; });
+    decoderWake.wait_until(lock, until, [&] {
+        return pictures.size() >= kReaderImages || (!pictures.empty() && pictures.back() >= presentationTimeUs);
+    });
 }
 
 extern "C"
@@ -553,15 +590,18 @@ struct AMediaCodec
     bool stuck = false;
     long errorReturns = 0;        // calls that returned an error
     long inputs = 0;              // buffers with data queued
+    bool waitedAgain = false;     // asked to wait for an input buffer, not the first time
     std::chrono::steady_clock::time_point started;
 };
 static long codecsMade = 0;
+static long codecsAlive = 0;
 
 static AMediaCodec* MakeCodec(std::string name, bool refuses)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
     auto* codec = new AMediaCodec{std::move(name), {}, refuses};
     codec->number = ++codecsMade;
+    ++codecsAlive;
     Log("FAKE codec %ld made", codec->number);
     return codec;
 }
@@ -596,13 +636,31 @@ media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* for
     codec->configured.values = format->values;
     return AMEDIA_OK;
 }
-media_status_t AMediaCodec_start(AMediaCodec* codec) { codec->started = std::chrono::steady_clock::now(); return AMEDIA_OK; }
+media_status_t AMediaCodec_start(AMediaCodec* codec)
+{
+    if (codec->number > 1 && options.codec_start_ms)
+    {
+        Log("FAKE codec %ld starts slowly", codec->number);
+        std::this_thread::sleep_for(std::chrono::milliseconds(options.codec_start_ms));
+    }
+    {
+        std::lock_guard<std::mutex> lock(decoderMutex);
+        if (options.codec_limit && codecsAlive > options.codec_limit)
+        {
+            Log("FAKE codec %ld cannot start while %ld others exist", codec->number, codecsAlive - 1);
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+    }
+    codec->started = std::chrono::steady_clock::now();
+    return AMEDIA_OK;
+}
 media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
 media_status_t AMediaCodec_delete(AMediaCodec* codec)
 {
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
         Log("FAKE codec %ld deleted after %ld error returns", codec->number, codec->errorReturns);
+        --codecsAlive;
     }
     delete codec;
     return AMEDIA_OK;
@@ -616,6 +674,11 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec* codec, int64_t timeoutUs)
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
         ++codec->asked;
+        if (timeoutUs > 0 && codec->asked > 1 && !codec->waitedAgain)
+        {
+            codec->waitedAgain = true;
+            Log("FAKE codec %ld waited for an input buffer again", codec->number);
+        }
         if (Faulty(codec) && options.codec_error_at && codec->asked >= options.codec_error_at && !codec->failed)
         {
             codec->failed = true;
@@ -632,6 +695,10 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec* codec, int64_t timeoutUs)
             return AMEDIA_ERROR_UNKNOWN;
         }
         if (codec->stuck && codec->takenWhileStuck++ >= options.codec_stuck_takes)
+        {
+            return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+        }
+        if (decoded.size() >= kInputBuffers)
         {
             return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
         }
@@ -700,7 +767,8 @@ ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec* codec, AMediaCodecBufferInf
         ++codec->errorReturns; // at once, as a codec in its error state does
         return AMEDIA_ERROR_UNKNOWN;
     }
-    if (!decoderWake.wait_for(lock, std::chrono::microseconds(timeoutUs), [] { return !decoded.empty(); }))
+    if (!decoderWake.wait_for(lock, std::chrono::microseconds(timeoutUs),
+                              [] { return !decoded.empty() && pictures.size() < kReaderImages; }))
     {
         return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
     }
@@ -1031,7 +1099,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (options.boot_follows) bootJumpNs += periodNs;
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
-    state->shouldRender = refresh == options.no_render_at ? XR_FALSE : XR_TRUE;
+    state->shouldRender = IsDrawn(refresh) ? XR_TRUE : XR_FALSE;
     viewsLocated = spacesLocated = jointsLocated = 0;
     return XR_SUCCESS;
 }
@@ -1133,7 +1201,8 @@ int main(int count, char** arguments)
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency),
-        OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us)};
+        OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
+        OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

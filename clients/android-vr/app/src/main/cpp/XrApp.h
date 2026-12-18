@@ -158,8 +158,11 @@ private:
     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
     void SendLatencyReport();
     void RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown = false);
-    // Render thread: builds a new decoder when the current one has stopped working (DecoderHealth.h).
+    // Render thread: has a new decoder built when the current one has stopped working (DecoderHealth.h), and asks for
+    // a keyframe when it is there.
     void RebuildDecoderIfDead(int64_t nowNs);
+    // Stream config worker: builds it.
+    void RebuildDecoderOnWorker(decoder_health::Rebuild why);
     float GetCurrentRefreshRateHz() const;
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
@@ -414,6 +417,7 @@ private:
     std::mutex pendingStreamConfigMutex_;
     std::condition_variable pendingStreamConfigCv_;
     protocol::StreamConfigUpdate pendingStreamConfigUpdate_;
+    decoder_health::Rebuild pendingDecoderRebuild_ = decoder_health::Rebuild::No; // for the worker, under that mutex
     bool hasPendingStreamConfigUpdate_ = false;
     std::mutex completedStreamConfigMutex_;
     protocol::StreamConfigUpdate completedStreamConfigUpdate_;
@@ -490,9 +494,17 @@ private:
     // Set when a piece of a keyframe could not be queued: ask again at once, without the cooldown.
     std::atomic<bool> keyframeSubmitFailed_{false};
     uint32_t decodedFrameCount_ = 0;
-    int64_t lastDecoderRebuildNs_ = 0; // render thread
-    int64_t lastDecoderDrawNs_ = 0;    // render thread: when RenderFrame last asked the decoder for a picture
-    uint32_t decoderRebuilds_ = 0;     // render thread, per connection
+    int64_t lastDecoderRebuildNs_ = 0;        // render thread: when a rebuild was last asked for
+    decoder_health::Drawing decoderDrawing_;  // render thread: when RenderFrame asked the decoder for pictures
+    uint32_t decoderRebuilds_ = 0;            // render thread, per connection
+    bool decoderRebuildPending_ = false;      // render thread: asked for, the worker has not answered yet
+    enum class DecoderRebuildResult
+    {
+        None,
+        Rebuilt,
+        NotDone,
+    };
+    std::atomic<DecoderRebuildResult> decoderRebuildResult_{DecoderRebuildResult::None}; // worker -> render thread
 
     struct ShellControllerInput
     {

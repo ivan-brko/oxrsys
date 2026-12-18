@@ -2680,8 +2680,10 @@ void XrApp::ResetConnection(const char* reason)
     keyframeSubmitFailed_.store(false);
     decodedFrameCount_ = 0;
     lastDecoderRebuildNs_ = 0;
-    lastDecoderDrawNs_ = 0;
+    decoderDrawing_ = {};
     decoderRebuilds_ = 0;
+    decoderRebuildPending_ = false;
+    decoderRebuildResult_.store(DecoderRebuildResult::None);
 }
 
 void XrApp::OnConnectionLost(const char* reason)
@@ -3805,6 +3807,7 @@ void XrApp::StopStreamConfigWorker()
         std::lock_guard<std::mutex> lock(pendingStreamConfigMutex_);
         hasPendingStreamConfigUpdate_ = false;
         pendingStreamConfigUpdate_ = {};
+        pendingDecoderRebuild_ = decoder_health::Rebuild::No;
     }
     pendingStreamConfigCv_.notify_all();
     if (streamConfigWorkerThread_.joinable())
@@ -3818,18 +3821,32 @@ void XrApp::StreamConfigWorkerMain()
     while (streamConfigWorkerRunning_.load())
     {
         protocol::StreamConfigUpdate update = {};
+        bool hasUpdate = false;
+        decoder_health::Rebuild rebuild = decoder_health::Rebuild::No;
         {
             std::unique_lock<std::mutex> lock(pendingStreamConfigMutex_);
             pendingStreamConfigCv_.wait(lock, [this] {
-                return !streamConfigWorkerRunning_.load() || hasPendingStreamConfigUpdate_;
+                return !streamConfigWorkerRunning_.load() || hasPendingStreamConfigUpdate_ ||
+                       pendingDecoderRebuild_ != decoder_health::Rebuild::No;
             });
             if (!streamConfigWorkerRunning_.load())
             {
                 break;
             }
+            hasUpdate = hasPendingStreamConfigUpdate_;
             update = pendingStreamConfigUpdate_;
             pendingStreamConfigUpdate_ = {};
             hasPendingStreamConfigUpdate_ = false;
+            rebuild = pendingDecoderRebuild_;
+            pendingDecoderRebuild_ = decoder_health::Rebuild::No;
+        }
+        if (rebuild != decoder_health::Rebuild::No)
+        {
+            RebuildDecoderOnWorker(rebuild);
+        }
+        if (!hasUpdate)
+        {
+            continue;
         }
 
         bool accepted = false;
@@ -4113,6 +4130,20 @@ void XrApp::SendLatencyReport()
 
 void XrApp::RebuildDecoderIfDead(int64_t nowNs)
 {
+    const DecoderRebuildResult result = decoderRebuildResult_.exchange(DecoderRebuildResult::None);
+    if (result != DecoderRebuildResult::None)
+    {
+        decoderRebuildPending_ = false;
+    }
+    if (result == DecoderRebuildResult::Rebuilt)
+    {
+        ++decoderRebuilds_;
+        RequestKeyframe(protocol::KEYFRAME_REASON_STREAM_RECOVERY, decoderRebuilds_, true);
+    }
+    if (decoderRebuildPending_)
+    {
+        return;
+    }
     decoder_health::Rebuild why = decoder_health::Rebuild::No;
     {
         std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
@@ -4120,23 +4151,69 @@ void XrApp::RebuildDecoderIfDead(int64_t nowNs)
         {
             return;
         }
-        why = decoder_health::Evaluate(videoDecoder_->Health(), nowNs, lastDecoderRebuildNs_, lastDecoderDrawNs_);
-        if (why == decoder_health::Rebuild::No)
-        {
-            return;
-        }
-        lastDecoderRebuildNs_ = nowNs;
-        LOGW("Rebuilding the decoder: %s", decoder_health::Text(why));
-        if (!videoDecoder_->Rebuild())
-        {
-            LOGE("The new decoder did not start; the old one stays");
-            return;
-        }
-        // The new decoder has no reference pictures: nothing but a keyframe may go in.
-        decoderAwaitingKeyframe_.store(true);
+        why = decoder_health::Evaluate(videoDecoder_->Health(), nowNs, lastDecoderRebuildNs_, decoderDrawing_);
     }
-    ++decoderRebuilds_;
-    RequestKeyframe(protocol::KEYFRAME_REASON_STREAM_RECOVERY, decoderRebuilds_, true);
+    if (why == decoder_health::Rebuild::No)
+    {
+        return;
+    }
+    lastDecoderRebuildNs_ = nowNs;
+    decoderRebuildPending_ = true;
+    LOGW("Rebuilding the decoder: %s", decoder_health::Text(why));
+    // On the stream config worker: building a codec takes tens of milliseconds, and the dead one may take long to stop.
+    {
+        std::lock_guard<std::mutex> lock(pendingStreamConfigMutex_);
+        pendingDecoderRebuild_ = why;
+    }
+    pendingStreamConfigCv_.notify_one();
+}
+
+void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
+{
+    VideoDecoder::Plan plan;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (!videoDecoder_ || !videoDecoder_->PlanRebuild(&plan))
+        {
+            decoderRebuildResult_.store(DecoderRebuildResult::NotDone);
+            return;
+        }
+    }
+    // The new codec is made and started beside the old one without the lock: the network thread and the drawing go on.
+    VideoDecoder::Parts parts;
+    const bool prepared = VideoDecoder::Prepare(plan, &parts);
+    bool rebuilt = false;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (prepared)
+        {
+            rebuilt = videoDecoder_ && videoDecoder_->Install(&parts);
+            if (!rebuilt)
+            {
+                LOGW("The decoder changed while a new one was built; the new one is not used");
+            }
+        }
+        else if (videoDecoder_ && videoDecoder_->IsInitialized())
+        {
+            // The dead codec may hold what a second one needs (the hardware has only so many decoder instances).
+            LOGE("The new decoder did not start beside the old one (%s); the old one is shut down first",
+                 decoder_health::Text(why));
+            videoDecoder_->Shutdown();
+            rebuilt = videoDecoder_->Initialize(plan.width, plan.height, plan.maxWidth, plan.maxHeight, plan.codec);
+            if (!rebuilt)
+            {
+                LOGE("The new decoder did not start either; the next NAL unit tries again");
+            }
+        }
+        if (rebuilt)
+        {
+            // The new decoder has no reference pictures: nothing but a keyframe may go in.
+            decoderAwaitingKeyframe_.store(true);
+        }
+    }
+    // Without the lock: the old codec, or the new one that was not used.
+    VideoDecoder::Release(&parts);
+    decoderRebuildResult_.store(rebuilt ? DecoderRebuildResult::Rebuilt : DecoderRebuildResult::NotDone);
 }
 
 void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown)
@@ -4998,7 +5075,7 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
         if (videoDecoder_ && videoDecoder_->IsInitialized())
         {
             decoderReady = true;
-            lastDecoderDrawNs_ = SteadyClockNowNs();
+            decoder_health::NoteDrawn(&decoderDrawing_, SteadyClockNowNs());
             acquiredFrame = videoDecoder_->AcquireFrame(&frame, []() { glFinish(); });
             if (acquiredFrame && frame.hardwareBuffer != nullptr)
             {

@@ -214,8 +214,9 @@ class Records(ClientTest):
         return sum(f["decoder_output_ns"] != 0 for f in out.records["frames"][-60:])
 
     def test_decoder_error_rebuilds(self):
-        # From its 50th input buffer the first codec is in its error state: every call returns -10000 at once.
-        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50)
+        # From its 50th input buffer the first codec is in its error state: every call returns -10000 at once. In real
+        # time, so that a second rebuild a second later would be seen.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50, real_time=1)
         self.assertRegex(out.log, r"Decoder error: (dequeueInputBuffer|dequeueOutputBuffer|queueInputBuffer) "
                                   r"returned -10000")
         self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
@@ -246,7 +247,70 @@ class Records(ClientTest):
         out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_stuck_at=50, real_time=1)
         self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
         self.assertIn("Rebuilding the decoder: it refused input for 1 s", out.log)
+        # Only the first input buffer of a codec is waited for, not every one that a full or dead codec refuses.
+        self.assertNotIn("waited for an input buffer again", out.log)
         self.assertEqual(self.codecs(out)[0], 2)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_healthy_decoder_is_kept(self):
+        # 6 s in real time with a decoder that works: never a new one, and only the first input buffer is waited for.
+        out = self.client(order_text(), refreshes=540, keyframe_every=10, real_time=1)
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+        self.assertNotIn("waited for an input buffer again", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+        self.assertGreater(self.pictures_at_the_end(out), 55)
+        # Now and then no free input buffer, as at the start of every run on the headset: no reason for a new decoder.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, lose_every=23, real_time=1)
+        self.assertIn("buffers refused over", out.log)
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+        self.assertNotIn("Decoder error: ", out.log)
+        self.assertNotIn("waited for an input buffer again", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+
+    def test_resume_after_not_drawing(self):
+        # For 2 s the app does not draw (shouldRender false): the image reader fills up, the decoder gives no picture
+        # and takes no input. When drawing starts again the decoder empties the reader and goes on: no new one.
+        out = self.client(order_text(), refreshes=500, keyframe_every=10, no_render_at=150, no_render_for=180,
+                          real_time=1)
+        intervals = out.records["intervals"]
+        self.assertEqual(sum(v["should_render"] == 0 for v in intervals), 180)
+        refused = [float(ms) for ms in re.findall(r"buffers refused over ([0-9.]+) ms", out.log)]
+        self.assertGreater(max(refused), 1500)  # the reader really was full
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_new_decoder_takes_only_whole_keyframes(self):
+        # The first keyframe comes without its VPS, as when a decoder is built in the middle of a keyframe. It stays
+        # out, so the decoder, which would die on it, gets the next whole one.
+        out = self.client(order_text(), refreshes=150, keyframe_every=10, strict_parameters=1, cut_first_keyframe=1)
+        first = out.records["frames"][0]
+        self.assertEqual((first["pieces"], first["fail_picture"]), (3, 4))  # AwaitingKeyframe
+        self.assertNotIn("error state", out.log)
+        self.assertNotIn("Rebuilding the decoder: ", out.log)
+        self.assertIn("FAKE codec 1 first input: keyframe", out.log)
+        self.assertEqual(self.codecs(out)[0], 1)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_rebuild_does_not_stop_drawing(self):
+        # Starting a new codec takes 300 ms. It is built beside the old one, without the decoder's lock: the app draws
+        # on meanwhile.
+        out = self.client(order_text(), refreshes=300, keyframe_every=10, codec_error_at=50, codec_start_ms=300,
+                          real_time=1)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("FAKE codec 2 starts slowly", out.log)
+        ends = [v["end_ns"] for v in out.records["intervals"]]
+        self.assertLess(max(b - a for a, b in zip(ends, ends[1:])), 150_000_000)
+        self.assertGreater(self.pictures_at_the_end(out), 50)
+
+    def test_new_decoder_when_the_old_one_holds_the_hardware(self):
+        # No second codec starts while the dead one exists: it is shut down first, and then the new one starts.
+        out = self.client(order_text(), refreshes=400, keyframe_every=10, codec_error_at=50, codec_limit=1)
+        self.assertEqual(out.log.count("Rebuilding the decoder: "), 1)
+        self.assertIn("FAKE codec 2 cannot start while 1 others exist", out.log)
+        self.assertIn("the old one is shut down first", out.log)
+        self.assertEqual(self.codecs(out)[0], 3)
+        self.assertIn("FAKE codec 3 first input: keyframe", out.log)
         self.assertGreater(self.pictures_at_the_end(out), 50)
 
     def test_first_input_is_waited_for(self):

@@ -54,8 +54,9 @@ const char* CodecDisplayName(protocol::VideoCodec codec)
 }
 
 // A freshly started codec offers its input buffers a little later (Codec2 hands them over asynchronously). In the
-// failed starts of 17 Dec 2026 the first dequeue, without waiting, found none. Until the first buffer of a codec is
-// taken, the client waits this long for one; after that it never waits.
+// failed starts of 17 Dec 2026 the first dequeue, without waiting, found none. The first time a codec is asked for an
+// input buffer, the client waits this long for one; never again for that codec, also when none came, so that a codec
+// that never gives one costs the caller (who holds the decoder's lock) these 10 ms once and not on every keyframe.
 constexpr int64_t kFirstInputWaitUs = 10000;
 // After an error the output thread waits this long before it asks again, instead of spinning on a dead codec.
 constexpr auto kOutputErrorPause = std::chrono::milliseconds(2);
@@ -163,6 +164,24 @@ bool IsPictureNal(const uint8_t* data, size_t size, protocol::VideoCodec codec)
     return ((header >> 1) & 0x3F) < 32;
 }
 
+// Whether Annex B data holds the parameter set that a keyframe starts with: the VPS for H.265, the SPS for H.264.
+bool HasFirstParameterSet(const std::vector<uint8_t>& data, protocol::VideoCodec codec)
+{
+    for (size_t i = 0; i + 3 < data.size(); ++i)
+    {
+        if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1)
+        {
+            continue;
+        }
+        const uint8_t header = data[i + 3];
+        if (codec == protocol::VideoCodec::H264 ? (header & 0x1F) == 7 : ((header >> 1) & 0x3F) == 32)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 VideoDecoder::~VideoDecoder()
@@ -171,8 +190,32 @@ VideoDecoder::~VideoDecoder()
 }
 
 bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
-                              protocol::VideoCodec videoCodec)
+                              protocol::VideoCodec codec)
 {
+    Plan plan;
+    plan.width = width;
+    plan.height = height;
+    plan.maxWidth = maxWidth;
+    plan.maxHeight = maxHeight;
+    plan.codec = codec;
+    Parts parts;
+    if (!Prepare(plan, &parts))
+    {
+        return false;
+    }
+    // Only tear down any active decoder after the replacement is configured and started.
+    Swap(&parts);
+    Release(&parts);
+    return true;
+}
+
+bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
+{
+    const uint32_t width = plan.width;
+    const uint32_t height = plan.height;
+    const uint32_t maxWidth = plan.maxWidth;
+    const uint32_t maxHeight = plan.maxHeight;
+    const protocol::VideoCodec videoCodec = plan.codec;
     const char* mimeType = CodecMimeType(videoCodec);
     if (mimeType == nullptr)
     {
@@ -373,32 +416,52 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     {
         AMediaFormat_delete(labOutput);
     }
-    labBufferLogged_.store(false);
 #endif
 
-    // Only tear down any active decoder after the replacement is configured and started.
-    Shutdown();
-
-    width_ = width;
-    height_ = height;
-    maxWidth_ = newMaxWidth;
-    maxHeight_ = newMaxHeight;
-    activeCodec_ = videoCodec;
-    ResetHealth();
-    imageReader_ = newImageReader;
-    outputWindow_ = newOutputWindow;
-    codec_ = newCodec;
-
-    outputThreadRunning_.store(true);
-    outputThread_ = std::thread(&VideoDecoder::OutputThreadMain, this);
-
-    LOGI("%s decoder initialized with AImageReader surface: %ux%u mime=%s maxInput=%llu",
-         CodecDisplayName(activeCodec_), width, height, mimeType,
+    *parts = {};
+    parts->plan = plan;
+    parts->plan.maxWidth = newMaxWidth;
+    parts->plan.maxHeight = newMaxHeight;
+    parts->imageReader = newImageReader;
+    parts->outputWindow = newOutputWindow;
+    parts->codec = newCodec;
+    LOGI("%s decoder started with AImageReader surface: %ux%u mime=%s maxInput=%llu",
+         CodecDisplayName(videoCodec), width, height, mimeType,
          (unsigned long long)maxInputSize);
     return true;
 }
 
+void VideoDecoder::Swap(Parts* parts)
+{
+    Parts old;
+    Detach(&old);
+    width_ = parts->plan.width;
+    height_ = parts->plan.height;
+    maxWidth_ = parts->plan.maxWidth;
+    maxHeight_ = parts->plan.maxHeight;
+    activeCodec_ = parts->plan.codec;
+    ResetHealth();
+    imageReader_ = parts->imageReader;
+    outputWindow_ = parts->outputWindow;
+    codec_ = parts->codec;
+#if OXRSYS_LAB
+    labBufferLogged_.store(false);
+#endif
+
+    outputThreadRunning_.store(true);
+    outputThread_ = std::thread(&VideoDecoder::OutputThreadMain, this);
+    LOGI("%s decoder initialized: %ux%u", CodecDisplayName(activeCodec_), width_, height_);
+    *parts = old;
+}
+
 void VideoDecoder::Shutdown()
+{
+    Parts old;
+    Detach(&old);
+    Release(&old);
+}
+
+void VideoDecoder::Detach(Parts* old)
 {
     outputThreadRunning_.store(false);
     if (outputThread_.joinable())
@@ -412,21 +475,14 @@ void VideoDecoder::Shutdown()
         currentImage_ = nullptr;
     }
 
-    if (codec_ != nullptr)
-    {
-        AMediaCodec_stop(codec_);
-        AMediaCodec_delete(codec_);
-        codec_ = nullptr;
-    }
-
+    *old = {};
+    old->imageReader = imageReader_;
+    old->outputWindow = outputWindow_;
+    old->codec = codec_;
+    codec_ = nullptr;
     // outputWindow_ is owned by imageReader_, do not release separately
     outputWindow_ = nullptr;
-
-    if (imageReader_ != nullptr)
-    {
-        AImageReader_delete(imageReader_);
-        imageReader_ = nullptr;
-    }
+    imageReader_ = nullptr;
     maxWidth_ = 0;
     maxHeight_ = 0;
     {
@@ -435,19 +491,48 @@ void VideoDecoder::Shutdown()
     }
     outputFramesReleasedSinceAcquire_.store(0);
     heldNals_.clear();
+    ++generation_;
 }
 
-bool VideoDecoder::Rebuild()
+void VideoDecoder::Release(Parts* parts)
+{
+    if (parts->codec != nullptr)
+    {
+        AMediaCodec_stop(parts->codec);
+        AMediaCodec_delete(parts->codec);
+        parts->codec = nullptr;
+    }
+    parts->outputWindow = nullptr;
+    if (parts->imageReader != nullptr)
+    {
+        AImageReader_delete(parts->imageReader);
+        parts->imageReader = nullptr;
+    }
+}
+
+bool VideoDecoder::PlanRebuild(Plan* plan) const
 {
     if (codec_ == nullptr)
     {
         return false;
     }
-    const uint32_t width = width_;
-    const uint32_t height = height_;
-    const uint32_t maxWidth = maxWidth_;
-    const uint32_t maxHeight = maxHeight_;
-    return Initialize(width, height, maxWidth, maxHeight, activeCodec_);
+    plan->width = width_;
+    plan->height = height_;
+    plan->maxWidth = maxWidth_;
+    plan->maxHeight = maxHeight_;
+    plan->codec = activeCodec_;
+    plan->generation = generation_;
+    return true;
+}
+
+bool VideoDecoder::Install(Parts* parts)
+{
+    if (codec_ == nullptr || generation_ != parts->plan.generation)
+    {
+        return false;
+    }
+    Swap(parts);
+    return true;
 }
 
 decoder_health::State VideoDecoder::Health() const
@@ -468,7 +553,8 @@ void VideoDecoder::ResetHealth()
     inputRefusedLastNs_.store(0);
     inputRefusals_.store(0);
     errorsLogged_.store(0);
-    inputTakenOnce_ = false;
+    inputWaitDone_ = false;
+    needsWholeKeyframe_ = true;
 }
 
 void VideoDecoder::NoteInputRefused(ssize_t code, int64_t nowNs)
@@ -488,7 +574,6 @@ void VideoDecoder::NoteInputTaken(int64_t nowNs)
     const uint32_t refusals = inputRefusals_.exchange(0);
     const int64_t firstNs = inputRefusedFirstNs_.exchange(0);
     inputRefusedLastNs_.store(0);
-    inputTakenOnce_ = true;
 #if OXRSYS_LAB
     if (refusals > 0 && LabLogs())
     {
@@ -537,7 +622,21 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         heldPresentationTimeUs_ = presentationTimeUs;
         return true;
     }
+    // A keyframe whose slice goes in with its parameter sets. A P frame may have held pieces too (SEI).
+    const bool wholeKeyframe = HasFirstParameterSet(heldNals_, activeCodec_);
+    // A new codec knows no parameter sets: nothing but a whole keyframe may go in first. A decoder built again in the
+    // middle of a keyframe would otherwise get its slice with SPS and PPS but without the VPS, the input after which
+    // the decoder took nothing more in the failed starts of 17 Dec 2026.
+    if (needsWholeKeyframe_ && !wholeKeyframe)
+    {
+        heldNals_.clear();
 #if OXRSYS_LAB
+        lab::Records().PieceFailed(lab::SubmitFailure::AwaitingKeyframe);
+#endif
+        return false;
+    }
+#if OXRSYS_LAB
+    // After the check above, which the fault is meant to get through: it stands for a decoder that dies on a keyframe.
     if (!heldNals_.empty() && LabFault(lab::DecoderFault::FirstKeyframeWithoutParameters))
     {
         DropFirstNal(&heldNals_);
@@ -547,8 +646,10 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     const size_t heldSize = heldNals_.size();
     const size_t totalSize = heldSize + size;
 
-    // Get an input buffer: without waiting, apart from the first one of a codec.
-    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, inputTakenOnce_ ? 0 : kFirstInputWaitUs);
+    // Get an input buffer: without waiting, apart from the first time a codec is asked.
+    const int64_t waitUs = inputWaitDone_ ? 0 : kFirstInputWaitUs;
+    inputWaitDone_ = true;
+    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, waitUs);
 #if OXRSYS_LAB
     if (bufferIndex >= 0 && LabFault(lab::DecoderFault::RefuseFirstInput))
     {
@@ -588,6 +689,13 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     }
     memcpy(buffer + heldSize, data, size);
     int64_t submitTimeNs = SteadyClockNowNs();
+    if (wholeKeyframe)
+    {
+        // The oldest whole keyframe without an output since counts. Set before the keyframe is queued, so that its
+        // own output cannot come first and leave the time behind.
+        int64_t none = 0;
+        keyframeWithoutOutputNs_.compare_exchange_strong(none, submitTimeNs);
+    }
     media_status_t status = AMediaCodec_queueInputBuffer(
         codec_, bufferIndex, 0, totalSize, presentationTimeUs, 0);
     if (status != AMEDIA_OK)
@@ -601,11 +709,9 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     }
     RememberSubmittedFrame(presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend);
     NoteInputTaken(submitTimeNs);
-    if (heldSize > 0)
+    if (wholeKeyframe)
     {
-        // A whole keyframe: parameter sets and slice. The oldest one without an output counts.
-        int64_t none = 0;
-        keyframeWithoutOutputNs_.compare_exchange_strong(none, submitTimeNs);
+        needsWholeKeyframe_ = false;
     }
 #if OXRSYS_LAB
     lab::Records().PieceSubmitted(submitTimeNs);

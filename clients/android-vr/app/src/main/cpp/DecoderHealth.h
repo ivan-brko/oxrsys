@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace oxr::decoder_health
@@ -40,8 +41,24 @@ enum class Rebuild
     InputRefused,
 };
 
-// lastDrawNs: when the app last asked the decoder for a picture to draw. 0: never.
-inline Rebuild Evaluate(const State& state, int64_t nowNs, int64_t lastRebuildNs, int64_t lastDrawNs)
+// When the app asked the decoder for pictures to draw: since when without a break, and the latest time. 0: never.
+struct Drawing
+{
+    int64_t sinceNs = 0;
+    int64_t lastNs = 0;
+};
+
+// The app asks the decoder for a picture to draw. A break longer than kDrawingNs starts a new period of drawing.
+inline void NoteDrawn(Drawing* drawing, int64_t nowNs)
+{
+    if (drawing->lastNs == 0 || nowNs - drawing->lastNs > kDrawingNs)
+    {
+        drawing->sinceNs = nowNs;
+    }
+    drawing->lastNs = nowNs;
+}
+
+inline Rebuild Evaluate(const State& state, int64_t nowNs, int64_t lastRebuildNs, const Drawing& drawing)
 {
     if (lastRebuildNs != 0 && nowNs - lastRebuildNs < kRebuildIntervalNs)
     {
@@ -51,15 +68,19 @@ inline Rebuild Evaluate(const State& state, int64_t nowNs, int64_t lastRebuildNs
     {
         return Rebuild::Failed;
     }
-    if (lastDrawNs == 0 || nowNs - lastDrawNs > kDrawingNs)
+    if (drawing.lastNs == 0 || nowNs - drawing.lastNs > kDrawingNs)
     {
         return Rebuild::No;
     }
-    if (state.keyframeWithoutOutputNs != 0 && nowNs - state.keyframeWithoutOutputNs >= kNoPictureAfterKeyframeNs)
+    // Only time in the present period of drawing counts. Before it the full image reader stopped the decoder, so a
+    // keyframe without a picture or refused input from then says nothing about the decoder.
+    if (state.keyframeWithoutOutputNs != 0 &&
+        nowNs - std::max(state.keyframeWithoutOutputNs, drawing.sinceNs) >= kNoPictureAfterKeyframeNs)
     {
         return Rebuild::NoPictureAfterKeyframe;
     }
-    if (state.inputRefusedFirstNs != 0 && state.inputRefusedLastNs - state.inputRefusedFirstNs >= kInputRefusedNs)
+    if (state.inputRefusedFirstNs != 0 &&
+        state.inputRefusedLastNs - std::max(state.inputRefusedFirstNs, drawing.sinceNs) >= kInputRefusedNs)
     {
         return Rebuild::InputRefused;
     }

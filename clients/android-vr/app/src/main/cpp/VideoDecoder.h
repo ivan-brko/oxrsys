@@ -45,9 +45,34 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
                     protocol::VideoCodec codec);
     void Shutdown();
-    // A new codec with the size and codec of the current one, for a decoder that has stopped working. False if none
-    // runs or the new one cannot start; the old one is then still there.
-    bool Rebuild();
+
+    // A new codec with the size and codec of the current one, for a decoder that has stopped working. In steps, so that
+    // the slow ones run without the lock the caller holds around the decoder (XrApp::RebuildDecoderOnWorker):
+    //   with the lock     PlanRebuild   the size and codec of the current one; false if none runs
+    //   without it        Prepare       a new codec beside the old one, configured and started; false if it cannot
+    //   with the lock     Install       the new one takes the place of the old one, unless the decoder was shut down
+    //                                   or built again meanwhile (then false). parts then holds what is left over
+    //   without it        Release       stops and deletes what parts holds: the old codec, or the unused new one
+    struct Plan
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t maxWidth = 0;
+        uint32_t maxHeight = 0;
+        protocol::VideoCodec codec = protocol::VideoCodec::H265;
+        uint64_t generation = 0;
+    };
+    struct Parts
+    {
+        Plan plan;
+        AImageReader* imageReader = nullptr;
+        ANativeWindow* outputWindow = nullptr; // owned by imageReader
+        AMediaCodec* codec = nullptr;
+    };
+    bool PlanRebuild(Plan* plan) const;
+    static bool Prepare(const Plan& plan, Parts* parts);
+    bool Install(Parts* parts);
+    static void Release(Parts* parts);
     // What the decoder has done lately, for decoder_health::Evaluate. Any thread.
     decoder_health::State Health() const;
 
@@ -108,6 +133,10 @@ private:
     void NoteInputTaken(int64_t nowNs);
     void NoteError(const char* call, ssize_t code);
     void ResetHealth();
+    // Takes the codec and image reader out (into *old) and stops the output thread; nothing runs afterwards.
+    void Detach(Parts* old);
+    // The codec in *parts takes the place of the current one, which is left in *parts.
+    void Swap(Parts* parts);
 
     AMediaCodec* codec_ = nullptr;
     protocol::VideoCodec activeCodec_ = protocol::VideoCodec::H265;
@@ -135,7 +164,9 @@ private:
     std::atomic<int64_t> inputRefusedLastNs_{0};
     std::atomic<uint32_t> inputRefusals_{0};      // since the last input taken
     std::atomic<uint32_t> errorsLogged_{0};
-    bool inputTakenOnce_ = false;                 // by this codec; before that the first buffer is waited for
+    bool inputWaitDone_ = false;                  // the first input buffer of this codec was waited for, or not
+    bool needsWholeKeyframe_ = true;              // nothing went in yet but a keyframe with its parameter sets
+    uint64_t generation_ = 0;                     // one more for every codec taken out (Detach)
     // Parameter sets and SEI waiting for the slice of their frame (SubmitNalUnit)
     std::vector<uint8_t> heldNals_;
     int64_t heldPresentationTimeUs_ = 0;
