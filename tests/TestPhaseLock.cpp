@@ -64,6 +64,8 @@ struct Scenario
     double wakeChangeTauSeconds = 1.0;
     int64_t wakeLeadNs = 27'200'000; // predicted display time - wake before any ramp or change
     bool reportWakeLead = false;     // the reports carry it (FrameTiming version 2)
+    double reconnectAtSeconds = -1;  // >= 0: one new connection then, its headset waking reconnectPhaseJumpNs later
+    int64_t reconnectPhaseJumpNs = 0;
     int64_t lyingLeadNs = 0;         // > 0: the reported lead swings by this much every 7 s, whatever the wake does
     // The Mac's pipeline: its median wanders in steps of this size (random, every pipelineStepEverySeconds on
     // average, within +-pipelineStepMaxNs), as in the runs of 18 December.
@@ -158,8 +160,10 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         }
         return static_cast<int64_t>(std::llround(shift));
     };
+    int64_t firstQuestWake = s.firstQuestWake;
+    bool reconnected = false;
     auto questRefresh = [&](int64_t k) {
-        return s.firstQuestWake + static_cast<int64_t>(std::llround(questPeriod * static_cast<double>(k)));
+        return firstQuestWake + static_cast<int64_t>(std::llround(questPeriod * static_cast<double>(k)));
     };
     auto questWake = [&](int64_t k) { return questRefresh(k) + wakeShift(questRefresh(k)); };
     std::uniform_real_distribution<double> stepClock(0.0, 1.0);
@@ -256,6 +260,14 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
             deadline += macPeriod / 3; // the new grid has another phase
         }
 
+        if (s.reconnectAtSeconds >= 0 && !reconnected && static_cast<double>(frameStart) / 1e9 >= s.reconnectAtSeconds)
+        {
+            reconnected = true;
+            controller.ForgetReports();
+            // The new connection's headset wakes at another phase: shift its refresh grid, keeping the index.
+            firstQuestWake += s.reconnectPhaseJumpNs;
+            reports.clear();
+        }
         if (nextReconnect >= 0 && frameStart >= nextReconnect)
         {
             controller.ForgetReports();
@@ -1394,6 +1406,31 @@ TEST_CASE("Phase lock's step: slower near the target when locked", "[phase-lock]
     CHECK(full > 20'000);
     CHECK(std::llabs(fine * 10 - full * 3) <= 2'000);
     // Acquiring, the full gain: "Phase lock waits for enough reports before the first move" (0.1 ms at 4.5 ms).
+}
+
+// Review of v3, nit: a new connection during the start-up hold. Its headset wakes at another phase, and its app's wake
+// ramp goes on: the hold's phase rule must count from the new connection's phase, not the old one's.
+TEST_CASE("Phase lock's start-up hold tracks the new connection's phase", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t jump : {periodNs * 2 / 5, -periodNs * 2 / 5})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.wakeRampNs = 8'000'000;
+            s.reconnectAtSeconds = 1.0;
+            s.reconnectPhaseJumpNs = jump;
+            s.seconds = 40.0;
+            s.jitterMs = 0.6;
+            Controller controller;
+            const Result r = Simulate(s, controller, 20.0);
+            INFO("period " << periodNs << " jump " << jump);
+            CHECK(controller.GiveUps() == 0);
+            CHECK(r.states.back() == State::Locked);
+        }
+    }
 }
 
 // Not run by default: the figures of phase lock v3 (start-up ramp, Mac pipeline tail, long drift), before and after.

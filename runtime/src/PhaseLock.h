@@ -35,9 +35,13 @@
 // holdAllowance from where the hold began (more gives up: budget), and by at most noLockPeriods since the last frame
 // that was locked (no_lock: a ramp is followed locked, a stamp far from the target never locks). The reports' phase
 // itself may move by at most holdAllowance in the hold (no_lock): acquiring moves the grid, not that phase, so only a
-// ramp moves it, or reports that move with the grid (a stuck stamp near the target, which looks locked). The budget's anchor and the no_lock reference are
-// taken where the hold ends, so after it everything is as before. The bound over a grid: the hold's moves (at most
-// half a period + holdAllowance, once per seed) plus the budget from the end of the hold.
+// ramp moves it, or reports that move with the grid (a stuck stamp near the target, which looks locked). The budget's
+// anchor and the no_lock reference are taken where the hold ends, so after it everything is as before. The bound over a
+// grid: the hold's moves (at most half a period + holdAllowance, once per seeded grid) plus the budget from the end of
+// the hold. The hold begins at the first report used on a seeded grid: a retry or a new connection on the same grid has
+// none, but a grid seeded anew while the lock is given up (by the Mac: another period, a hitch) gets its hold at the
+// first report after the retry. holdAllowance is in milliseconds, not periods: it is the wake ramp's size, which is
+// Meta's in time (at 120 Hz it is 1.4 periods + half a period of acquisition, at 90 Hz 1.1).
 //
 // Wake lead (v3, FrameTiming version 2). A headset that reports its wake lead (display time - wake) says itself how much
 // later it wakes: the guard (budget, no_lock, slide) compares the grid's offsets less that change (the "explained"

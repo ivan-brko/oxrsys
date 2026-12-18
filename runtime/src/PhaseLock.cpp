@@ -586,6 +586,9 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         worseSinceNs_ = 0;
         raiseOnTrial_ = false;
         ForgetLeads(true);
+        // A hold in progress goes on (its time and bounds count from where it began), but the phase it tracks is the
+        // new connection's (review nit): the old one's would make the new phase look like a move.
+        holdPhaseValid_ = false;
     }
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
