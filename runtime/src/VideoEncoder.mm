@@ -1370,9 +1370,16 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
 
     int maxFrameDelay = 0;
     CFNumberRef delayRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxFrameDelay);
-    VTSessionSetProperty(compressionSession,
+    const OSStatus maxFrameDelayStatus = VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
     CFRelease(delayRef);
+    if (maxFrameDelayStatus != noErr)
+    {
+        // The M3 Pro's hardware encoder refuses it (-12900, kVTPropertyNotSupportedErr) and holds no frame back
+        // anyway; logged so that nobody counts on it.
+        spdlog::info("VideoEncoder: MaxFrameDelayCount = 0 not accepted by the encoder ({}); left at its default",
+                     maxFrameDelayStatus);
+    }
 
     OSStatus prepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
     if (prepareStatus != noErr && inProcessTenBit)
