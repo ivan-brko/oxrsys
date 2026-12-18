@@ -354,6 +354,8 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     imageReader_ = newImageReader;
     outputWindow_ = newOutputWindow;
     codec_ = newCodec;
+    static std::atomic<uint64_t> readerGenerations{0};
+    readerGeneration_ = ++readerGenerations;
 
     outputThreadRunning_.store(true);
     outputThread_ = std::thread(&VideoDecoder::OutputThreadMain, this);
@@ -546,7 +548,7 @@ void VideoDecoder::OutputThreadMain()
     LOGI("Decoder output thread ended");
 }
 
-bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrevious)())
+bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, int (*releasePrevious)(void*), void* context)
 {
     if (codec_ == nullptr || imageReader_ == nullptr || outFrame == nullptr)
     {
@@ -573,11 +575,15 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
 
     if (currentImage_ != nullptr)
     {
-        if (beforeReleasePrevious != nullptr)
+        const int releaseFence = releasePrevious != nullptr ? releasePrevious(context) : -1;
+        if (releaseFence >= 0)
         {
-            beforeReleasePrevious();
+            AImage_deleteAsync(currentImage_, releaseFence);
         }
-        AImage_delete(currentImage_);
+        else
+        {
+            AImage_delete(currentImage_);
+        }
     }
     currentImage_ = nextImage;
     const uint32_t outputFramesReleased = outputFramesReleasedSinceAcquire_.exchange(0);
@@ -640,6 +646,7 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
     outFrame->cropRight = cropRect.right;
     outFrame->cropBottom = cropRect.bottom;
     outFrame->localAcquireTimeNs = SteadyClockNowNs();
+    outFrame->readerGeneration = readerGeneration_;
     outFrame->skippedFramesBeforeAcquire = outputFramesReleased > 0 ? (outputFramesReleased - 1) : 0;
     skippedFramesBeforeAcquire_.fetch_add(outFrame->skippedFramesBeforeAcquire);
 

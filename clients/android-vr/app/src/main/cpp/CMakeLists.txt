@@ -134,7 +134,7 @@ if(OXRSYS_LAB)
         BYPRODUCTS ${OXRSYS_LAB_GENERATED_DIR}/LabCommit.h
     )
     add_dependencies(oxrsys_android oxrsys_lab_commit)
-    target_sources(oxrsys_android PRIVATE LabOrder.cpp LabRecorder.cpp LabRun.cpp)
+    target_sources(oxrsys_android PRIVATE LabOrder.cpp LabPerf.cpp LabRecorder.cpp LabRun.cpp)
     target_include_directories(oxrsys_android PRIVATE ${OXRSYS_LAB_GENERATED_DIR})
     target_compile_definitions(oxrsys_android PRIVATE
         OXRSYS_LAB=1

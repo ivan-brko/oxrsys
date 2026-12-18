@@ -67,12 +67,15 @@ public:
         int64_t localDecoderOutputTimeNs = 0; // when the output thread got the picture from the decoder; 0 unknown
         uint32_t skippedFramesBeforeAcquire = 0;
         bool alphaBlend = false;
+        uint64_t readerGeneration = 0; // new with every image reader: its buffers are not those of the one before
     };
 
     // Get the next decoded frame (returns false if no frame ready).
     // The AHardwareBuffer remains owned until a successful acquire or ReleaseFrame().
-    // beforeReleasePrevious must complete GPU reads of the previous frame.
-    bool AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrevious)());
+    // releasePrevious(context) runs before the previous frame goes back to the decoder. It returns -1 once the GPU has
+    // finished reading that frame, or a sync fence fd that signals it; the fd then goes with the frame
+    // (AImage_deleteAsync), which closes it.
+    bool AcquireFrame(DecodedFrame* outFrame, int (*releasePrevious)(void*), void* context);
     void ReleaseFrame();
 
     bool IsInitialized() const { return codec_ != nullptr; }
@@ -105,6 +108,7 @@ private:
     AImageReader* imageReader_ = nullptr;
     ANativeWindow* outputWindow_ = nullptr;     // Owned by AImageReader, do not release
     AImage* currentImage_ = nullptr;
+    uint64_t readerGeneration_ = 0;
     std::thread outputThread_;
     std::atomic<bool> outputThreadRunning_{false};
     std::atomic<uint32_t> outputFramesReleasedSinceAcquire_{0};

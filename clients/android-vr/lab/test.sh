@@ -35,6 +35,9 @@ echo "== Frame timing for the Mac's phase lock, with records and in the normal c
 "$LAB_DIR/tests/build-host.sh" "$OUT/normal"
 FAKE_HEADSET="$OUT/records/fake_headset" FAKE_NORMAL="$OUT/normal/fake_headset" python3 "$LAB_DIR/tests/test_timing.py"
 
+echo "== Lab options that cut the client's own work per refresh (lab-perf.txt), with records"
+FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_perf.py"
+
 echo "== The display rate of the normal client and of both lab clients"
 FAKE_HEADSET=- FAKE_NORMAL="$OUT/normal/fake_headset" FAKE_PLAIN="$OUT/records/fake_headset" \
   FAKE_MOTION="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_rates.py"
