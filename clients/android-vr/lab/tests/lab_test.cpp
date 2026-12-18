@@ -608,7 +608,9 @@ static bool Release(SurfaceLatch& latch, int64_t us, int64_t nowNs, int64_t call
 static void TestSurface()
 {
     CHECK(Describe(SurfaceCounts{}) == "surface_released=0 surface_dropped=0 surface_match=0 surface_mismatch=0 "
-                                       "surface_none=0 surface_ahead=0 surface_slow=0 surface_call_max_us=0");
+                                       "surface_none=0 surface_ahead=0 surface_slow=0 surface_call_max_us=0 "
+                                       "surface_rendered=0 surface_rendered_model_shown=0 "
+                                       "surface_rendered_after_release_max_us=0");
     SurfaceLatch latch;
     CHECK(!latch.IsOn());
     latch.Start(kXrMinusSteady, true);
@@ -644,10 +646,16 @@ static void TestSurface()
     latch.Check(40 * kMs - kSurfaceLatchLeadNs);
     CHECK(latch.Totals().match == 1);
     CHECK(Release(latch, 12, 41 * kMs)); // room again
+    // MediaCodec says what the consumer took: 11, which the model had shown; 10 it retired; an unknown one counts not.
+    latch.Rendered(11, 39 * kMs);
+    latch.Rendered(10, 39 * kMs);
+    latch.Rendered(99, 39 * kMs);
     CHECK(latch.Report() == "surface_released=3 surface_dropped=1 surface_match=1 surface_mismatch=0 surface_none=0 "
-                            "surface_ahead=0 surface_slow=1 surface_call_max_us=3000");
+                            "surface_ahead=0 surface_slow=1 surface_call_max_us=3000 surface_rendered=2 "
+                            "surface_rendered_model_shown=1 surface_rendered_after_release_max_us=28000");
     CHECK(latch.Report() == "surface_released=0 surface_dropped=0 surface_match=0 surface_mismatch=0 surface_none=0 "
-                            "surface_ahead=0 surface_slow=0 surface_call_max_us=0");
+                            "surface_ahead=0 surface_slow=0 surface_call_max_us=0 surface_rendered=0 "
+                            "surface_rendered_model_shown=0 surface_rendered_after_release_max_us=0");
 
     // Nothing taken while no picture is due; then the due one, while the next one waits. A pose of another picture is a
     // mismatch. A due picture behind the front one retires it.
@@ -700,6 +708,34 @@ static void TestSurface()
     CHECK(latch.Find(41, &found) && found.release_ns == 22 * kMs && latch.NewestReleaseNs() == 22 * kMs);
     latch.Forget();
     CHECK(!latch.Expect(40 * kMs, 23 * kMs).found && !latch.Find(40, &found) && latch.NewestReleaseNs() == 0);
+
+    // The window: asked for at the pictures' size, offered by the frame thread; not taken while a codec writes into it.
+    {
+        SurfaceLatch windows;
+        int32_t w = 0, h = 0;
+        CHECK(windows.AwaitWindow(10, 10, 0) == nullptr && !windows.WindowWanted(&w, &h)); // off
+        windows.Start(kXrMinusSteady, true);
+        auto* const first = reinterpret_cast<ANativeWindow*>(0x10);
+        auto* const second = reinterpret_cast<ANativeWindow*>(0x20);
+        CHECK(windows.AwaitWindow(3360, 1760, 1 * kMs) == nullptr); // none came
+        CHECK(windows.WindowWanted(&w, &h) && w == 3360 && h == 1760);
+        std::thread frame([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            windows.OfferWindow(first, 3360, 1760);
+        });
+        CHECK(windows.AwaitWindow(3360, 1760, 2000 * kMs) == first);
+        frame.join();
+        CHECK(!windows.WindowWanted(&w, &h));
+        windows.ProducerConnected();
+        CHECK(windows.AwaitWindow(2880, 1440, 1 * kMs) == nullptr); // another size: the frame thread makes it ...
+        CHECK(windows.WindowWanted(&w, &h) && w == 2880 && !windows.MayTakeWindow()); // ... once no codec writes
+        windows.ProducerDisconnected();
+        CHECK(windows.MayTakeWindow());
+        windows.OfferWindow(second, 2880, 1440);
+        CHECK(windows.AwaitWindow(2880, 1440, 0) == second);
+        windows.Stop();
+        CHECK(windows.AwaitWindow(2880, 1440, 1000 * kMs) == nullptr && !windows.WindowWanted(&w, &h));
+    }
 
     // Off: poses are not kept.
     latch.Stop();
