@@ -168,6 +168,12 @@ struct FrameSource
         return left.IsValid() && right.IsValid();
     }
 
+    void SetStreamedAlpha(bool streamedAlphaBlend, bool straightColor)
+    {
+        alphaBlend = streamedAlphaBlend;
+        unpremultipliedAlpha = streamedAlphaBlend && straightColor;
+    }
+
     void Reset()
     {
         left.Reset();

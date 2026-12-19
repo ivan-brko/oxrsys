@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "CompositionLayerAlpha.h"
+#include "GraphicsTypes.h"
 
 using namespace oxrsys::runtime;
 
@@ -45,13 +46,13 @@ struct Texel
 };
 
 // The runtime's eye colour as the video carries it (8-bit sRGB codes, before the codec), per
-// video_copy_kernel / foveation_kernel in VideoEncoder.mm for a unorm source.
+// premultiply_kernel in VideoEncoder.mm for a unorm source.
 Rgb StreamedCode(const Texel& texel, bool premultiply)
 {
     Rgb out = {};
     for (size_t c = 0; c < 3; ++c)
     {
-        out[c] = premultiply ? Quantize8(LinearToSrgb(std::min(SrgbToLinear(texel.code[c]) * texel.alpha, texel.alpha)))
+        out[c] = premultiply ? Quantize8(LinearToSrgb(SrgbToLinear(texel.code[c]) * texel.alpha))
                              : Quantize8(texel.code[c]);
     }
     return out;
@@ -120,6 +121,49 @@ TEST_CASE("Only alpha frames of an unpremultiplied projection layer are premulti
     CHECK(ShouldPremultiplyStreamedColor(kSourceAlpha | kUnpremultiplied, true));
     // Alpha-blend environment mode without the source-alpha bit still streams alpha.
     CHECK(ShouldPremultiplyStreamedColor(kUnpremultiplied, true));
+}
+
+TEST_CASE("xrEndFrame's layers decide whether a frame's colour is premultiplied", "[runtime][layers]")
+{
+    constexpr auto opaque = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    constexpr auto alphaBlend = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+    const XrCompositionLayerFlags straight = kSourceAlpha | kUnpremultiplied;
+
+    // Unity's composition layers, BlendType.Alpha: source alpha + unpremultiplied, passthrough on.
+    StreamedAlpha alpha = ResolveStreamedAlpha(opaque, true, straight, true, false);
+    CHECK(alpha.sourceAlphaProjectionLayer);
+    CHECK(alpha.alphaBlend);
+    CHECK(alpha.unpremultipliedAlpha);
+    // BlendType.Premultiply: no unpremultiplied bit.
+    alpha = ResolveStreamedAlpha(opaque, true, kSourceAlpha, true, false);
+    CHECK(alpha.alphaBlend);
+    CHECK_FALSE(alpha.unpremultipliedAlpha);
+    // No passthrough: an opaque frame, its colour untouched.
+    alpha = ResolveStreamedAlpha(opaque, true, straight, false, false);
+    CHECK_FALSE(alpha.alphaBlend);
+    CHECK_FALSE(alpha.unpremultipliedAlpha);
+    // Underlays turn the projection's source alpha off.
+    alpha = ResolveStreamedAlpha(opaque, true, straight, true, true);
+    CHECK_FALSE(alpha.sourceAlphaProjectionLayer);
+    CHECK_FALSE(alpha.unpremultipliedAlpha);
+    // Alpha-blend environment mode streams alpha without the source-alpha bit.
+    alpha = ResolveStreamedAlpha(alphaBlend, true, kUnpremultiplied, true, false);
+    CHECK(alpha.alphaBlend);
+    CHECK(alpha.unpremultipliedAlpha);
+    // Quads only: nothing streamed, nothing to premultiply.
+    alpha = ResolveStreamedAlpha(alphaBlend, false, straight, true, false);
+    CHECK_FALSE(alpha.unpremultipliedAlpha);
+
+    FrameSource frame = {};
+    frame.SetStreamedAlpha(true, true);
+    CHECK(frame.alphaBlend);
+    CHECK(frame.unpremultipliedAlpha);
+    frame.SetStreamedAlpha(false, true);
+    CHECK_FALSE(frame.alphaBlend);
+    CHECK_FALSE(frame.unpremultipliedAlpha);
+    frame.SetStreamedAlpha(true, true);
+    frame.Reset();
+    CHECK_FALSE(frame.unpremultipliedAlpha);
 }
 
 TEST_CASE("Premultiplying straight colour removes the bright opaque edges on the Quest", "[runtime][layers]")

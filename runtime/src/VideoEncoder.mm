@@ -84,8 +84,6 @@ struct MetalFoveationUniforms
     vector_float2 eyeSizeRatio;
     vector_uint2 sourceSrgb;
     vector_float2 rightCenterShift;
-    uint32_t premultiply;
-    uint32_t padding;
 };
 
 struct MetalAlphaPackUniforms
@@ -100,13 +98,20 @@ struct MetalAlphaPackUniforms
     float rightSourceUvOffset[2];
 };
 
+struct MetalPremultiplyUniforms
+{
+    vector_uint2 sourceOrigin;
+    vector_uint2 size;
+    uint32_t linearSource;
+    uint32_t padding[3];
+};
+
 struct MetalVideoCopyUniforms
 {
     vector_uint2 destinationOrigin;
     vector_uint2 destinationSize;
     uint32_t sourceSrgb;
-    uint32_t premultiply;
-    uint32_t padding[2];
+    uint32_t padding[3];
 };
 
 constexpr const char* kVideoCopyMetalSource = R"METAL(
@@ -118,7 +123,7 @@ struct VideoCopyUniforms
     uint2 destinationOrigin;
     uint2 destinationSize;
     uint sourceSrgb;
-    uint premultiply;
+    uint padding0;
     uint padding1;
     uint padding2;
 };
@@ -129,24 +134,6 @@ static float3 linear_to_srgb(float3 value)
     float3 linearSegment = value * 12.92;
     float3 powerSegment = 1.055 * pow(value, float3(1.0 / 2.4)) - 0.055;
     return select(powerSegment, linearSegment, value <= float3(0.0031308));
-}
-
-static float3 srgb_to_linear(float3 value)
-{
-    value = clamp(value, float3(0.0), float3(1.0));
-    return select(pow((value + 0.055) / 1.055, float3(2.4)), value / 12.92, value <= float3(0.04045));
-}
-
-// Straight colour to linear premultiplied colour, which the Quest client expects of packed-alpha video.
-// A sample of an sRGB texture is already linear; a unorm texel holds sRGB code values.
-static float4 premultiplied_linear(float4 color, bool linearSample)
-{
-    if (!linearSample)
-    {
-        color.rgb = srgb_to_linear(color.rgb);
-    }
-    color.rgb *= color.a;
-    return color;
 }
 
 static float4 catmull_rom_weights(float t)
@@ -172,16 +159,10 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
     }
 
     const uint2 srcSize = uint2(sourceTexture.get_width(), sourceTexture.get_height());
-    const bool premultiply = params.premultiply != 0;
-    const bool linearSample = params.sourceSrgb != 0;
     float4 color;
     if (srcSize.x == params.destinationSize.x && srcSize.y == params.destinationSize.y)
     {
         color = sourceTexture.read(gid);
-        if (premultiply)
-        {
-            color = premultiplied_linear(color, linearSample);
-        }
     }
     else
     {
@@ -201,24 +182,13 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
             for (int dx = -1; dx <= 2; ++dx)
             {
                 int sx = clamp(base.x + dx, 0, maxCoord.x);
-                float4 tap = sourceTexture.read(uint2(sx, sy));
-                if (premultiply)
-                {
-                    // Filter premultiplied taps, so colour from transparent texels does not bleed in.
-                    tap = premultiplied_linear(tap, linearSample);
-                }
-                row += tap * wx[dx + 1];
+                row += sourceTexture.read(uint2(sx, sy)) * wx[dx + 1];
             }
             color += row * wy[dy + 1];
         }
         color = clamp(color, float4(0.0), float4(1.0));
     }
-    if (premultiply)
-    {
-        // Premultiplied colour never exceeds alpha (Catmull-Rom can overshoot it).
-        color.rgb = linear_to_srgb(min(color.rgb, float3(color.a)));
-    }
-    else if (params.sourceSrgb != 0)
+    if (params.sourceSrgb != 0)
     {
         // Sampling an sRGB texture decodes it to linear. Re-encode before
         // writing the unorm VideoToolbox surface so the source code values and
@@ -226,6 +196,42 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
         color.rgb = linear_to_srgb(color.rgb);
     }
     outputTexture.write(color, params.destinationOrigin + gid);
+}
+
+struct PremultiplyUniforms
+{
+    uint2 sourceOrigin;
+    uint2 size;
+    uint linearSource;
+    uint padding0;
+    uint padding1;
+    uint padding2;
+};
+
+static float3 srgb_to_linear(float3 value)
+{
+    value = clamp(value, float3(0.0), float3(1.0));
+    return select(pow((value + 0.055) / 1.055, float3(2.4)), value / 12.92, value <= float3(0.04045));
+}
+
+// An eye of straight colour to premultiplied colour, which the Quest client expects of packed-alpha
+// video: colour goes to linear (read() of an sRGB texture already is; a unorm texel holds sRGB codes),
+// is multiplied by alpha and written back as sRGB codes into a BGRA8Unorm eye, alpha unchanged.
+kernel void premultiply_kernel(texture2d<float, access::read> sourceTexture [[texture(0)]],
+                               texture2d<float, access::write> outputTexture [[texture(1)]],
+                               constant PremultiplyUniforms& params [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y)
+    {
+        return;
+    }
+    float4 color = sourceTexture.read(params.sourceOrigin + gid);
+    if (params.linearSource == 0)
+    {
+        color.rgb = srgb_to_linear(color.rgb);
+    }
+    outputTexture.write(float4(linear_to_srgb(color.rgb * color.a), color.a), gid);
 }
 
 struct AlphaPackUniforms
@@ -294,8 +300,6 @@ struct FoveationUniforms
     float2 eyeSizeRatio;
     uint2 sourceSrgb;
     float2 rightCenterShift;
-    uint premultiply;
-    uint padding;
 };
 
 static float3 linear_to_srgb(float3 value)
@@ -304,24 +308,6 @@ static float3 linear_to_srgb(float3 value)
     float3 linearSegment = value * 12.92;
     float3 powerSegment = 1.055 * pow(value, float3(1.0 / 2.4)) - 0.055;
     return select(powerSegment, linearSegment, value <= float3(0.0031308));
-}
-
-static float3 srgb_to_linear(float3 value)
-{
-    value = clamp(value, float3(0.0), float3(1.0));
-    return select(pow((value + 0.055) / 1.055, float3(2.4)), value / 12.92, value <= float3(0.04045));
-}
-
-// Straight colour to linear premultiplied colour, which the Quest client expects of packed-alpha video.
-// A sample of an sRGB texture is already linear; a unorm texel holds sRGB code values.
-static float4 premultiplied_linear(float4 color, bool linearSample)
-{
-    if (!linearSample)
-    {
-        color.rgb = srgb_to_linear(color.rgb);
-    }
-    color.rgb *= color.a;
-    return color;
 }
 
 static float compress_axis(float eyeUv, float centerSize, float centerShift, float edgeRatio)
@@ -385,8 +371,6 @@ kernel void foveation_kernel(texture2d<float, access::sample> leftTexture [[text
                                  : float2(leftTexture.get_width(), leftTexture.get_height());
     int2 taps = clamp(int2(ceil(abs(sourceHi - sourceLo) * sourceSize)), int2(1), int2(6));
 
-    const bool premultiply = params.premultiply != 0;
-    const bool linearSample = params.sourceSrgb[rightEye ? 1 : 0] != 0;
     float4 color = float4(0.0);
     for (int ty = 0; ty < taps.y; ++ty)
     {
@@ -394,17 +378,12 @@ kernel void foveation_kernel(texture2d<float, access::sample> leftTexture [[text
         {
             float2 sourceUv = clamp(mix(sourceLo, sourceHi, (float2(tx, ty) + 0.5) / float2(taps)),
                                     float2(0.0), float2(1.0));
-            float4 tap = rightEye ? rightTexture.sample(linearSampler, sourceUv)
-                                  : leftTexture.sample(linearSampler, sourceUv);
-            color += premultiply ? premultiplied_linear(tap, linearSample) : tap;
+            color += rightEye ? rightTexture.sample(linearSampler, sourceUv)
+                              : leftTexture.sample(linearSampler, sourceUv);
         }
     }
     color /= float(taps.x * taps.y);
-    if (premultiply)
-    {
-        color.rgb = linear_to_srgb(min(color.rgb, float3(color.a)));
-    }
-    else if (linearSample)
+    if (params.sourceSrgb[rightEye ? 1 : 0] != 0)
     {
         color.rgb = linear_to_srgb(color.rgb);
     }
@@ -874,6 +853,45 @@ id<MTLSamplerState> CreateLinearClampSampler(id<MTLDevice> device)
     return sampler;
 }
 
+bool EncodePremultiply(id<MTLCommandBuffer> commandBuffer,
+                       id<MTLComputePipelineState> pipeline,
+                       id<MTLTexture> source,
+                       const FrameImageSource& rect,
+                       id<MTLTexture> destination)
+{
+    if (commandBuffer == nil || pipeline == nil || source == nil || destination == nil ||
+        rect.sourceWidth == 0 || rect.sourceHeight == 0 ||
+        rect.sourceX + rect.sourceWidth > source.width || rect.sourceY + rect.sourceHeight > source.height ||
+        destination.width < rect.sourceWidth || destination.height < rect.sourceHeight ||
+        !TextureAllowsUsage(source, MTLTextureUsageShaderRead) ||
+        !TextureAllowsUsage(destination, MTLTextureUsageShaderWrite))
+    {
+        return false;
+    }
+    MetalPremultiplyUniforms uniforms = {};
+    uniforms.sourceOrigin = {rect.sourceX, rect.sourceY};
+    uniforms.size = {rect.sourceWidth, rect.sourceHeight};
+    uniforms.linearSource = oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(source.pixelFormat)) ? 1u : 0u;
+
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    if (encoder == nil)
+    {
+        return false;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:source atIndex:0];
+    [encoder setTexture:destination atIndex:1];
+    [encoder setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    const NSUInteger threadsX = std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
+    const NSUInteger threadsY = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
+    [encoder dispatchThreadgroups:MTLSizeMake((rect.sourceWidth + threadsX - 1) / threadsX,
+                                              (rect.sourceHeight + threadsY - 1) / threadsY, 1)
+            threadsPerThreadgroup:MTLSizeMake(threadsX, threadsY, 1)];
+    [encoder endEncoding];
+    return true;
+}
+
 bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
                             id<MTLComputePipelineState> pipeline,
                             id<MTLSamplerState> sampler,
@@ -881,8 +899,7 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
                             id<MTLTexture> destination,
                             MTLOrigin destinationOrigin,
                             MTLSize destinationSize,
-                            bool sourceSrgb,
-                            bool premultiply = false)
+                            bool sourceSrgb)
 {
     if (commandBuffer == nil || pipeline == nil || sampler == nil ||
         source == nil || destination == nil ||
@@ -905,7 +922,6 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
         static_cast<uint32_t>(destinationSize.height),
     };
     uniforms.sourceSrgb = sourceSrgb ? 1u : 0u;
-    uniforms.premultiply = premultiply ? 1u : 0u;
 
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     if (encoder == nil)
@@ -1115,7 +1131,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     if (packedAlpha_)
     {
         videoToolbox_.alphaPackPipeline = (void*)CreateVideoComputePipeline(device, @"alpha_pack_kernel");
-        if (videoToolbox_.alphaPackPipeline == nullptr)
+        videoToolbox_.premultiplyPipeline = (void*)CreateVideoComputePipeline(device, @"premultiply_kernel");
+        if (videoToolbox_.alphaPackPipeline == nullptr || videoToolbox_.premultiplyPipeline == nullptr)
         {
             spdlog::error("VideoEncoder: Packed alpha was negotiated but the shader is unavailable");
             Shutdown();
@@ -2028,6 +2045,11 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         [(id<MTLComputePipelineState>)videoToolbox_.alphaPackPipeline release];
         videoToolbox_.alphaPackPipeline = nullptr;
     }
+    if (videoToolbox_.premultiplyPipeline != nullptr)
+    {
+        [(id<MTLComputePipelineState>)videoToolbox_.premultiplyPipeline release];
+        videoToolbox_.premultiplyPipeline = nullptr;
+    }
     if (videoToolbox_.commandQueue != nullptr)
     {
         [(id<MTLCommandQueue>)videoToolbox_.commandQueue release];
@@ -2320,6 +2342,17 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
     {
         EncodeWaitForFrameImage(cmdBuf, overlay.image);
     }
+    // Straight colour of an alpha frame is premultiplied first, in the eye copy, so that quads and
+    // cylinders are then composited over premultiplied colour and every later pass sees premultiplied
+    // colour. Only with packed alpha: without it the client keys alpha from brightness and blends the
+    // colour as straight (unpremultiplied layer), so straight colour is what it expects.
+    const bool premultiplyColor = packedAlpha_ && frameSource.unpremultipliedAlpha &&
+                                  videoToolbox_.premultiplyPipeline != nullptr;
+    if (frameSource.unpremultipliedAlpha && !packedAlpha_ && !straightColorLogged_.exchange(true))
+    {
+        spdlog::info("VideoEncoder: the projection layer has straight colour and the stream has no packed alpha; "
+                     "the colour is sent as is, which the client's brightness-keyed alpha blends as straight colour");
+    }
     const bool leftHasOverlay = oxrsys::video::OverlayCompositor::AnyVisibleTo(frameSource.overlays, 0);
     const bool rightHasOverlay = stereo && oxrsys::video::OverlayCompositor::AnyVisibleTo(frameSource.overlays, 1);
 
@@ -2334,6 +2367,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         auto cropEye = [&](id<MTLTexture> tex, FrameImageSource src, void** cachedTexture,
                            bool needsCopy) -> id<MTLTexture> {
             if (tex == nil) return tex;
+            needsCopy = needsCopy || premultiplyColor;
             if (!src.HasSourceRect())
             {
                 if (!needsCopy) return tex;
@@ -2347,16 +2381,18 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 src.sourceWidth == (uint32_t)tex.width &&
                 src.sourceHeight == (uint32_t)tex.height) return tex;
 
+            const MTLPixelFormat eyeFormat = premultiplyColor ? MTLPixelFormatBGRA8Unorm : tex.pixelFormat;
             id<MTLTexture> eye = (__bridge id<MTLTexture>)*cachedTexture;
-            if (eye == nil || eye.pixelFormat != tex.pixelFormat ||
+            if (eye == nil || eye.pixelFormat != eyeFormat ||
                 eye.width != (NSUInteger)src.sourceWidth ||
                 eye.height != (NSUInteger)src.sourceHeight)
             {
-                MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tex.pixelFormat
+                MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:eyeFormat
                                                                                               width:src.sourceWidth
                                                                                              height:src.sourceHeight
                                                                                           mipmapped:NO];
-                d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                          (premultiplyColor ? MTLTextureUsageShaderWrite : 0);
                 d.storageMode = MTLStorageModePrivate;
                 id<MTLTexture> newEye = [cropDev newTextureWithDescriptor:d];
                 if (newEye == nil)
@@ -2371,6 +2407,11 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 *cachedTexture = (void*)eye;
             }
 
+            if (premultiplyColor)
+            {
+                return EncodePremultiply(cmdBuf, (id<MTLComputePipelineState>)videoToolbox_.premultiplyPipeline,
+                                         tex, src, eye) ? eye : nil;
+            }
             id<MTLBlitCommandEncoder> cb = [cmdBuf blitCommandEncoder];
             if (cb == nil)
             {
@@ -2439,10 +2480,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         ? (leftTex.width != (NSUInteger)eyeWidth_ || leftTex.height != (NSUInteger)height_ ||
            rightTex.width != (NSUInteger)eyeWidth_ || rightTex.height != (NSUInteger)height_)
         : (leftTex.width != (NSUInteger)width_ || leftTex.height != (NSUInteger)height_);
-    // Straight colour of an alpha frame goes through a kernel that premultiplies it (packed alpha only).
-    const bool premultiplyColor = stereo && packedAlpha_ && frameSource.unpremultipliedAlpha;
     const bool needsExplicitConversion =
-        premultiplyColor ||
         leftCopyMode == oxrsys::video::TextureCopyMode::ComputeConversion ||
         rightCopyMode == oxrsys::video::TextureCopyMode::ComputeConversion;
 
@@ -2516,7 +2554,6 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(leftTex.pixelFormat)) ? 1u : 0u,
             oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(rightTex.pixelFormat)) ? 1u : 0u,
         };
-        uniforms.premultiply = premultiplyColor ? 1u : 0u;
 
         id<MTLComputeCommandEncoder> computeEncoder = [cmdBuf computeCommandEncoder];
         if (computeEncoder == nil)
@@ -2572,15 +2609,13 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             MTLOriginMake(0, 0, 0),
             MTLSizeMake(stereo ? eyeWidth_ : width_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(leftTex.pixelFormat)),
-            premultiplyColor);
+                static_cast<uint64_t>(leftTex.pixelFormat)));
         const bool rightCopied = !stereo || EncodeVideoTextureCopy(
             cmdBuf, pipeline, sampler, rightTex, dstTexture,
             MTLOriginMake(eyeWidth_, 0, 0),
             MTLSizeMake(eyeWidth_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(rightTex.pixelFormat)),
-            premultiplyColor);
+                static_cast<uint64_t>(rightTex.pixelFormat)));
         if (!leftCopied || !rightCopied)
         {
             return dropAcquiredSlot("failed explicit Metal texture conversion");
