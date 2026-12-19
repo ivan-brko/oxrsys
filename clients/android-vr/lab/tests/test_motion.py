@@ -332,6 +332,118 @@ class Motion(ClientTest):
         self.assertIn("LAB order refused: cannot be deleted", out.log)
         self.assertNotIn("LAB path starts", out.log)
 
+    # --- After the stop was armed: only a lasting change is a person (lab/move-guard) ----------------------------------
+    LASTING = math.ceil(300e6 / PERIOD)  # 300 ms over the limit, in refreshes
+
+    def stop_refresh(self, out, reason):
+        self.assertEqual(self.exit_reason(out), reason)
+        self.assertEqual(out.ends[-1][2], 0, "nothing is shown in the refresh of the stop")
+        return out.ends[-1][0]
+
+    def test_tracking_jump_of_a_headset_that_lies_still(self):
+        # 19 Dec, 21:45:46: 7.7 cm within two refreshes, 0.15 degrees, all flags 15. Before, the run ended as moved.
+        at = PATH_START + 300
+        for options, rule in (({"jump_at": at}, "7.7 cm"), ({"jump_at": at, "jump_frames": 1, "jump_by": 60}, "6.0 cm"),
+                              # three of 6 cm: 18 cm in all
+                              ({"jump_at": at, "jump_by": 60, "jump_count": 3, "jump_every": 200}, "18.0 cm in all"),
+                              # armed, but the path waits for a picture of the next connection
+                              ({"jump_at": PATH_START + 100, "drop_at": 500}, "7.7 cm")):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 1200, **options)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertEqual(len(out.ends), at + 1200)
+                self.assertIn(rule, "\n".join(re.findall(r"LAB pose correction .*", out.log)))
+                self.assertEqual(out.log.count("LAB pose correction"), options.get("jump_count", 1))
+                self.assertNotIn("LAB headset moved", out.log)
+                self.assertEqual(len([e for e in out.events if e[0] == "PathStart"]), 1)
+                if "drop_at" not in options:  # the picture stays right
+                    out.frames = {}
+                    for n in range(at - 2, at + 6):
+                        self.check_refresh(out, n, DISPLAY_0 + PATH_START * PERIOD, 0.05, 0.001)
+
+    def test_too_many_tracking_jumps(self):
+        # Then the tracking is not trusted, but this is no person: TrackingJump, never HeadsetMoved.
+        at = PATH_START + 300
+        for options, last in (({"jump_count": 4, "jump_by": 50}, at + 3 * 200 + 3),           # the fourth, 20 cm in all
+                              ({"jump_count": 2, "jump_by": 110}, at + 200 + 3)):              # 22 cm in all
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 1500, jump_at=at, jump_every=200, **options)
+                self.assertEqual(self.stop_refresh(out, "TrackingJump"), last)
+                self.assertEqual(len(re.findall(r"LAB tracking jumps: \d+ corrections", out.log)), 1)
+                self.assertNotIn("LAB headset moved", out.log)
+
+    def test_jump_across_a_loss_of_tracking_counts_as_movement(self):
+        # Without a neighbour in full tracking a step cannot be told from a person: it must last, then it stops.
+        at = PATH_START + 300
+        out = self.client(motion_order(), refreshes=at + 600, untracked_at=at, untracked_for=5, jump_at=at + 2)
+        self.assertEqual(self.stop_refresh(out, "HeadsetMoved"), at + 5 + self.LASTING)
+
+    def test_picked_up_stops_quickly(self):
+        # 10 cm up and 30 degrees within 300 ms, then held: over the limit about 120 ms in, stopped 300 ms later.
+        at = PATH_START + 300
+        for options, within_ms in (({}, 450), ({"pickup_ms": 100}, 400), ({"pickup_ms": 1000}, 800),
+                                   ({"pickup_deg": 0}, 500), ({"pickup_mm": 0}, 450),
+                                   ({"drop_at": 500, "pickup_at": PATH_START + 100}, 450)):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 1200, **{"pickup_at": at, **options})
+                start = options.get("pickup_at", at)
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                self.assertGreaterEqual(stop - start, self.LASTING)
+                self.assertLessEqual((stop - start) * PERIOD, within_ms * 1e6, stop - start)
+                found = re.findall(r"LAB headset moved, change since the stop was armed: .* over the limit for (\d+) ms",
+                                   out.log)
+                self.assertEqual(len(found), 1)
+                self.assertIn(int(found[0]), range(300, 312))
+
+    def test_slow_lasting_drift_stops(self):
+        # 100 um per refresh from PathStart + 100: 5 cm after 500 refreshes, give or take the 3 mm of the stand.
+        start = PATH_START + 100
+        for creep in (100, 20):
+            with self.subTest(creep=creep):
+                out = self.client(motion_order(), refreshes=start + 4000, creep=creep, creep_at=start)
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                crossing = 0.05 / (creep * 1e-6)
+                self.assertGreaterEqual(stop - start, crossing - 0.003 / (creep * 1e-6) + self.LASTING)
+                self.assertLessEqual(stop - start, crossing + 0.003 / (creep * 1e-6) + self.LASTING + 1)
+                self.assertNotIn("LAB pose correction", out.log)
+
+    def test_recentre_rebases(self):
+        # The runtime moves the stage origin by 14 cm and 20 degrees and says so beforehand. The head is located in
+        # STAGE, so it seems to move by as much, from the refresh after recenter_at on.
+        at = PATH_START + 300
+        for options in ({}, {"recenter_pose": 0}, {"drop_at": 500, "recenter_at": PATH_START + 100}):
+            with self.subTest(options):
+                out = self.client(motion_order(), refreshes=at + 1200, **{"recenter_at": at, **options})
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertEqual(len(out.ends), at + 1200)
+                self.assertEqual(out.log.count("LAB reference space changed"), 1)
+                self.assertNotIn("LAB headset moved", out.log)
+                self.assertNotIn("LAB pose correction", out.log)
+        # The same change without the event is a moved headset.
+        out = self.client(motion_order(), refreshes=at + 1200, recenter_at=at, recenter_event=0)
+        self.assertEqual(self.stop_refresh(out, "HeadsetMoved"), at + 1 + self.LASTING)
+        self.assertNotIn("LAB reference space changed", out.log)
+
+    def test_recentre_before_the_stop_is_armed(self):
+        # Carried over, it neither starts the 10 s again nor counts as a movement.
+        out = self.client(motion_order(), refreshes=PATH_START + 600, recenter_at=400)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(self.path_start(out), PATH_START)
+        self.assertNotIn("LAB movement 1 before", out.log)
+        out = self.client(motion_order(), refreshes=PATH_START + 600, recenter_at=400, recenter_event=0)
+        self.assertEqual(self.path_start(out), 400 + PATH_START)
+        self.assertIn("LAB movement 1 before", out.log)
+
+    def test_recentre_then_picked_up(self):
+        # Re-based poses still see a person who lifts the headset afterwards, with and without the event's pose.
+        at = PATH_START + 300
+        for pose in (1, 0):
+            with self.subTest(pose=pose):
+                out = self.client(motion_order(), refreshes=at + 1200, recenter_at=at, recenter_pose=pose,
+                                  pickup_at=at + 100)
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                self.assertLessEqual((stop - at - 100) * PERIOD, 450e6)
+
 
 class Reference(unittest.TestCase):
     """The separate code itself, against the fixed numbers of the contracts."""

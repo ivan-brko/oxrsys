@@ -252,6 +252,7 @@ enum class ExitReason : int64_t
     Other = 4,
     StreamLost = 5,     // the connection ended; with the path on the app does not reconnect
     SessionStopped = 6, // the OpenXR session stopped or the app was paused
+    TrackingJump = 7,   // with the path on: too many corrections of the tracking of a headset that lay still
 };
 
 struct Event

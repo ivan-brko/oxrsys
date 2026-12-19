@@ -4914,6 +4914,26 @@ void XrApp::RunFrame()
             running_ = false;
             break;
 #if OXRSYS_LAB
+        case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+        {
+            // A recentre or a new stage origin (on Quest also "recenter_autostationary" while the headset lies still).
+            // The head is located in appSpace_, so only that space's changes move it; the movement stop carries its
+            // reference poses over instead of seeing a moved headset.
+            const auto* change = reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+            const XrReferenceSpaceType located =
+                appSpaceIsStage_ ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
+            if (change->referenceSpaceType == located)
+            {
+                lab::TheRun().OnReferenceSpaceChange(change->changeTime, change->poseValid == XR_TRUE,
+                                                     ToLabPose(change->poseInPreviousSpace));
+            }
+            else
+            {
+                LOGI("LAB reference space change of another space (%d), not the one the head is located in",
+                     static_cast<int>(change->referenceSpaceType));
+            }
+            break;
+        }
         case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT:
         {
             // Only with the extension enabled (lab options). Warnings and impairments of CPU or GPU, also thermal.
