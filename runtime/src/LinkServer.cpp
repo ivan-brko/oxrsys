@@ -699,6 +699,8 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
         }
         if (initialize)
         {
+            // encoder_input = "nv12" is for the OXRSys player's stream; Meta's Link decoder keeps BGRA input.
+            encoder_.SetQuestLinkEncoder(true);
             if (size.width < 256 || size.height < 128 ||
                 !encoder_.Initialize(size.width, size.height, refreshHz_.load(), bitrate,
                                      graphicsContext_, format))

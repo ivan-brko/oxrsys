@@ -314,7 +314,9 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
         msg.slot = (uint32_t)i;
         msg.width = (uint32_t)IOSurfaceGetWidth(surf);
         msg.height = (uint32_t)IOSurfaceGetHeight(surf);
-        msg.pixelFormat = kPixelFormatBGRA;
+        // The surface's own format: 'BGRA', or '420v' with encoder_input = "nv12". The helper wraps the surface
+        // as it is (CVPixelBufferCreateWithIOSurface) and only logs this value.
+        msg.pixelFormat = (uint32_t)IOSurfaceGetPixelFormat(surf);
 
         kr = mach_msg(&msg.header, MACH_SEND_MSG, sizeof(msg), 0, MACH_PORT_NULL,
                       MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);

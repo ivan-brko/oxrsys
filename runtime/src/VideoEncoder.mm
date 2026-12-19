@@ -7,6 +7,9 @@
 #import "EncoderSessionColor.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
+#import "VideoCopyShader.h"
+#include <cstddef>
+#import "VideoInputFormat.h"
 
 #include <Foveation.h>
 
@@ -110,142 +113,17 @@ struct MetalVideoCopyUniforms
     uint32_t sourceSrgb;
     uint32_t padding[3];
 };
+// Must match VideoCopyUniforms in VideoCopyShader.h's Metal source, which VideoCopyUniformsLayout mirrors.
+using oxrsys::video::VideoCopyUniformsLayout;
+static_assert(sizeof(MetalVideoCopyUniforms) == sizeof(VideoCopyUniformsLayout), "MetalVideoCopyUniforms size");
+static_assert(offsetof(MetalVideoCopyUniforms, destinationOrigin) ==
+                  offsetof(VideoCopyUniformsLayout, destinationOrigin), "destinationOrigin offset");
+static_assert(offsetof(MetalVideoCopyUniforms, destinationSize) ==
+                  offsetof(VideoCopyUniformsLayout, destinationSize), "destinationSize offset");
+static_assert(offsetof(MetalVideoCopyUniforms, sourceSrgb) == offsetof(VideoCopyUniformsLayout, sourceSrgb),
+              "sourceSrgb offset");
 
-constexpr const char* kVideoCopyMetalSource = R"METAL(
-#include <metal_stdlib>
-using namespace metal;
-
-struct VideoCopyUniforms
-{
-    uint2 destinationOrigin;
-    uint2 destinationSize;
-    uint sourceSrgb;
-    uint padding0;
-    uint padding1;
-    uint padding2;
-};
-
-static float3 linear_to_srgb(float3 value)
-{
-    value = clamp(value, float3(0.0), float3(1.0));
-    float3 linearSegment = value * 12.92;
-    float3 powerSegment = 1.055 * pow(value, float3(1.0 / 2.4)) - 0.055;
-    return select(powerSegment, linearSegment, value <= float3(0.0031308));
-}
-
-static float4 catmull_rom_weights(float t)
-{
-    float t2 = t * t;
-    float t3 = t2 * t;
-    return float4(
-        -0.5 * t + t2 - 0.5 * t3,
-         1.0 - 2.5 * t2 + 1.5 * t3,
-         0.5 * t + 2.0 * t2 - 1.5 * t3,
-        -0.5 * t2 + 0.5 * t3);
-}
-
-kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[texture(0)]],
-                              texture2d<float, access::write> outputTexture [[texture(1)]],
-                              sampler linearSampler [[sampler(0)]],
-                              constant VideoCopyUniforms& params [[buffer(0)]],
-                              uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= params.destinationSize.x || gid.y >= params.destinationSize.y)
-    {
-        return;
-    }
-
-    const uint2 srcSize = uint2(sourceTexture.get_width(), sourceTexture.get_height());
-    float4 color;
-    if (srcSize.x == params.destinationSize.x && srcSize.y == params.destinationSize.y)
-    {
-        color = sourceTexture.read(gid);
-    }
-    else
-    {
-        // 4x4 Catmull-Rom bicubic resample when scaling (e.g., resolution_scale < 1.0)
-        // for sharper edges and UI legibility than single-tap bilinear filtering.
-        float2 srcPos = (float2(gid) + float2(0.5)) * (float2(srcSize) / float2(params.destinationSize)) - float2(0.5);
-        int2 base = int2(floor(srcPos));
-        float2 frac = srcPos - float2(base);
-        float4 wx = catmull_rom_weights(frac.x);
-        float4 wy = catmull_rom_weights(frac.y);
-        int2 maxCoord = int2(srcSize) - int2(1);
-        color = float4(0.0);
-        for (int dy = -1; dy <= 2; ++dy)
-        {
-            int sy = clamp(base.y + dy, 0, maxCoord.y);
-            float4 row = float4(0.0);
-            for (int dx = -1; dx <= 2; ++dx)
-            {
-                int sx = clamp(base.x + dx, 0, maxCoord.x);
-                row += sourceTexture.read(uint2(sx, sy)) * wx[dx + 1];
-            }
-            color += row * wy[dy + 1];
-        }
-        color = clamp(color, float4(0.0), float4(1.0));
-    }
-    if (params.sourceSrgb != 0)
-    {
-        // Sampling an sRGB texture decodes it to linear. Re-encode before
-        // writing the unorm VideoToolbox surface so the source code values and
-        // the runtime's BT.709 transfer contract are preserved.
-        color.rgb = linear_to_srgb(color.rgb);
-    }
-    outputTexture.write(color, params.destinationOrigin + gid);
-}
-
-struct AlphaPackUniforms
-{
-    uint outputWidth;
-    uint eyeWidth;
-    uint eyeHeight;
-    uint alphaRows;
-    uint stereo;
-    uint padding;
-    float2 sourceUvScale;
-    float2 rightSourceUvOffset;
-};
-
-kernel void alpha_pack_kernel(texture2d<float, access::sample> leftTexture [[texture(0)]],
-                              texture2d<float, access::sample> rightTexture [[texture(1)]],
-                              texture2d<float, access::write> outputTexture [[texture(2)]],
-                              sampler linearSampler [[sampler(0)]],
-                              constant AlphaPackUniforms& params [[buffer(0)]],
-                              uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= params.outputWidth || gid.y >= params.alphaRows)
-    {
-        return;
-    }
-
-    uint tileWidth = max(params.eyeWidth / 2, 1u);
-    uint tile = min(gid.x / tileWidth, params.stereo != 0 ? 3u : 1u);
-    bool rightEye = tile >= 2;
-    uint lowerHalf = tile & 1u;
-    float2 alphaSize = float2(tileWidth, params.alphaRows * 2);
-    float2 alphaTexel = float2(gid.x - tile * tileWidth, gid.y + lowerHalf * params.alphaRows);
-    texture2d<float, access::sample> source = rightEye ? rightTexture : leftTexture;
-    float2 sourceTexel = 1.0 / float2(source.get_width(), source.get_height());
-    float2 eyeOrigin = rightEye ? params.rightSourceUvOffset : float2(0.0);
-    float2 eyeMin = eyeOrigin + 0.5 * sourceTexel;
-    float2 eyeMax = eyeOrigin + params.sourceUvScale - 0.5 * sourceTexel;
-    float2 span = 1.0 / alphaSize;
-    // Each bilinear tap averages a 2x2 source block, so taps one source texel pair apart cover the span.
-    int2 taps = clamp(int2(ceil(span * params.sourceUvScale / sourceTexel * 0.5)), int2(1), int2(4));
-    float alpha = 0.0;
-    for (int y = 0; y < taps.y; ++y)
-    {
-        for (int x = 0; x < taps.x; ++x)
-        {
-            float2 eyeUv = (alphaTexel + (float2(x, y) + 0.5) / float2(taps)) * span;
-            alpha += source.sample(linearSampler, clamp(eyeOrigin + eyeUv * params.sourceUvScale, eyeMin, eyeMax)).a;
-        }
-    }
-    alpha /= float(taps.x * taps.y);
-    outputTexture.write(float4(alpha, alpha, alpha, 1.0), uint2(gid.x, params.eyeHeight + gid.y));
-}
-)METAL";
+// The copy, NV12 copy and alpha-pack kernels: VideoCopyShader.h (shared with the standalone kernel test).
 
 // Axis-aligned foveated encoding shader logic adapted from ALVR's AADT
 // compression shader (MIT licensed).
@@ -740,7 +618,7 @@ bool TextureAllowsUsage(id<MTLTexture> texture, MTLTextureUsage requiredUsage)
 id<MTLComputePipelineState> CreateVideoComputePipeline(id<MTLDevice> device, NSString* functionName)
 {
     NSError* error = nil;
-    NSString* source = [NSString stringWithUTF8String:kVideoCopyMetalSource];
+    NSString* source = [NSString stringWithUTF8String:oxrsys::video::kVideoCopyMetalSource];
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
     if (library == nil)
     {
@@ -866,6 +744,75 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
     const MTLSize threadgroups = MTLSizeMake(
         (destinationSize.width + threadsX - 1) / threadsX,
         (destinationSize.height + threadsY - 1) / threadsY,
+        1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    [encoder endEncoding];
+    return true;
+}
+
+// encoder_input = "nv12": the same copy as EncodeVideoTextureCopy, written as BT.709 video-range 4:2:0 into
+// plane 0 (luma, R8) and plane 1 (chroma, RG8, half size) of the slot (video_copy_nv12_kernel). Origin and size
+// are in luma pixels and must be even.
+bool EncodeVideoTextureCopyNv12(id<MTLCommandBuffer> commandBuffer,
+                                id<MTLComputePipelineState> pipeline,
+                                id<MTLSamplerState> sampler,
+                                id<MTLTexture> source,
+                                id<MTLTexture> luma,
+                                id<MTLTexture> chroma,
+                                MTLOrigin destinationOrigin,
+                                MTLSize destinationSize,
+                                bool sourceSrgb)
+{
+    if (commandBuffer == nil || pipeline == nil || sampler == nil ||
+        source == nil || luma == nil || chroma == nil ||
+        destinationSize.width == 0 || destinationSize.height == 0 ||
+        (destinationOrigin.x % 2) != 0 || (destinationOrigin.y % 2) != 0 ||
+        (destinationSize.width % 2) != 0 || (destinationSize.height % 2) != 0 ||
+        destinationOrigin.x + destinationSize.width > luma.width ||
+        destinationOrigin.y + destinationSize.height > luma.height ||
+        (destinationOrigin.x + destinationSize.width) / 2 > chroma.width ||
+        (destinationOrigin.y + destinationSize.height) / 2 > chroma.height ||
+        !TextureAllowsUsage(source, MTLTextureUsageShaderRead) ||
+        !TextureAllowsUsage(luma, MTLTextureUsageShaderWrite) ||
+        !TextureAllowsUsage(chroma, MTLTextureUsageShaderWrite))
+    {
+        return false;
+    }
+
+    MetalVideoCopyUniforms uniforms = {};
+    uniforms.destinationOrigin = {
+        static_cast<uint32_t>(destinationOrigin.x),
+        static_cast<uint32_t>(destinationOrigin.y),
+    };
+    uniforms.destinationSize = {
+        static_cast<uint32_t>(destinationSize.width),
+        static_cast<uint32_t>(destinationSize.height),
+    };
+    uniforms.sourceSrgb = sourceSrgb ? 1u : 0u;
+
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    if (encoder == nil)
+    {
+        return false;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:source atIndex:0];
+    [encoder setTexture:luma atIndex:1];
+    [encoder setTexture:chroma atIndex:2];
+    [encoder setSamplerState:sampler atIndex:0];
+    [encoder setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+
+    // One thread per 2x2 block.
+    const NSUInteger blocksX = destinationSize.width / 2;
+    const NSUInteger blocksY = destinationSize.height / 2;
+    const NSUInteger threadsX =
+        std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
+    const NSUInteger threadsY = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
+    const MTLSize threadsPerGroup = MTLSizeMake(threadsX, threadsY, 1);
+    const MTLSize threadgroups = MTLSizeMake(
+        (blocksX + threadsX - 1) / threadsX,
+        (blocksY + threadsY - 1) / threadsY,
         1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
     [encoder endEncoding];
@@ -1030,6 +977,18 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         return false;
     }
 
+    // The config this session is made with (InitializeFrom pins it), read before the pixel buffer pool because
+    // encoder_input decides the pool's format.
+    const ConfigValues initialConfig = pinnedConfig_.has_value() ? *pinnedConfig_ : Config::Get().GetValues();
+    sessionConfig_ = initialConfig;
+    {
+        const oxrsys::video::EncoderInputDecision input = oxrsys::video::ChooseEncoderInput(
+            initialConfig.encoderInput, foveationSettings_.enabled, packedAlpha_,
+            tenBit_ && codec_ == oxr::protocol::VideoCodec::H265, width, frameHeight_, questLink_);
+        nv12Input_ = input.nv12;
+        spdlog::info("VideoEncoder: encoder input {}", oxrsys::video::DescribeEncoderInput(input.reason));
+    }
+
     videoToolbox_.commandQueue = (void*)[device newCommandQueue];
     videoToolbox_.scaler = (void*)[[MPSImageBilinearScale alloc] initWithDevice:device];
     videoToolbox_.copyPipeline = (void*)CreateVideoComputePipeline(device, @"video_copy_kernel");
@@ -1040,6 +999,16 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         spdlog::error("VideoEncoder: Required Metal copy resources are unavailable");
         Shutdown();
         return false;
+    }
+    if (nv12Input_)
+    {
+        videoToolbox_.nv12CopyPipeline = (void*)CreateVideoComputePipeline(device, @"video_copy_nv12_kernel");
+        if (videoToolbox_.nv12CopyPipeline == nullptr)
+        {
+            spdlog::error("VideoEncoder: encoder_input = \"nv12\" but the NV12 copy shader is unavailable");
+            Shutdown();
+            return false;
+        }
     }
     if (foveationSettings_.enabled)
     {
@@ -1080,7 +1049,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     NSDictionary* poolAttrs = @{
         (NSString*)kCVPixelBufferWidthKey: @(width),
         (NSString*)kCVPixelBufferHeightKey: @(frameHeight_),
-        (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString*)kCVPixelBufferPixelFormatTypeKey:
+            @(nv12Input_ ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA),
         (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
@@ -1131,13 +1101,14 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             return false;
         }
 
+        // BGRA: one texture. NV12: plane 0 (Y, R8) here and plane 1 (CbCr, RG8, half size) below.
         CVMetalTextureRef cvMetalTexture = nullptr;
         cvResult = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
             (CVMetalTextureCacheRef)videoToolbox_.textureCache,
             pixelBuffer,
             nullptr,
-            MTLPixelFormatBGRA8Unorm,
+            nv12Input_ ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRA8Unorm,
             width_,
             frameHeight_,
             0,
@@ -1150,8 +1121,36 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             return false;
         }
 
+        CVMetalTextureRef chromaTexture = nullptr;
+        if (nv12Input_)
+        {
+            cvResult = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, (CVMetalTextureCacheRef)videoToolbox_.textureCache, pixelBuffer, nullptr,
+                MTLPixelFormatRG8Unorm, width_ / 2, frameHeight_ / 2, 1, &chromaTexture);
+            if (cvResult != kCVReturnSuccess || chromaTexture == nullptr)
+            {
+                spdlog::error("VideoEncoder: Failed to create the NV12 chroma texture for slot {}", i);
+                CFRelease(cvMetalTexture);
+                CVPixelBufferRelease(pixelBuffer);
+                Shutdown();
+                return false;
+            }
+            // What the kernel writes: BT.709, video range, chroma at the centre of each 2x2 block. With
+            // ApplySessionColorProperties VideoToolbox then signals 1/1/1 and chroma_sample_loc_type 1 in the
+            // HEVC VUI (the BGRA path signals no chroma location, i.e. type 0).
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+                                  kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
+                                  kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey,
+                                  kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferChromaLocationTopFieldKey,
+                                  kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
+        }
+
         slots_[i].pixelBuffer = pixelBuffer;
         slots_[i].metalTexture = cvMetalTexture;
+        slots_[i].chromaTexture = chromaTexture;
         slots_[i].tmpLeftTexture = (void*)[device newTextureWithDescriptor:tmpDesc];
         slots_[i].tmpRightTexture = (void*)[device newTextureWithDescriptor:tmpDesc];
         if (foveatedScratchDesc != nil)
@@ -1167,9 +1166,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         }
         slots_[i].inUse = false;
     }
-
-    const ConfigValues initialConfig = pinnedConfig_.has_value() ? *pinnedConfig_ : Config::Get().GetValues();
-    sessionConfig_ = initialConfig;
 
     // Which process encodes this codec, and why. Decided from what VideoToolbox
     // will actually grant this process — not from its architecture — so the
@@ -1370,9 +1366,16 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
 
     int maxFrameDelay = 0;
     CFNumberRef delayRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxFrameDelay);
-    VTSessionSetProperty(compressionSession,
+    const OSStatus maxFrameDelayStatus = VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
     CFRelease(delayRef);
+    if (maxFrameDelayStatus != noErr)
+    {
+        // The M3 Pro's hardware encoder refuses it (-12900, kVTPropertyNotSupportedErr) and holds no frame back
+        // anyway; logged so that nobody counts on it.
+        spdlog::info("VideoEncoder: MaxFrameDelayCount = 0 not accepted by the encoder ({}); left at its default",
+                     maxFrameDelayStatus);
+    }
 
     OSStatus prepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
     if (prepareStatus != noErr && inProcessTenBit)
@@ -1458,7 +1461,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // and this session takes over mid-stream. Hand it an explicitly video-range
     // 4:2:0 conversion of each frame instead; see EncoderSessionColor.h. Set up
     // now, not on helper death, so the fallback never allocates on the frame path.
-    if (!inProcessSessionHardware_ && !CreateVideoRangeConversion(width, frameHeight_))
+    // An NV12 slot is already video-range 4:2:0, so it needs no conversion.
+    if (!inProcessSessionHardware_ && !nv12Input_ && !CreateVideoRangeConversion(width, frameHeight_))
     {
         spdlog::warn("VideoEncoder: could not set up the video-range conversion for the software "
                      "{} session - its stream may signal full range",
@@ -1479,9 +1483,9 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     initialized_ = true;
 
     spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={}, "
-                 "realtime={})",
+                 "realtime={}, input={})",
                   VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset,
-                  realTimeUnset_ ? "unset, stall watchdog on" : "true");
+                  realTimeUnset_ ? "unset, stall watchdog on" : "true", nv12Input_ ? "nv12" : "bgra");
     return true;
     }
 }
@@ -1964,6 +1968,11 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         [(id<MTLComputePipelineState>)videoToolbox_.copyPipeline release];
         videoToolbox_.copyPipeline = nullptr;
     }
+    if (videoToolbox_.nv12CopyPipeline != nullptr)
+    {
+        [(id<MTLComputePipelineState>)videoToolbox_.nv12CopyPipeline release];
+        videoToolbox_.nv12CopyPipeline = nullptr;
+    }
     if (videoToolbox_.copySampler != nullptr)
     {
         [(id<MTLSamplerState>)videoToolbox_.copySampler release];
@@ -2422,7 +2431,32 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         }
     }
 
-    if (useFoveatedEncoding)
+    if (nv12Input_)
+    {
+        // encoder_input = "nv12": every eye goes through the NV12 copy kernel, which resamples, re-encodes
+        // sRGB and converts to BT.709 video-range 4:2:0 in one pass. Never with foveation or packed alpha.
+        id<MTLTexture> chromaTexture =
+            slot.chromaTexture != nullptr ? CVMetalTextureGetTexture((CVMetalTextureRef)slot.chromaTexture) : nil;
+        id<MTLComputePipelineState> pipeline =
+            (id<MTLComputePipelineState>)videoToolbox_.nv12CopyPipeline;
+        id<MTLSamplerState> sampler =
+            (id<MTLSamplerState>)videoToolbox_.copySampler;
+        const bool leftCopied = EncodeVideoTextureCopyNv12(
+            cmdBuf, pipeline, sampler, leftTex, dstTexture, chromaTexture,
+            MTLOriginMake(0, 0, 0),
+            MTLSizeMake(stereo ? eyeWidth_ : width_, height_, 1),
+            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(leftTex.pixelFormat)));
+        const bool rightCopied = !stereo || EncodeVideoTextureCopyNv12(
+            cmdBuf, pipeline, sampler, rightTex, dstTexture, chromaTexture,
+            MTLOriginMake(eyeWidth_, 0, 0),
+            MTLSizeMake(eyeWidth_, height_, 1),
+            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(rightTex.pixelFormat)));
+        if (!leftCopied || !rightCopied)
+        {
+            return dropAcquiredSlot("failed NV12 Metal texture conversion");
+        }
+    }
+    else if (useFoveatedEncoding)
     {
         id<MTLTexture> foveatedDstTexture = (id<MTLTexture>)slot.foveatedScratchTexture;
         if (foveatedDstTexture == nil ||
@@ -2760,8 +2794,9 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 // A software session encodes a video-range 4:2:0 copy of the
                 // slot (EncoderSessionColor.h); VideoToolbox retains it for as
                 // long as it needs it, so the local reference is dropped below.
-                CVPixelBufferRef videoRangeBuffer =
-                    (CVPixelBufferRef)this->ConvertToVideoRange(pixelBuffer);
+                CVPixelBufferRef videoRangeBuffer = this->nv12Input_
+                    ? nullptr
+                    : (CVPixelBufferRef)this->ConvertToVideoRange(pixelBuffer);
 
                 // Publish ownership BEFORE calling VTCompressionSessionEncodeFrame:
                 // VideoToolbox may invoke CompressionCallbackBridge::Callback
@@ -2897,6 +2932,11 @@ void VideoEncoder::DestroySlots()
         {
             CFRelease(slot.metalTexture);
             slot.metalTexture = nullptr;
+        }
+        if (slot.chromaTexture != nullptr)
+        {
+            CFRelease(slot.chromaTexture);
+            slot.chromaTexture = nullptr;
         }
         if (slot.pixelBuffer != nullptr)
         {

@@ -73,6 +73,11 @@ encoder_preset = "balanced"
 # max(1.5 x its early encode time, early + 4 ms). It is never set to false.
 encoder_realtime = "true"
 
+# Pixel format the encoder is fed: "bgra" (default) lets VideoToolbox convert to 4:2:0 itself; "nv12" has the
+# GPU copy write BT.709 video-range 4:2:0 directly (about 1.2 ms less encode time at 2272x1264 on an M3 Pro).
+# Used only for 8-bit sessions without foveated encoding or packed alpha; those stay BGRA.
+encoder_input = "bgra"
+
 # Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
 # H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false
