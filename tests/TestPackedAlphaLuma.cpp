@@ -142,9 +142,9 @@ glsl::Picture SelfTestPicture()
     {
         for (uint32_t x = 0; x < kSelfTestWidth; ++x)
         {
-            picture.y.push_back(SelfTestLuma(x));
-            picture.cb.push_back(SelfTestChroma(x / 2, 1));
-            picture.cr.push_back(SelfTestChroma(x / 2, 2));
+            picture.y.push_back(SelfTestLuma(x, y));
+            picture.cb.push_back(SelfTestChroma(x / 2, y / 2, 1));
+            picture.cr.push_back(SelfTestChroma(x / 2, y / 2, 2));
         }
     }
     return picture;
@@ -282,9 +282,14 @@ TEST_CASE("The blit shader's Y-plane read gives the coded alpha, bilinear betwee
             CAPTURE(x, y);
             const float v = (y + 0.5f) / kSelfTestHeight;
             // At a sample's centre: that sample, expanded; halfway: the mean of two neighbours.
-            CHECK(std::abs(shader((x + 0.5f) / kSelfTestWidth, v) - SelfTestExpectedAlpha(x)) < 1e-5f);
-            const float halfway = 0.5f * (SelfTestExpectedAlpha(x) + SelfTestExpectedAlpha(x + 1));
+            CHECK(std::abs(shader((x + 0.5f) / kSelfTestWidth, v) - SelfTestExpectedAlpha(x, y)) < 1e-5f);
+            const float halfway = 0.5f * (SelfTestExpectedAlpha(x, y) + SelfTestExpectedAlpha(x + 1, y));
             CHECK(std::abs(shader((x + 1.0f) / kSelfTestWidth, v) - halfway) < 1e-5f);
+            if (y + 1 < kSelfTestHeight)
+            {
+                const float halfwayDown = 0.5f * (SelfTestExpectedAlpha(x, y) + SelfTestExpectedAlpha(x, y + 1));
+                CHECK(std::abs(shader((x + 0.5f) / kSelfTestWidth, (y + 1.0f) / kSelfTestHeight) - halfwayDown) < 1e-5f);
+            }
             // The CPU copy agrees with the shader everywhere.
             for (float t : {0.1f, 0.37f, 0.8f})
             {
@@ -314,6 +319,10 @@ TEST_CASE("The self-test passes the shader's Y-plane read and fails broken reads
         {"half texel", [&](float u, float v) {
              return PackedAlphaAtY(picture.y.data(), picture.width, picture.width, picture.height, u + 0.5f / picture.width,
                                    v, 1.0f / picture.width, 1.0f / picture.height);
+         }},
+        {"half texel down", [&](float u, float v) {
+             return PackedAlphaAtY(picture.y.data(), picture.width, picture.width, picture.height, u,
+                                   v + 0.5f / picture.height, 1.0f / picture.width, 1.0f / picture.height);
          }},
         {"chroma", [&](float u, float v) {
              return ExpandLimitedLuma(picture.cb[at(int(u * picture.width), int(v * picture.height))] / 255.0f);

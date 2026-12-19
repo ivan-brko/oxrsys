@@ -1196,8 +1196,9 @@ void XrApp::LoadBlitProgramUniforms()
     glUseProgram(0);
 }
 
-// Draws the blit shader's packed-alpha read over a known luma ramp (with chroma noise) in a YUV
-// AHardwareBuffer of the decoder's kind and reads it back: the largest alpha error, or a negative value
+// Draws the blit shader's packed-alpha read over a known luma pattern (with chroma noise) in a CPU-written
+// Y8Cb8Cr8_420 AHardwareBuffer and reads it back. The buffer is not one of the decoder's own (its layout
+// and colour metadata may differ), but it is imported and sampled the same way, as an external EGLImage: the largest alpha error, or a negative value
 // if the test could not run. Checks on the device what the host tests cannot: GL_EXT_YUV_target's raw Y,
 // texelFetch and the luma-plane coordinates, the unit binding, and the BT.709 fallback.
 float XrApp::MeasurePackedAlphaRead()
@@ -1226,7 +1227,7 @@ float XrApp::MeasurePackedAlphaRead()
         for (uint32_t x = 0; x < kSelfTestWidth; ++x)
         {
             static_cast<uint8_t*>(planes.planes[0].data)[y * planes.planes[0].rowStride + x * planes.planes[0].pixelStride] =
-                SelfTestLuma(x);
+                SelfTestLuma(x, y);
         }
     }
     for (uint32_t y = 0; y < kSelfTestHeight / 2; ++y)
@@ -1236,7 +1237,7 @@ float XrApp::MeasurePackedAlphaRead()
             for (int c = 1; c <= 2; ++c)
             {
                 static_cast<uint8_t*>(planes.planes[c].data)[y * planes.planes[c].rowStride + x * planes.planes[c].pixelStride] =
-                    SelfTestChroma(x, c);
+                    SelfTestChroma(x, y, c);
             }
         }
     }

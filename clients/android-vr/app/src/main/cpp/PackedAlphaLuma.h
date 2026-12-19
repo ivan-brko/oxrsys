@@ -136,24 +136,25 @@ inline AlphaRead ChooseAlphaRead(AlphaReadSetting setting, bool lumaProgramBuilt
     return selfTestError >= 0.0f && selfTestError <= kSelfTestTolerance ? AlphaRead::YPlane : AlphaRead::Luma709;
 }
 
-// The self-test image: luma that jumps across the whole range from column to column (so a half-texel
-// shift shows), chroma that varies (so a read that takes chroma shows), uniform down y.
+// The self-test image: luma that jumps across the whole range from texel to texel in x and in y (so a
+// half-texel shift on either axis shows), chroma that varies in both (so a read that takes chroma shows).
 constexpr uint32_t kSelfTestWidth = 64;
-constexpr uint32_t kSelfTestHeight = 4;
+constexpr uint32_t kSelfTestHeight = 16;
 
-inline uint8_t SelfTestLuma(uint32_t x)
+inline uint8_t SelfTestLuma(uint32_t x, uint32_t y)
 {
-    return static_cast<uint8_t>(16 + (x * 89u) % 220u);
+    return static_cast<uint8_t>(16 + (x * 89u + y * 53u) % 220u);
 }
 
-inline uint8_t SelfTestChroma(uint32_t chromaX, int plane)
+inline uint8_t SelfTestChroma(uint32_t chromaX, uint32_t chromaY, int plane)
 {
-    return static_cast<uint8_t>(plane == 1 ? 128 + 40 - (chromaX * 37) % 81 : 128 - 40 + (chromaX * 53) % 81);
+    return static_cast<uint8_t>(plane == 1 ? 128 + 40 - (chromaX * 37 + chromaY * 29) % 81
+                                           : 128 - 40 + (chromaX * 53 + chromaY * 31) % 81);
 }
 
-inline float SelfTestExpectedAlpha(uint32_t x)
+inline float SelfTestExpectedAlpha(uint32_t x, uint32_t y)
 {
-    return ExpandLimitedLuma(SelfTestLuma(x) / 255.0f);
+    return ExpandLimitedLuma(SelfTestLuma(x, y) / 255.0f);
 }
 
 // The largest |alpha error| of a kSelfTestWidth x kSelfTestHeight RGBA8 readback (alpha in red).
@@ -164,7 +165,7 @@ inline float SelfTestMaxError(const uint8_t* rgba, uint32_t width, uint32_t heig
     {
         for (uint32_t x = 0; x < width; ++x)
         {
-            maxError = std::max(maxError, std::abs(rgba[(y * width + x) * 4] / 255.0f - SelfTestExpectedAlpha(x)));
+            maxError = std::max(maxError, std::abs(rgba[(y * width + x) * 4] / 255.0f - SelfTestExpectedAlpha(x, y)));
         }
     }
     return maxError;
