@@ -470,6 +470,10 @@ class Motion(ClientTest):
                            r"since the stop was armed", out.log)
         self.assertEqual(len(drift), 2)
         self.assertLess(float(drift[-1][3]), 1.0)  # the stand's 0.2 degrees of noise
+        # After arming too: a position that is not tracked moves 10 cm without a turn, and nothing stops.
+        out = self.three_dof(PATH_START + 900, pickup_at=PATH_START + 300, pickup_deg=0)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertNotIn("LAB headset moved", out.log)
 
     def test_3dof_without_the_word(self):
         # As before: no steady tracking, no path, and nothing logged about 3DOF.
