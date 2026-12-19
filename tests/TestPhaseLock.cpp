@@ -2061,3 +2061,50 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
     }
 }
 
+// v3f: run 5308 at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
+// (the reports came in two groups 6 ms apart, and the median flipped between them), the full gain chased it at maxStep
+// (6.9 ms in 1 s), and the lock went round. When a lock breaks, the grid now moves at the locked loop's pace for
+// patience (0.5 s): a 3 ms jump of 0.4 s moves it less than a quarter of a period at 120 Hz (2.08 ms; 1.2-1.5 ms here,
+// 2.7-2.8 ms without patience), while a step that stays is still followed.
+TEST_CASE("Phase lock does not chase a short jump of a locked lock", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (const bool stays : {false, true})
+        {
+            Controller controller;
+            const auto phase = [=](double s) {
+                const bool jumped = s >= 30.0 && (stays || s < 30.4);
+                return 5'000'000 + (jumped ? 3'000'000 : 0);
+            };
+            int64_t beforeNs = 0;
+            int64_t farthestNs = 0;
+            bool lockedBefore = false;
+            const StreamOutcome o = RunStream(controller, periodNs, 40.0, phase, [](double) { return 0; },
+                                              [&](double s, const Controller& c) {
+                                                  if (s < 30.0)
+                                                  {
+                                                      beforeNs = c.OffsetNs();
+                                                      lockedBefore = c.CurrentState() == State::Locked;
+                                                  }
+                                                  else
+                                                  {
+                                                      farthestNs = std::max(farthestNs, std::llabs(c.OffsetNs() - beforeNs));
+                                                  }
+                                              });
+            INFO("period " << periodNs << (stays ? ", a step" : ", a jump of 0.4 s") << ": the grid moved up to "
+                           << farthestNs / 1e6 << " ms, gave up " << o.giveUps);
+            REQUIRE(lockedBefore);
+            CHECK(o.giveUps == 0);
+            CHECK(o.lastState == State::Locked);
+            if (stays)
+            {
+                CHECK(farthestNs > 2'500'000); // followed
+            }
+            else
+            {
+                CHECK(farthestNs < 2'000'000);
+            }
+        }
+    }
+}

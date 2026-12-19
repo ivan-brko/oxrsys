@@ -93,6 +93,7 @@ void Controller::ResetGuard()
     anchorNs_ = 0;
     anchorOffsetNs_ = 0;
     unlockedSinceValid_ = false;
+    unlockedAtNs_ = 0;
     lockedSinceNs_ = 0;
     slowCheckNs_ = 0;
     locked_ = false;
@@ -319,6 +320,7 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     gaveUpUntilNs_ = std::max<int64_t>(frameNs + retryWaitNs_, 1);
     retryWaitNs_ = std::min(retryWaitNs_ * 2, settings_.maxRetryAfterNs);
     unlockedSinceValid_ = false;
+    unlockedAtNs_ = 0; // a retry acquires at full pace
     lockedSinceNs_ = 0;
     slowCheckNs_ = 0;
     locked_ = false;
@@ -990,8 +992,21 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 
     // Locked as of the last frame: the slower loop (fineGain) for small errors.
     const bool settled = locked_ && frameNs >= fastUntilNs_;
-    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -settings_.maxStepNs,
-                                             settings_.maxStepNs);
+    // v3f: when a lock breaks, the grid moves at no more than the locked loop's pace (fineGain of fineError per frame,
+    // 30 us) for patience (0.5 s). Run 5308's reports came in two groups about 6 ms apart, and the median flipped
+    // between them for a few tenths of a second at a time; the full gain chased each flip at maxStep (6.9 ms in 1 s at
+    // 61 s) until the lock went round, and no_lock gave up. An error that lasts longer than patience is chased as before,
+    // and a retry or the start-up acquires at full pace. The bound: cap x patience frames must stay under the margin of
+    // no_lock after a lock (3/4 less the half period a lock may need, P/4: 2.1 ms at 120 Hz); 30 us x 60 frames is
+    // 1.8 ms. In the replay of the three runs of 18-19 December this removed every give-up (review of 049bd39, grid
+    // over cap 20-50 us and patience 0.2-1 s); 40 us or more lost it.
+    const bool patient = !locked_ && unlockedAtNs_ != 0 && frameNs - unlockedAtNs_ < settings_.patienceNs &&
+                         frameNs >= fastUntilNs_;
+    const int64_t maxStepNs =
+        patient ? std::min(settings_.maxStepNs,
+                           std::llround(settings_.fineGain * static_cast<double>(settings_.fineErrorNs)))
+                : settings_.maxStepNs;
+    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -maxStepNs, maxStepNs);
     const int64_t magnitudeNs = std::llabs(errorNs);
     const bool locked = magnitudeNs < settings_.lockedNs || (locked_ && magnitudeNs <= settings_.unlockedNs);
     if (Guard(frameNs, periodNs, offsetNs_ + step, locked))
@@ -999,6 +1014,10 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         return 0;
     }
     offsetNs_ += step;
+    if (!locked && locked_)
+    {
+        unlockedAtNs_ = frameNs;
+    }
     locked_ = locked;
     state_ = locked ? State::Locked : State::Acquiring;
 

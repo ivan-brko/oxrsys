@@ -92,6 +92,7 @@ struct Settings
     // Acquiring, the gain is 0.1 throughout, as before.
     double fineGain = 0.03;
     int64_t fineErrorNs = 1'000'000;
+    int64_t patienceNs = 500'000'000; // v3f: when a lock breaks, at most fineGain x fineError per frame this long
     int64_t fastAfterTargetNs = 500'000'000; // after the target changed, the full gain for this long: a raise is judged
                                              // by the misses of the next 4 s, which the slow loop would spoil
     int64_t maxStepNs = 100'000;     // per frame
@@ -386,6 +387,7 @@ private:
     int64_t noLockLockedNs_ = 0;     // time locked since that reference (no_lock allows the drift in it)
     int64_t noLockRefNs_ = 0;        // when it was taken (the reported drift moves it from then on)
     double displayPeriodNs_ = 0.0;   // the headset's display period, smoothed
+    int64_t unlockedAtNs_ = 0;       // when the last lock broke (0: none since the start or the retry)
     int64_t lockedSinceNs_ = 0;      // 0: not locked
     int64_t slowCheckNs_ = 0;        // steady slide: start of the current second (0: none)
     int64_t slowCheckOffsetNs_ = 0;  // adjusted offset then
