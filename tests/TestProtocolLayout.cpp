@@ -79,6 +79,17 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(offsetof(FrameTiming, sequence) == 20);
     STATIC_REQUIRE(offsetof(FrameTiming, wakeLeadNs) == 24);
     STATIC_REQUIRE(offsetof(FrameTiming, reserved) == 28);
+    STATIC_REQUIRE(sizeof(SamplePhase) == SAMPLE_PHASE_BASE_SIZE);
+    STATIC_REQUIRE(SAMPLE_PHASE_BASE_SIZE == 32);
+    STATIC_REQUIRE(static_cast<uint8_t>(ControlType::SamplePhase) == 0xA2);
+    STATIC_REQUIRE(offsetof(SamplePhase, version) == 1);
+    STATIC_REQUIRE(offsetof(SamplePhase, sequence) == 4);
+    STATIC_REQUIRE(offsetof(SamplePhase, sampleId) == 8);
+    STATIC_REQUIRE(offsetof(SamplePhase, readAfterArrivalNs) == 16);
+    STATIC_REQUIRE(offsetof(SamplePhase, marginNs) == 20);
+    STATIC_REQUIRE(offsetof(SamplePhase, framePeriodNs) == 24);
+    STATIC_REQUIRE(offsetof(SamplePhase, reserved2) == 28);
+    STATIC_REQUIRE(CLIENT_CAPABILITY_LAB_SAMPLE_PHASE == 0x40000000);
     STATIC_REQUIRE(SERVER_FEATURE_STREAM_RECONFIGURE == 0x00000010);
     STATIC_REQUIRE(CLIENT_CAPABILITY_STREAM_RECONFIGURE == 0x00000010);
 
