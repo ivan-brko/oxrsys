@@ -46,8 +46,9 @@
 //
 // Wake lead (v3, FrameTiming version 2). A headset that reports its wake lead (display time - wake) says itself how much
 // later it wakes: the guard (budget, no_lock, slide) compares the grid's offsets less that change (the "explained"
-// part: the changes of the median lead, over 31 reports, from its first median of at least minReports leads on, summed
-// frame by frame modulo the period, so that a step of a whole period explains nothing). It is clamped to one period
+// part: the changes of the median lead, over the window (31 reports at 90 Hz), from its first median of at least
+// minReports leads on, summed frame by frame modulo the period, so that a step of a whole period explains nothing). It
+// is clamped to one period
 // around its value at the grid's first anchor (the end of the start-up hold; retries keep it), so a peer that lies about
 // it gains at most one period per grid: the bound is then the hold's bound + two periods + 200 ppm. After a change, the
 // explained move is shifted by whole periods to the grid's own move (see AlignExplained: when that leaves at most half
@@ -95,7 +96,11 @@ struct Settings
     int64_t fastAfterTargetNs = 500'000'000; // after the target changed, the full gain for this long: a raise is judged
                                              // by the misses of the next 4 s, which the slow loop would spoil
     int64_t maxStepNs = 100'000;     // per frame
-    size_t window = 31;              // reports in the median
+    // Reports in the median (and in the median wake lead) at windowPeriodNs: 31 at 90 Hz, 344 ms. At another rate as
+    // many as span the same time (v3f): 41 at 120 Hz, where 31 reports were a quarter less time and the runs of 18-19
+    // December were noisier. Only the window scales: lockedNs and the other thresholds stay fixed (see lockedNs).
+    size_t window = 31;
+    int64_t windowPeriodNs = 11'111'111;
     size_t minReports = 8;           // before the first move
     int64_t staleNs = 500'000'000;   // no move when the newest report is older
     int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
@@ -312,7 +317,11 @@ private:
         int64_t arrivedNs = 0;
     };
 
+    static constexpr size_t kMaxWindow = 256; // the rings below hold this many; the median takes the newest WindowFor
+
     bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
+    size_t WindowFor(int64_t periodNs) const;
+    static size_t Newest(size_t size, size_t next, size_t i); // the ring index of the i-th newest entry
     double StepFor(int64_t errorNs, bool locked) const; // before the clamp to maxStepNs
     bool AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const; // offset less what the leads explained then
     const HistoryEntry* HistoryAt(int64_t timeNs) const; // the newest frame that began at or before timeNs
@@ -349,7 +358,7 @@ private:
     size_t historyNext_ = 0;
     int64_t offsetNs_ = 0;
 
-    std::vector<Phase> phases_; // ring of settings_.window
+    std::vector<Phase> phases_; // ring of kMaxWindow
     size_t phaseNext_ = 0;
     int64_t newestArrivalNs_ = 0;
     std::vector<uint32_t> repeats_; // refreshes of each report, ring of settings_.repeatWindow (0: a freeze, not counted)
@@ -408,7 +417,7 @@ private:
     int64_t holdFlatSinceNs_ = 0;
     int64_t holdFlatMinNs_ = 0, holdFlatMaxNs_ = 0;
     // Wake lead (pacing thread).
-    std::vector<int64_t> leads_;     // ring of settings_.window
+    std::vector<int64_t> leads_;     // ring of kMaxWindow
     size_t leadNext_ = 0;
     bool leadKnown_ = false;
     bool alignPending_ = false;      // AlignExplained: the explained move changed; aligned until settled

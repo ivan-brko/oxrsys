@@ -2010,3 +2010,25 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
         CHECK(o.lastState == State::Locked);
     }
 }
+
+// v3f: the median spans the same time at every rate: 31 reports at 90 Hz (344 ms), 41 at 120 Hz. With 31 reports at
+// 120 Hz it spanned a quarter less time, and the runs of 18-19 December were noisier there. 21 reports 3 ms early, then
+// 20 on the target: the median of the newest 41 is still 3 ms early, that of the newest 31 is on the target.
+TEST_CASE("Phase lock's median spans the same time at 90 and 120 Hz", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        Controller controller;
+        const int64_t t = 1'000'000'000;
+        controller.OnFrame(t, periodNs);
+        for (int i = 0; i < 41; ++i)
+        {
+            controller.Push({t + 2'000'000, (i < 21 ? 3'000'000 : 0) + Settings{}.targetNs, periodNs});
+        }
+        controller.OnFrame(t + periodNs, periodNs);
+        const auto stats = controller.TakeStats();
+        INFO("period " << periodNs << ": median error " << stats.errorMs << " ms");
+        REQUIRE(stats.errorKnown);
+        CHECK(std::fabs(stats.errorMs - (periodNs == kPeriod120 ? 3.0 : 0.0)) < 0.01);
+    }
+}

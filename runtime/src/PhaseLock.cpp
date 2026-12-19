@@ -66,14 +66,14 @@ int64_t Wrap(int64_t x, int64_t period)
 
 Controller::Controller(Settings settings) : settings_(settings)
 {
-    settings_.window = std::max<size_t>(settings_.window, 1);
+    settings_.window = std::clamp<size_t>(settings_.window, 1, kMaxWindow);
     settings_.minReports = std::clamp<size_t>(settings_.minReports, 1, settings_.window);
     settings_.repeatWindow = std::max<size_t>(settings_.repeatWindow, 1);
     settings_.maxStepNs = std::max<int64_t>(settings_.maxStepNs, 0);
     settings_.minTargetNs = std::min(settings_.minTargetNs, settings_.maxTargetNs);
     targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
-    phases_.reserve(settings_.window);
-    leads_.reserve(settings_.window);
+    phases_.reserve(kMaxWindow);
+    leads_.reserve(kMaxWindow);
     repeats_.assign(settings_.repeatWindow, 0);
     skipped_.assign(settings_.repeatWindow, 0);
     margins_.assign(settings_.repeatWindow, 0);
@@ -121,6 +121,23 @@ void Controller::ForgetLeads(bool carry)
     leadStableValid_ = false;
 }
 
+size_t Controller::WindowFor(int64_t periodNs) const
+{
+    if (periodNs <= 0 || settings_.windowPeriodNs <= 0)
+    {
+        return settings_.window;
+    }
+    const double reports = static_cast<double>(settings_.window) * static_cast<double>(settings_.windowPeriodNs) /
+                           static_cast<double>(periodNs);
+    return std::clamp<size_t>(static_cast<size_t>(std::llround(reports)), settings_.minReports, kMaxWindow);
+}
+
+size_t Controller::Newest(size_t size, size_t next, size_t i)
+{
+    // The ring is filled by push_back up to kMaxWindow (next == size until then), then overwritten at next.
+    return (next + size - 1 - i) % size;
+}
+
 void Controller::UpdateLead(int64_t periodNs)
 {
     if (leads_.size() < settings_.minReports)
@@ -128,9 +145,12 @@ void Controller::UpdateLead(int64_t periodNs)
         leadKnown_ = false;
         return;
     }
-    std::array<int64_t, 256> sorted = {};
-    const size_t count = std::min(leads_.size(), sorted.size());
-    std::copy(leads_.begin(), leads_.begin() + static_cast<std::ptrdiff_t>(count), sorted.begin());
+    std::array<int64_t, kMaxWindow> sorted = {};
+    const size_t count = std::min(leads_.size(), WindowFor(periodNs));
+    for (size_t i = 0; i < count; ++i)
+    {
+        sorted[i] = leads_[Newest(leads_.size(), leadNext_, i)];
+    }
     std::nth_element(sorted.begin(), sorted.begin() + count / 2, sorted.begin() + count);
     leadMedianNs_ = sorted[count / 2];
     leadKnown_ = true;
@@ -606,7 +626,7 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     }
     if (report.wakeLeadNs > 0)
     {
-        if (leads_.size() < settings_.window)
+        if (leads_.size() < kMaxWindow)
         {
             leads_.push_back(report.wakeLeadNs);
         }
@@ -614,11 +634,11 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         {
             leads_[leadNext_] = report.wakeLeadNs;
         }
-        leadNext_ = (leadNext_ + 1) % settings_.window;
+        leadNext_ = (leadNext_ + 1) % kMaxWindow;
     }
 
     const Phase phase = {report.decodedBeforeWakeNs + offsetNs, nowNs};
-    if (phases_.size() < settings_.window)
+    if (phases_.size() < kMaxWindow)
     {
         phases_.push_back(phase);
     }
@@ -626,7 +646,7 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     {
         phases_[phaseNext_] = phase;
     }
-    phaseNext_ = (phaseNext_ + 1) % settings_.window;
+    phaseNext_ = (phaseNext_ + 1) % kMaxWindow;
     newestArrivalNs_ = nowNs;
 
     // Late: decoded after the wake-up it was aimed at, so it was shown one refresh later than planned.
@@ -926,11 +946,12 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         return 0;
     }
 
-    std::array<int64_t, 256> errors = {};
-    const size_t count = std::min(phases_.size(), errors.size());
+    // The median of the newest reports of the window (v3f: as many as span the same time at every rate).
+    std::array<int64_t, kMaxWindow> errors = {};
+    const size_t count = std::min(phases_.size(), WindowFor(periodNs));
     for (size_t i = 0; i < count; ++i)
     {
-        errors[i] = Wrap(phases_[i].valueNs - offsetNs_ - targetNs_, periodNs);
+        errors[i] = Wrap(phases_[Newest(phases_.size(), phaseNext_, i)].valueNs - offsetNs_ - targetNs_, periodNs);
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
