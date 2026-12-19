@@ -58,6 +58,80 @@ int64_t SteadyClockNowNs()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#if OXRSYS_LAB
+constexpr int32_t kLabOperatingRate = 32767;
+
+// Experiment Q1: the headset's separate low-latency component. Quest 3 lists c2.qti.<codec>.decoder.low_latency next to
+// c2.qti.<codec>.decoder, and only the first declares the feature "low-latency"; createDecoderByType picks the second.
+// A headset without it, or a component that refuses the format, falls back to createDecoderByType.
+const char* LowLatencyComponent(protocol::VideoCodec codec)
+{
+    switch (codec)
+    {
+        case protocol::VideoCodec::H264:
+            return "c2.qti.avc.decoder.low_latency";
+        case protocol::VideoCodec::H265:
+            return "c2.qti.hevc.decoder.low_latency";
+        default:
+            return nullptr;
+    }
+}
+
+// In a lab run the client says once per decoder which component, keys and buffers are really used, so that one headset
+// run with the app's log tells it. Output only, nothing changes. Without an order a lab build logs as the normal app.
+bool LabLogs() { return lab::TheRun().IsActive(); }
+
+void LabLogFormat(const char* what, AMediaFormat* format)
+{
+    if (!LabLogs())
+    {
+        return;
+    }
+    const char* text = format != nullptr ? AMediaFormat_toString(format) : nullptr;
+    LOGI("LAB decoder %s: %s", what, text != nullptr ? text : "(none)");
+}
+
+void LabLogComponent(AMediaCodec* codec, const char* how)
+{
+    if (!LabLogs())
+    {
+        return;
+    }
+    char* name = nullptr;
+    if (AMediaCodec_getName(codec, &name) == AMEDIA_OK && name != nullptr)
+    {
+        LOGI("LAB decoder component: %s (%s)", name, how);
+        AMediaCodec_releaseName(codec, name);
+    }
+    else
+    {
+        LOGI("LAB decoder component: unknown (%s)", how);
+    }
+}
+#endif
+
+// A slice of a picture (VCL NAL unit). Parameter sets, SEI and the like are not. Without a start code: a picture,
+// so that such data goes to the decoder at once, as before.
+bool IsPictureNal(const uint8_t* data, size_t size, protocol::VideoCodec codec)
+{
+    size_t start = 0;
+    while (start < size && start < 3 && data[start] == 0)
+    {
+        ++start;
+    }
+    if (start < 2 || start + 1 >= size || data[start] != 1)
+    {
+        return true;
+    }
+    const uint8_t header = data[start + 1];
+    if (codec == protocol::VideoCodec::H264)
+    {
+        const int type = header & 0x1F;
+        return type >= 1 && type <= 5;
+    }
+    return ((header >> 1) & 0x3F) < 32;
+}
+
 } // namespace
 
 VideoDecoder::~VideoDecoder()
@@ -130,15 +204,44 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     }
 
     LOGI("AImageReader created: %ux%u, format=YUV_420_888", newMaxWidth, newMaxHeight);
+#if OXRSYS_LAB
+    if (LabLogs())
+    {
+        LOGI("LAB decoder image reader: %ux%u format=0x%x maxImages=3 usage=default", newMaxWidth, newMaxHeight,
+             static_cast<unsigned>(AIMAGE_FORMAT_YUV_420_888));
+    }
+#endif
 
     // Create decoder for the selected stream codec in local handles before committing.
+#if OXRSYS_LAB
+    const char* lowLatencyName = LowLatencyComponent(videoCodec);
+    newCodec = lowLatencyName != nullptr ? AMediaCodec_createCodecByName(lowLatencyName) : nullptr;
+    const bool byName = newCodec != nullptr;
+    if (byName)
+    {
+        LabLogComponent(newCodec, "createCodecByName");
+    }
+    else
+    {
+        LOGI("Low-latency decoder %s is not available, using createDecoderByType",
+             lowLatencyName != nullptr ? lowLatencyName : "with low latency");
+        newCodec = AMediaCodec_createDecoderByType(mimeType);
+    }
+#else
     newCodec = AMediaCodec_createDecoderByType(mimeType);
+#endif
     if (newCodec == nullptr)
     {
         LOGE("Failed to create %s decoder (%s)", CodecDisplayName(videoCodec), mimeType);
         cleanupLocal();
         return false;
     }
+#if OXRSYS_LAB
+    if (!byName)
+    {
+        LabLogComponent(newCodec, "createDecoderByType");
+    }
+#endif
 
     // Configure decoder
     AMediaFormat* format = AMediaFormat_new();
@@ -165,7 +268,12 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 
     // Low latency mode (Android 11+)
     AMediaFormat_setInt32(format, "low-latency", 1);
+#if OXRSYS_LAB
+    // Experiment Q1: the Qualcomm keys for HEVC too. The Mac's encoders do not reorder frames for either codec.
+    if (videoCodec == protocol::VideoCodec::H264 || videoCodec == protocol::VideoCodec::H265)
+#else
     if (videoCodec == protocol::VideoCodec::H264)
+#endif
     {
         // Qualcomm (Quest XR2) decoders ignore "low-latency" for H.264 streams whose VUI lacks
         // bitstream_restriction and hold a full DPB (~16 frames, ~220 ms at 72 Hz) before
@@ -177,10 +285,33 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
     }
     AMediaFormat_setInt32(format, "priority", 0); // realtime
+#if OXRSYS_LAB
+    // Experiment Q2: decode as fast as the component can, not at the clock it would choose for the stream's frame rate.
+    // 32767 (Short.MAX_VALUE) is the value Android documents for "as fast as possible"; ALVR asks for i32::MAX.
+    AMediaFormat_setInt32(format, "operating-rate", kLabOperatingRate);
+#endif
 
     // Configure with the AImageReader's surface as output
     media_status_t status = AMediaCodec_configure(
         newCodec, format, newOutputWindow, nullptr, 0);
+#if OXRSYS_LAB
+    if (status != AMEDIA_OK && byName)
+    {
+        LOGI("Low-latency decoder %s refused the format (%d), using createDecoderByType", lowLatencyName, status);
+        AMediaCodec_delete(newCodec);
+        newCodec = AMediaCodec_createDecoderByType(mimeType);
+        if (newCodec == nullptr)
+        {
+            LOGE("Failed to create %s decoder (%s)", CodecDisplayName(videoCodec), mimeType);
+            AMediaFormat_delete(format);
+            cleanupLocal();
+            return false;
+        }
+        LabLogComponent(newCodec, "createDecoderByType");
+        status = AMediaCodec_configure(newCodec, format, newOutputWindow, nullptr, 0);
+    }
+    LabLogFormat("format asked", format);
+#endif
     AMediaFormat_delete(format);
 
     if (status != AMEDIA_OK)
@@ -197,6 +328,22 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         cleanupLocal();
         return false;
     }
+#if OXRSYS_LAB
+    // What the component took from the format: keys it does not know are usually left out here.
+    AMediaFormat* labInput = AMediaCodec_getInputFormat(newCodec);
+    LabLogFormat("input format", labInput);
+    if (labInput != nullptr)
+    {
+        AMediaFormat_delete(labInput);
+    }
+    AMediaFormat* labOutput = AMediaCodec_getOutputFormat(newCodec);
+    LabLogFormat("output format at start", labOutput);
+    if (labOutput != nullptr)
+    {
+        AMediaFormat_delete(labOutput);
+    }
+    labBufferLogged_.store(false);
+#endif
 
     // Only tear down any active decoder after the replacement is configured and started.
     Shutdown();
@@ -253,6 +400,7 @@ void VideoDecoder::Shutdown()
         pendingFrames_.clear();
     }
     outputFramesReleasedSinceAcquire_.store(0);
+    heldNals_.clear();
 }
 
 bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
@@ -266,10 +414,28 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         return false;
     }
 
+    // A keyframe arrives as VPS, SPS, PPS, SEI and slice, one NAL unit each. Each in an input buffer of its own took
+    // five buffers at once, and the slice often found none left. Pieces that are no picture wait here and go in with
+    // the slice of the same frame, in one buffer, as one access unit. Those of a frame whose slice never came are
+    // dropped: every keyframe brings its own parameter sets.
+    if (!heldNals_.empty() && heldPresentationTimeUs_ != presentationTimeUs)
+    {
+        heldNals_.clear();
+    }
+    if (!IsPictureNal(data, size, activeCodec_))
+    {
+        heldNals_.insert(heldNals_.end(), data, data + size);
+        heldPresentationTimeUs_ = presentationTimeUs;
+        return true;
+    }
+    const size_t heldSize = heldNals_.size();
+    const size_t totalSize = heldSize + size;
+
     // Get an input buffer (non-blocking)
     ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (bufferIndex < 0)
     {
+        heldNals_.clear();
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);
 #endif
@@ -278,9 +444,10 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
 
     size_t bufferSize = 0;
     uint8_t* buffer = AMediaCodec_getInputBuffer(codec_, bufferIndex, &bufferSize);
-    if (buffer == nullptr || bufferSize < size)
+    if (buffer == nullptr || bufferSize < totalSize)
     {
-        LOGE("Input buffer too small: %zu < %zu", bufferSize, size);
+        LOGE("Input buffer too small: %zu < %zu", bufferSize, totalSize);
+        heldNals_.clear();
         AMediaCodec_queueInputBuffer(codec_, bufferIndex, 0, 0, presentationTimeUs, 0);
 #if OXRSYS_LAB
         lab::Records().PieceFailed(lab::SubmitFailure::BufferTooSmall);
@@ -288,10 +455,15 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         return false;
     }
 
-    memcpy(buffer, data, size);
+    if (heldSize > 0)
+    {
+        memcpy(buffer, heldNals_.data(), heldSize);
+        heldNals_.clear();
+    }
+    memcpy(buffer + heldSize, data, size);
     int64_t submitTimeNs = SteadyClockNowNs();
     media_status_t status = AMediaCodec_queueInputBuffer(
-        codec_, bufferIndex, 0, size, presentationTimeUs, 0);
+        codec_, bufferIndex, 0, totalSize, presentationTimeUs, 0);
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);
@@ -325,6 +497,12 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
             {
                 const char* fmtStr = AMediaFormat_toString(fmt);
                 LOGI("Output format changed: %s", fmtStr ? fmtStr : "(null)");
+#if OXRSYS_LAB
+                if (LabLogs())
+                {
+                    LOGI("LAB decoder output format: %s", fmtStr ? fmtStr : "(null)");
+                }
+#endif
                 AMediaFormat_delete(fmt);
             }
             continue;
@@ -442,6 +620,14 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
              (long long)(timestampNs / 1000));
     }
 
+#if OXRSYS_LAB
+    if (LabLogs() && !labBufferLogged_.exchange(true))
+    {
+        LOGI("LAB decoder first buffer: %ux%u format=0x%x stride=%u layers=%u usage=0x%llx crop=[%d,%d - %d,%d]",
+             desc.width, desc.height, desc.format, desc.stride, desc.layers, (unsigned long long)desc.usage,
+             cropRect.left, cropRect.top, cropRect.right, cropRect.bottom);
+    }
+#endif
     outFrame->hardwareBuffer = hwBuffer;
     outFrame->presentationTimeUs = timestampNs / 1000;  // ns → us
     outFrame->bufferWidth = desc.width;

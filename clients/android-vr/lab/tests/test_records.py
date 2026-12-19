@@ -64,6 +64,39 @@ class Records(ClientTest):
         length = next(i for i in range(1, 20000) if i * PERIOD >= 120_000_000_000)
         self.assertEqual(out.events[5][1], DISPLAY_0 + (1 + start + length) * PERIOD)
 
+    def test_decoder_is_described_once(self):
+        out = self.client(order_text(), refreshes=300)
+        lines = [line.split(": ", 2)[1:] for line in out.log.splitlines() if line.startswith("OXRSys-Decoder: LAB decoder")]
+        self.assertEqual([what for what, _ in lines],
+                         ["LAB decoder image reader", "LAB decoder component", "LAB decoder format asked",
+                          "LAB decoder input format", "LAB decoder output format at start", "LAB decoder first buffer"])
+        text = dict(lines)
+        self.assertEqual(text["LAB decoder component"], "c2.qti.hevc.decoder.low_latency (createCodecByName)")
+        self.assertIn("low-latency: int32(1)", text["LAB decoder input format"])
+        for key, value in (("operating-rate", 32767), ("priority", 0)):
+            self.assertIn(f"{key}: int32({value})", text["LAB decoder format asked"])
+        self.assertIn("usage=0x", text["LAB decoder first buffer"])
+
+    def test_low_latency_component_and_its_fallbacks(self):
+        for low_latency, component, note in (
+                (1, "c2.qti.hevc.decoder.low_latency (createCodecByName)", None),
+                (0, "c2.fake.hevc.decoder (createDecoderByType)",
+                 "Low-latency decoder c2.qti.hevc.decoder.low_latency is not available, using createDecoderByType"),
+                (2, "c2.fake.hevc.decoder (createDecoderByType)",
+                 "Low-latency decoder c2.qti.hevc.decoder.low_latency refused the format (-10002), using createDecoderByType")):
+            with self.subTest(low_latency=low_latency):
+                out = self.client(order_text(), refreshes=300, low_latency=low_latency)
+                components = re.findall("LAB decoder component: (.*)", out.log)
+                self.assertEqual(components[-1], component)
+                if note:
+                    self.assertIn(note, out.log)
+                asked = re.search("LAB decoder format asked: (.*)", out.log).group(1)
+                for key in ("low-latency", "vendor.qti-ext-dec-low-latency.enable",
+                            "vendor.qti-ext-dec-picture-order.enable"):
+                    self.assertIn(f"{key}: int32(1)", asked)
+                self.assertGreater(len(out.records["frames"]), 280)
+                self.assertTrue(any(v["acquire_ns"] for v in out.records["intervals"][-10:]))
+
     def test_unknown_ids_and_fallback_poses(self):
         out = self.client(order_text(), refreshes=900, no_pose_every=7, no_id_every=5)
         frames = {f["presentation_time_us"]: f for f in out.records["frames"]}
@@ -83,14 +116,19 @@ class Records(ClientTest):
         out = self.client(order_text(), refreshes=600)
         intervals = {v["display_ns"]: v for v in out.records["intervals"]}
         self.assertGreater(len(out.records["samples"]), 590)
+        acquired = 0
         for s in out.records["samples"]:
             locate, header, send = (out.calls[name, s["id"]] for name in ("locate", "header", "send"))
             self.assertLessEqual(s["sample_ns"], locate[0], "sample time is taken before xrLocateViews")
             self.assertLess(locate[1], s["sent_ns"], "sent time is taken after it")
             self.assertLessEqual(s["sent_ns"], header[0], "and before the first byte is sent")
             self.assertLess(header[0], send[0])
+            if ("acquire", s["id"]) in out.calls:  # not before the decoder exists
+                acquired += 1
+                self.assertLess(send[1], out.calls["acquire", s["id"]][0], "the sample is sent before the picture is drawn")
             end = intervals[s["id"]]["end_ns"]
             self.assertLessEqual(out.calls["end", s["id"]][1], end, "end of frame is taken after xrEndFrame")
+        self.assertGreater(acquired, 580)
         outputs = [f for f in out.records["frames"] if f["decoder_output_ns"]]
         self.assertGreater(len(outputs), 590)
         for f in outputs:
@@ -118,20 +156,29 @@ class Records(ClientTest):
             self.assertEqual(first, picture != 0 and i not in repeats)
 
     def test_lost_pieces(self):
-        # After a piece that the decoder did not take, develop throws pieces away until the next keyframe.
-        out = self.client(order_text(), refreshes=600, lose_every=8, keyframe_every=3)
+        # After a piece that the decoder did not take, develop throws pieces away until the next keyframe. The parameter
+        # sets of a keyframe go into the decoder together with its picture, in one input buffer.
+        # With one buffer per keyframe, every 8th buffer lost hits only P frames and every 6th only keyframes: both runs.
+        asked_in_all = 0
+        for lose_every in (8, 6):
+            with self.subTest(lose_every=lose_every):
+                asked_in_all += self.check_lost_pieces(lose_every)
+        self.assertGreater(asked_in_all, 0)
+
+    def check_lost_pieces(self, lose_every):
+        out = self.client(order_text(), refreshes=600, lose_every=lose_every, keyframe_every=3)
         frames = out.records["frames"]
         taken, waiting = 0, False
         count = {"NoInputBuffer": 0, "AwaitingKeyframe": 0}
         for f in frames:
             keyframe = f["pieces"] == 3
             want = {"parameters": 0, "picture": 0}
-            for kind in ["parameters", "parameters", "picture"] if keyframe else ["picture", "picture"]:
+            for kind in ["picture"] if keyframe else ["picture", "picture"]:
                 if waiting and not keyframe:
                     failure = 4  # AwaitingKeyframe: the decoder is not asked
                 else:
                     taken += 1
-                    failure = 1 if taken % 8 == 0 else 0  # NoInputBuffer
+                    failure = 1 if taken % lose_every == 0 else 0  # NoInputBuffer
                     waiting = failure != 0
                 if failure and not want[kind]:
                     want[kind] = failure
@@ -140,7 +187,20 @@ class Records(ClientTest):
             self.assertEqual((f["fail_parameters"], f["fail_picture"], f["fail_other"]),
                              (want["parameters"], want["picture"], 0))
         self.assertTrue(all(count.values()))
-        self.assertTrue(any(f["fail_parameters"] for f in frames))
+        # A keyframe that did not go in is asked for again at once, and the request says why (FRAME_LOSS |
+        # KEYFRAME_FAILED): at most one such request per failed keyframe, none for a failed P frame.
+        failed_keyframes = sum(f["pieces"] == 3 and (f["fail_parameters"] or f["fail_picture"]) for f in frames)
+        asked = out.log.count("Requested keyframe reasons=0x9 ")
+        self.assertEqual(asked > 0, failed_keyframes > 0)
+        self.assertLessEqual(asked, failed_keyframes)
+        return asked
+
+    def test_failed_p_frame_is_not_a_failed_keyframe(self):
+        # Only the first frame is a keyframe; the 7th piece (a P frame) finds no input buffer. The client then waits
+        # for a keyframe and asks with FRAME_LOSS every 150 ms, never with KEYFRAME_FAILED.
+        out = self.client(order_text(), refreshes=300, lose_every=7, keyframe_every=100000)
+        self.assertIn("Requested keyframe reasons=0x1 ", out.log)
+        self.assertNotIn("Requested keyframe reasons=0x9 ", out.log)
 
     def test_refresh_without_drawing_and_failed_locate(self):
         out = self.client(order_text(), refreshes=300, no_render_at=100, locate_fails_at=200)

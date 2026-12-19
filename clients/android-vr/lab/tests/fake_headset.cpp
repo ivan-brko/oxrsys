@@ -93,6 +93,7 @@ struct Options
     long boot_jump_s = 3600;    // length of these jumps
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
+    long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
 } options;
 
 static std::string folder;
@@ -523,17 +524,54 @@ const char* AMEDIAFORMAT_KEY_HEIGHT = "height";
 const char* AMEDIAFORMAT_KEY_MAX_INPUT_SIZE = "max-input-size";
 const char* AMEDIAFORMAT_KEY_MIME = "mime";
 const char* AMEDIAFORMAT_KEY_WIDTH = "width";
-AMediaFormat* AMediaFormat_new() { return (AMediaFormat*)1; }
-media_status_t AMediaFormat_delete(AMediaFormat*) { return AMEDIA_OK; }
-void AMediaFormat_setInt32(AMediaFormat*, const char*, int32_t) {}
-void AMediaFormat_setString(AMediaFormat*, const char*, const char*) {}
-const char* AMediaFormat_toString(AMediaFormat*) { return ""; }
-AMediaCodec* AMediaCodec_createDecoderByType(const char*) { return (AMediaCodec*)1; }
-media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*, ANativeWindow*, AMediaCrypto*, uint32_t) { return AMEDIA_OK; }
+}
+
+// A format keeps its keys, so that the client's log says what it asked for. The fake component takes every key.
+struct AMediaFormat
+{
+    std::map<std::string, std::string> values;
+    std::string text;
+};
+struct AMediaCodec
+{
+    std::string name;
+    AMediaFormat configured;
+    bool refuses = false;
+};
+
+extern "C"
+{
+AMediaFormat* AMediaFormat_new() { return new AMediaFormat; }
+media_status_t AMediaFormat_delete(AMediaFormat* format) { delete format; return AMEDIA_OK; }
+void AMediaFormat_setInt32(AMediaFormat* format, const char* key, int32_t value) { format->values[key] = "int32(" + std::to_string(value) + ")"; }
+void AMediaFormat_setString(AMediaFormat* format, const char* key, const char* value) { format->values[key] = std::string("string(") + value + ")"; }
+const char* AMediaFormat_toString(AMediaFormat* format)
+{
+    format->text.clear();
+    for (const auto& [key, value] : format->values) format->text += (format->text.empty() ? "" : ", ") + key + ": " + value;
+    return format->text.c_str();
+}
+AMediaCodec* AMediaCodec_createDecoderByType(const char* mime)
+{
+    return new AMediaCodec{std::string("c2.fake.") + (strcmp(mime, "video/avc") == 0 ? "avc" : "hevc") + ".decoder", {}};
+}
+AMediaCodec* AMediaCodec_createCodecByName(const char* name)
+{
+    return options.low_latency == 0 ? nullptr : new AMediaCodec{name, {}, options.low_latency == 2};
+}
+media_status_t AMediaCodec_getName(AMediaCodec* codec, char** name) { *name = strdup(codec->name.c_str()); return AMEDIA_OK; }
+void AMediaCodec_releaseName(AMediaCodec*, char* name) { free(name); }
+media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* format, ANativeWindow*, AMediaCrypto*, uint32_t)
+{
+    if (codec->refuses) return AMEDIA_ERROR_UNSUPPORTED;
+    codec->configured.values = format->values;
+    return AMEDIA_OK;
+}
 media_status_t AMediaCodec_start(AMediaCodec*) { return AMEDIA_OK; }
 media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
-media_status_t AMediaCodec_delete(AMediaCodec*) { return AMEDIA_OK; }
-AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return nullptr; }
+media_status_t AMediaCodec_delete(AMediaCodec* codec) { delete codec; return AMEDIA_OK; }
+AMediaFormat* AMediaCodec_getInputFormat(AMediaCodec* codec) { return new AMediaFormat{codec->configured.values, ""}; }
+AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return new AMediaFormat{{{"mime", "string(video/raw)"}}, ""}; }
 uint8_t* AMediaCodec_getInputBuffer(AMediaCodec*, size_t, size_t* size) { *size = sizeof(inputBuffer); return inputBuffer; }
 ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
 {
@@ -543,7 +581,9 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
 media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t, size_t size, uint64_t timeUs, uint32_t)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
-    if (size > 0 && inputBuffer[5] != 0) // the last piece of a picture
+    // Every piece is 64 bytes, and the client may put several into one buffer: the last one says whether the picture
+    // is complete.
+    if (size >= 64 && inputBuffer[size - 64 + 5] != 0) // the last piece of a picture
     {
         decoded.push_back((int64_t)timeUs);
         decoderWake.notify_all();
@@ -579,6 +619,7 @@ void AImageReader_delete(AImageReader*) {}
 media_status_t AImageReader_getWindow(AImageReader*, ANativeWindow** window) { *window = (ANativeWindow*)1; return AMEDIA_OK; }
 media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
 {
+    Call call("acquire", DisplayTime()); // the client draws once per refresh
     std::lock_guard<std::mutex> lock(decoderMutex);
     if (pictures.empty())
     {
@@ -984,7 +1025,7 @@ int main(int count, char** arguments)
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

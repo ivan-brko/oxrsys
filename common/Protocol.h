@@ -513,6 +513,9 @@ enum KeyframeReasonFlags : uint32_t
     KEYFRAME_REASON_FRAME_LOSS = 0x01,
     KEYFRAME_REASON_DECODE_STALL = 0x02,
     KEYFRAME_REASON_STREAM_RECOVERY = 0x04,
+    // A piece of a keyframe could not go into the decoder. The keyframe that the server just sent is the one that
+    // failed, so it does not answer this request.
+    KEYFRAME_REASON_KEYFRAME_FAILED = 0x08,
 };
 
 struct RequestKeyframe

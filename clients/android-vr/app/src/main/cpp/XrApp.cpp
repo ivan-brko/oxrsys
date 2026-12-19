@@ -2677,6 +2677,7 @@ void XrApp::ResetConnection(const char* reason)
     nalUnitsReceived_.store(0);
     pendingDecoderSubmitFailures_.store(0);
     decoderAwaitingKeyframe_.store(false);
+    keyframeSubmitFailed_.store(false);
     decodedFrameCount_ = 0;
 }
 
@@ -4107,7 +4108,7 @@ void XrApp::SendLatencyReport()
     lastLatencyReportTime_ = now;
 }
 
-void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
+void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown)
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
     if ((!usbAdb && controlSocket_ < 0) || (usbAdb && !HasControlTcpSocket()))
@@ -4116,7 +4117,7 @@ void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
     }
 
     auto now = std::chrono::steady_clock::now();
-    if (lastKeyframeRequestTime_.time_since_epoch().count() != 0 &&
+    if (!ignoreCooldown && lastKeyframeRequestTime_.time_since_epoch().count() != 0 &&
         now - lastKeyframeRequestTime_ < kKeyframeRequestCooldown)
     {
         return;
@@ -4394,6 +4395,10 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         if (!submitted)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
+            if (keyframe)
+            {
+                keyframeSubmitFailed_.store(true);
+            }
             if (nalCount <= 10)
             {
                 LOGW("Failed to submit NAL unit #%llu to decoder",
@@ -4723,6 +4728,10 @@ void XrApp::RunFrame()
             }
         }
 #endif
+#if OXRSYS_LAB
+        // Experiment Q3: the packet is complete here, so it goes to the Mac before the picture is drawn, not after.
+        SendTracking(trackingPacket);
+#endif
 
         // Render to swapchains
         bool swapchainsReady = false;
@@ -4859,8 +4868,10 @@ void XrApp::RunFrame()
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
         }
 
+#if !OXRSYS_LAB
         // Send tracking data
         SendTracking(trackingPacket);
+#endif
     }
 #if OXRSYS_LAB_MOTION
     if (lab::TheRun().PathOn() && lab::TheRun().MustEnd())
@@ -4923,12 +4934,18 @@ void XrApp::RunFrame()
         auto now = std::chrono::steady_clock::now();
         // A lost frame breaks the reference chain: frames are held back until a keyframe, so keep
         // asking for one (spaced by the cooldown) in case a request or the IDR itself is lost.
-        if ((decoderAwaitingKeyframe_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
-            now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
+        // When the keyframe itself did not go into the decoder, ask at once and say so: the server
+        // would otherwise take the keyframe it just sent as the answer.
+        const bool keyframeFailed = keyframeSubmitFailed_.exchange(false);
+        if (keyframeFailed ||
+            ((decoderAwaitingKeyframe_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
+             now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown))
         {
             const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0) +
                                     (droppedFrames - lastObservedDroppedFrames_);
-            RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS, losses);
+            RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS |
+                                (keyframeFailed ? protocol::KEYFRAME_REASON_KEYFRAME_FAILED : 0u),
+                            losses, keyframeFailed);
             lastObservedDroppedFrames_ = droppedFrames;
         }
     }

@@ -157,7 +157,7 @@ private:
     void ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& update);
     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
     void SendLatencyReport();
-    void RequestKeyframe(uint32_t reasonFlags, uint32_t detail);
+    void RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown = false);
     float GetCurrentRefreshRateHz() const;
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
@@ -485,6 +485,8 @@ private:
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
     // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
     std::atomic<bool> decoderAwaitingKeyframe_{false};
+    // Set when a piece of a keyframe could not be queued: ask again at once, without the cooldown.
+    std::atomic<bool> keyframeSubmitFailed_{false};
     uint32_t decodedFrameCount_ = 0;
 
     struct ShellControllerInput
