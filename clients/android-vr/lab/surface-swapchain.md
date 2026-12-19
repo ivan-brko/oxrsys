@@ -76,8 +76,11 @@ runtime's numbers and not only by ours.
 - Video flowed: about 1200 pictures per 10 s went into the surface, and the runtime's `app/motion_to_photon_latency`
   was 17.4 to 17.8 ms, against 20.6 ms on the normal path.
 - The Mac heard of no picture: its "client latency" lines come from the client's latency report, which only the
-  normal path's drawing filled. Now the surface path fills it for each picture in its first refresh, with compositor
-  and total time to the model's latch. The log says so once.
+  normal path's drawing filled. Now the surface path fills it for each picture, with compositor and total time to
+  the model's latch. The log says so once. A picture submitted ahead of its release (about a quarter in that run)
+  gets its sample once it is out, to the latch of the first refresh after its release.
+- The report itself cannot say that these times are modelled. `LatencyReport` has three reserved bytes, which the
+  Mac neither checks nor logs, so a flag there would need a change to the protocol and to the Mac's log line.
 - `surface_match` was 3 to 9 % (26 to 104 per 10 s); `surface_mismatch` was about 1100 per 10 s. The records explain
   it:
   - The app's frame goes about 15 ms before the display time. It carries the newest picture then, which came out of
@@ -90,6 +93,9 @@ runtime's numbers and not only by ours.
     compositor takes its picture much earlier than 4 ms before the display time (the runtime's
     `compositor/reprojection_latency` was 12.6 ms), or the path shows newer pictures than the pose submitted. Only the
     frame-rendered callback can tell which.
+  - To try the first: `lead=<ms>` in `lab-perf.txt` (whole ms, 0 to 20; 4 without it) moves the model's latch, and
+    so the picture whose pose the frame carries. The "LAB surface: on" line gives the lead used. A sweep of 8, 10
+    and 12 ms shows the one with the most `surface_match`.
 - That callback said -10002, which was this client's own code for "not found". The lookup now also opens
   libmediandk, and the log says the API level and where the symbol was found.
 - The decoder's line came at the start only, and logcat had dropped it by the time the bench read the log. It now

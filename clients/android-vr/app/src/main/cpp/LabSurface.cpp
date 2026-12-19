@@ -24,9 +24,9 @@ constexpr int64_t kMaxDelayNs = 500'000'000;
 // One composition, as BufferQueue's acquire with a presentation time does it: the queue is first in, first out; the
 // front picture is retired while the next one is due, and then taken if it is due itself. A front picture that is not
 // due holds the ones behind it. Returns the index taken in queue, or -1.
-int Latch(const std::vector<SurfaceLatch::Waiting>& queue, int64_t displayNs, int64_t* retiredUpTo)
+int Latch(const std::vector<SurfaceLatch::Waiting>& queue, int64_t displayNs, int64_t latchLeadNs, int64_t* retiredUpTo)
 {
-    const int64_t latchNs = displayNs - kSurfaceLatchLeadNs;
+    const int64_t latchNs = displayNs - latchLeadNs;
     const auto due = [&](const SurfaceLatch::Waiting& w) { return w.timestamp_ns <= displayNs; };
     size_t front = 0;
     size_t size = 0;
@@ -49,10 +49,11 @@ int Latch(const std::vector<SurfaceLatch::Waiting>& queue, int64_t displayNs, in
 
 } // namespace
 
-void SurfaceLatch::Start(int64_t xrMinusSteadyNs, bool clockKnown)
+void SurfaceLatch::Start(int64_t xrMinusSteadyNs, bool clockKnown, int64_t latchLeadNs)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     on_ = true;
+    latchLeadNs_ = latchLeadNs;
     clockKnown_ = clockKnown;
     xrMinusSteadyNs_ = xrMinusSteadyNs;
     pictures_.clear();
@@ -245,13 +246,13 @@ std::vector<SurfaceLatch::Waiting> SurfaceLatch::WaitingLocked() const
 // picture shown.
 void SurfaceLatch::AdvanceLocked(int64_t nowNs)
 {
-    while (!submissions_.empty() && submissions_.front().display_ns - kSurfaceLatchLeadNs <= nowNs)
+    while (!submissions_.empty() && submissions_.front().display_ns - latchLeadNs_ <= nowNs)
     {
         const Submission submission = submissions_.front();
         submissions_.pop_front();
         const std::vector<Waiting> queue = WaitingLocked();
         int64_t retiredUpTo = -1;
-        const int taken = Latch(queue, submission.display_ns, &retiredUpTo);
+        const int taken = Latch(queue, submission.display_ns, latchLeadNs_, &retiredUpTo);
         for (int64_t i = 0; i <= retiredUpTo; ++i)
         {
             pictures_[queue[static_cast<size_t>(i)].index].taken = true;
@@ -368,7 +369,7 @@ SurfaceChoice SurfaceLatch::Expect(int64_t displayNs, int64_t nowNs)
         }
     }
     int64_t retiredUpTo = -1;
-    const int taken = Latch(queue, displayNs, &retiredUpTo);
+    const int taken = Latch(queue, displayNs, latchLeadNs_, &retiredUpTo);
     SurfaceChoice choice;
     if (taken >= 0)
     {
@@ -466,6 +467,12 @@ std::string Describe(const SurfaceCounts& counts)
                   counts.slow, static_cast<long long>(counts.longest_call_ns / 1000), counts.rendered,
                   counts.model_shown, static_cast<long long>(counts.rendered_after_release_ns / 1000));
     return text;
+}
+
+int64_t SurfaceLatch::LatchLeadNs() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latchLeadNs_;
 }
 
 std::string SurfaceLatch::Report()

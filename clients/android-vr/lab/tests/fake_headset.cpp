@@ -135,7 +135,7 @@ struct Options
     long native_fence = 1;      // EGL has EGL_ANDROID_native_fence_sync
     long fence_fails = 0;       // and still makes no fence
     long image_fails = 0;       // the first so many EGLImages cannot be made
-    // Lab option "surface". The fake compositor latches kLatchLeadNs before each display time of a refresh whose layers
+    // Lab option "surface". The fake compositor latches latch_lead_us before each display time of a refresh whose layers
     // used the surface: first in, first out, the front picture retired while the next is due, then taken if due.
     long surface_ext = 1;       // 1: XR_KHR_android_surface_swapchain and XR_FB_android_surface_swapchain_create,
                                 // 2: only the first, 0: neither
@@ -146,6 +146,7 @@ struct Options
     long resize_at = 0;         // the Mac's stream gets another encoded size from this frame on      // xrEndFrame fails with XR_ERROR_RUNTIME_FAILURE in this refresh
     long late_output_us = 0;    // the decoder gives a picture this long after its input, and the Mac does not wait
     long id_ahead_us = 0;       // the Mac draws for a display time this much later than the sample's
+    long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
 } options;
 
@@ -546,11 +547,10 @@ static void WaitForPicture(int64_t presentationTimeUs);
 // --- Surface swapchain ----------------------------------------------------------------------------------------------
 // XR_KHR_android_surface_swapchain with XR_FB_android_surface_swapchain_create (lab option "surface"). The decoder is
 // the surface's one producer; it queues pictures with releaseOutputBufferAtTime. The compositor composes each refresh
-// whose layers used the surface kLatchLeadNs before its display time, as BufferQueue acquires with a presentation time:
+// whose layers used the surface latch_lead_us before its display time, as BufferQueue acquires with a presentation time:
 // first in, first out, the front picture retired while the next one is due, then taken if due itself. Times are those
 // of the client's steady_clock, display times converted from XrTime.
 
-constexpr int64_t kLatchLeadNs = 4000000;
 static long jniAttaches = 0, jniDetaches = 0;
 static XrSwapchain const kSurfaceSwapchain = (XrSwapchain)0x5f;
 static ANativeWindow* const kSurfaceWindow = (ANativeWindow*)0x5e;
@@ -605,11 +605,11 @@ static double Dot(const XrQuaternionf& a, const XrQuaternionf& b)
 // The compositions due by nowNs; surface.mutex held.
 static void SurfaceCompose(int64_t nowNs)
 {
-    while (!surface.compositions.empty() && surface.compositions.front().displayNs - kLatchLeadNs <= nowNs)
+    while (!surface.compositions.empty() && surface.compositions.front().displayNs - options.latch_lead_us * 1000 <= nowNs)
     {
         const SurfaceComposition composition = surface.compositions.front();
         surface.compositions.pop_front();
-        const int64_t latchNs = composition.displayNs - kLatchLeadNs;
+        const int64_t latchNs = composition.displayNs - options.latch_lead_us * 1000;
         size_t size = 0;
         while (size < surface.queue.size() && surface.queue[size].queuedNs <= latchNs) ++size;
         const auto due = [&](size_t i) { return surface.queue[i].timestampNs <= composition.displayNs; };
@@ -2262,7 +2262,7 @@ int main(int count, char** arguments)
         OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
-        OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us),
+        OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
         OPTION(meta_metrics)};
     for (int i = 2; i < count; ++i)
     {

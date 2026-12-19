@@ -649,7 +649,7 @@ private:
     void LabDropSurfaceSwapchain();
     void LabDestroySurfaceSwapchain();
     void LabSurfaceRefused(XrResult endResult);
-    void LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs);
+    void LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs, int64_t displayPeriodNs);
     bool labSurfaceLatencySaid_ = false;
     void LabAwaitSurface(protocol::VideoCodec videoCodec);
     void LabSurfaceForNewSize(uint32_t width, uint32_t height);
@@ -697,6 +697,14 @@ private:
     // FrameTimings that wait for their pictures' decoder output, oldest first: a picture submitted ahead of its release
     // has none yet. One goes to the Mac per refresh.
     std::deque<LabSurfaceTiming> labSurfaceTimings_;
+    // Pictures submitted ahead of their release, oldest first: their latency samples wait for the release.
+    struct LabSurfaceAhead
+    {
+        int64_t ptsUs = 0;
+        int64_t displayNs = 0; // steady_clock, of their first refresh
+        int64_t displayPeriodNs = 0;
+    };
+    std::deque<LabSurfaceAhead> labSurfaceAhead_;
 
     // Lab option "metrics": XR_META_performance_metrics counters with every stats line.
     void LabStartMetrics();

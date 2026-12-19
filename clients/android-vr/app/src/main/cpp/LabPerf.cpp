@@ -44,6 +44,17 @@ bool TakeWord(const std::string& word, PerfOptions* options)
         (word[0] == 'c' ? options->cpuLevel : options->gpuLevel) = level;
         return level >= 0;
     }
+    if (word.rfind("lead=", 0) == 0)
+    {
+        const std::string ms = word.substr(5);
+        if (ms.empty() || ms.size() > 2 || ms.find_first_not_of("0123456789") != std::string::npos ||
+            std::stoi(ms) > 20)
+        {
+            return false;
+        }
+        options->latchLeadMs = std::stoi(ms);
+        return true;
+    }
     if (word == "p1" || word == "p1boost")
     {
         options->cpuLevel = options->gpuLevel = word == "p1" ? 50 : 75;
@@ -96,6 +107,7 @@ std::string PerfOptions::Describe() const
     if (thread) add("thread");
     if (surface) add("surface");
     if (metrics) add("metrics");
+    if (latchLeadMs >= 0) add("lead=" + std::to_string(latchLeadMs));
     return text.empty() ? "none" : text;
 }
 

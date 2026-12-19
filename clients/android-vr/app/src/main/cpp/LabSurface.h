@@ -22,8 +22,8 @@
 //   Expect       which picture the compositor will take for a refresh: the newest one that will be in the queue by then
 //                and is due (released, or announced by its render pose and expected after the usual delay)
 //   Check        afterwards, which picture it took by the same model; counts whether the submitted pose was its pose
-// The model: the compositor takes a picture kSurfaceLatchLeadNs before the display time (an estimate: the Quest's
-// timewarp takes 2.7 ms, persist.oculus.timewarpRenderTime), only for refreshes whose layers the app submitted, and
+// The model: the compositor takes a picture the latch lead before the display time (kSurfaceLatchLeadNs, or the lab
+// option lead=<ms>; an estimate: the Quest's timewarp takes 2.7 ms, persist.oculus.timewarpRenderTime), only for refreshes whose layers the app submitted, and
 // retires every older picture that was due then. The counts of Check are this model's, not the compositor's: a real
 // latch at another time is not seen in them. What the compositor really did comes from MediaCodec's frame-rendered
 // callback where the system has it (Android 13): Rendered, surface_rendered in the report.
@@ -45,7 +45,7 @@ struct ANativeWindow;
 namespace lab
 {
 
-constexpr int64_t kSurfaceLatchLeadNs = 4'000'000;
+constexpr int64_t kSurfaceLatchLeadNs = 4'000'000; // the latch lead without the lab option lead=<ms>
 constexpr size_t kSurfaceMaxQueued = 2;
 // A picture is due this much before the display time it was drawn for: the compositor's idea of a refresh's display
 // time may differ a little from the app's predicted one, and a timestamp a few nanoseconds late would miss the refresh.
@@ -95,7 +95,9 @@ class SurfaceLatch
 {
 public:
     // A new surface. xrMinusSteadyNs converts lab ids (XrTime) to steady_clock; without clockKnown no id is used.
-    void Start(int64_t xrMinusSteadyNs, bool clockKnown);
+    // latchLeadNs: the model's latch, this long before the display time.
+    void Start(int64_t xrMinusSteadyNs, bool clockKnown, int64_t latchLeadNs = kSurfaceLatchLeadNs);
+    int64_t LatchLeadNs() const;
     void Stop();
     bool IsOn() const;
 
@@ -182,6 +184,7 @@ private:
     void CountLocked(uint32_t SurfaceCounts::*field);
 
     mutable std::mutex mutex_;
+    int64_t latchLeadNs_ = kSurfaceLatchLeadNs;
     std::condition_variable windowChanged_;
     ANativeWindow* window_ = nullptr;
     int32_t windowWidth_ = 0, windowHeight_ = 0;

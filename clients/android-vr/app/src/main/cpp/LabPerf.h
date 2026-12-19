@@ -14,6 +14,7 @@
 //   surface                  the decoder writes into a surface swapchain that the compositor reads at composition
 //                            (LabSurface.h); refused without its extensions
 //   metrics                  XR_META_performance_metrics: the runtime's counters with every stats line
+//   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   p1 = cpu=high gpu=high   p1boost = cpu=boost gpu=boost   p2 = fence cache   p3 = thread
 // A word that is not in this list refuses the whole file: then nothing is changed.
 
@@ -37,6 +38,7 @@ struct PerfOptions
     bool thread = false;
     bool surface = false;
     bool metrics = false;
+    int latchLeadMs = -1; // lead=<ms>; -1: not set
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }
     // "cpu=high gpu=high fence cache", or "none".

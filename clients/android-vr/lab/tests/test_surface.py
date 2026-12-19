@@ -163,7 +163,26 @@ class Surface(ClientTest):
         # With the right lead the picture comes only some 2 ms before the latch, so a refresh of a busy Mac may miss
         # it: 0 in most runs, 3 in one of six, 23 once during lab/test.sh, always somewhere in the middle of the run.
         # The start, where a regression showed before, is held to none by the 17 ms test.
-        self.assertLess(s["mismatch"], 50)
+        self.assertLessEqual(s["mismatch"], 30)
+        # Pictures submitted ahead of their release have their latency too, once they are out.
+        reports = numbers(re.search(r"^FAKE latency reports: (.*)$", out.log, re.M)[1])
+        self.assertGreaterEqual(reports["with_total"], 5)
+
+    def test_the_latch_lead_is_a_lab_option(self):
+        """lead=<ms>: the model's latch that long before the display time. Against a compositor that latches 10 ms before
+        it, a picture 19 ms late comes after that latch, before the one 4 ms before it: lead=10 expects it a refresh
+        later, as the compositor shows it; with 4 ms nearly every refresh is a mismatch (596 of 597 in a run)."""
+        out = self.run_with("surface lead=10", late_output_us=19000, latch_lead_us=10000, **REAL)
+        self.assertIn("LAB perf options: surface lead=10", out.log)
+        self.assertIn("latch lead 10000 us", out.log)
+        self.assertIn("compositor and total to the model's latch (display time - 10000 us)", out.log)
+        self.assertClean(out)
+        s, c = self.assertAgrees(out)
+        self.assertGreater(s["match"], 540)
+        self.assertLessEqual(s["mismatch"], 30)
+        out = self.run_with("surface", late_output_us=19000, latch_lead_us=10000, **REAL)
+        self.assertIn("latch lead 4000 us", out.log)
+        self.assertGreater(fake_surface(out)["mismatch"], 300)
 
     def test_a_picture_too_late_for_its_refresh_is_counted_as_a_mismatch(self):
         """The Mac's sample is for the display time of the refresh the client is about to submit: the picture comes

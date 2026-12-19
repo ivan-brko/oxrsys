@@ -2721,6 +2721,7 @@ void XrApp::ResetConnection(const char* reason)
     // Nothing of this connection stays on the surface: the shell shows until the next picture.
     lab::Surface().Forget();
     labSurfaceTimings_.clear();
+    labSurfaceAhead_.clear();
 #endif
 
     transportMode_ = TransportMode::WifiUdp;
@@ -7773,9 +7774,11 @@ bool XrApp::LabStartSurface()
     }
     labSurfaceXrMinusSteadyNs_ = xrTime - steadyNs;
     labSurfaceKind_ = LabSurfaceKind::Projection;
-    lab::Surface().Start(labSurfaceXrMinusSteadyNs_, true);
-    LOGI("LAB surface: on; XrTime minus steady_clock %lld ns; the surface comes with the decoder's size",
-         static_cast<long long>(labSurfaceXrMinusSteadyNs_));
+    const int64_t leadNs = lab::Perf().latchLeadMs >= 0 ? lab::Perf().latchLeadMs * 1000000LL : lab::kSurfaceLatchLeadNs;
+    lab::Surface().Start(labSurfaceXrMinusSteadyNs_, true, leadNs);
+    LOGI("LAB surface: on; XrTime minus steady_clock %lld ns; latch lead %lld us; the surface comes with the decoder's "
+         "size",
+         static_cast<long long>(labSurfaceXrMinusSteadyNs_), static_cast<long long>(leadNs / 1000));
     return true;
 }
 
@@ -7849,20 +7852,25 @@ void XrApp::LabSurfaceForNewSize(uint32_t width, uint32_t height)
 }
 
 // The Mac's latency report (one a second, the "client latency" lines of its log, which the bench counts as pictures
-// the headset showed) for a picture of the surface in its first refresh, when it was in the surface by then. Its
-// receive, decoder submit and decoder output are measured; the compositor's side is the model's: the latch kSurface-
-// LatchLeadNs before the display time, as no measured time is there for the picture when the frame goes. The log says
-// so once.
-void XrApp::LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs)
+// the headset showed) for each picture of the surface: at its first refresh when it was in the surface by then, else
+// when it is out. Its receive, decoder submit and decoder output are measured; the compositor's side is the model's:
+// the latch, the latch lead before the display time of its first refresh, or of the first refresh after its release
+// (one display period apart), as no measured time is there for the picture when the frame goes. The log says so once.
+void XrApp::LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs, int64_t displayPeriodNs)
 {
+    const int64_t leadNs = lab::Surface().LatchLeadNs();
     if (!labSurfaceLatencySaid_)
     {
         labSurfaceLatencySaid_ = true;
         LOGI("LAB surface: latency reports to the Mac: compositor and total to the model's latch (display time - %lld "
              "us), not a measured one",
-             static_cast<long long>(lab::kSurfaceLatchLeadNs / 1000));
+             static_cast<long long>(leadNs / 1000));
     }
-    const int64_t latchNs = displayNs - lab::kSurfaceLatchLeadNs;
+    int64_t latchNs = displayNs - leadNs;
+    if (picture.release_ns > latchNs && displayPeriodNs > 0)
+    {
+        latchNs += (picture.release_ns - latchNs + displayPeriodNs - 1) / displayPeriodNs * displayPeriodNs;
+    }
     if (picture.receive_ns > 0 && picture.submit_ns >= picture.receive_ns)
     {
         latencySamples_.receiveToSubmitMs.push_back(static_cast<double>(picture.submit_ns - picture.receive_ns) / 1e6);
@@ -7950,6 +7958,7 @@ bool XrApp::LabMakeSurfaceSwapchain(int32_t width, int32_t height)
     labSurfaceChoice_ = {};
     labSurfaceSeenReleaseNs_ = 0;
     labSurfaceTimings_.clear();
+    labSurfaceAhead_.clear();
     lab::Surface().OfferWindow(labSurfaceWindow_, width, height);
     LOGI("LAB surface swapchain: %dx%d, synchronous, timestamps", width, height);
     return true;
@@ -7969,6 +7978,7 @@ void XrApp::LabDropSurfaceSwapchain()
     labSurfaceChoice_ = {};
     labSurfaceSeenReleaseNs_ = 0;
     labSurfaceTimings_.clear();
+    labSurfaceAhead_.clear();
     LOGI("LAB surface swapchain destroyed");
 }
 
@@ -8097,7 +8107,17 @@ bool XrApp::LabSurfaceFrame(XrTime displayTime)
         labSurfaceNewPicture_ = true;
         if (choice.released)
         {
-            LabSurfaceLatency(choice.picture, LabSurfaceSteadyNs(displayTime));
+            LabSurfaceLatency(choice.picture, LabSurfaceSteadyNs(displayTime), predictedDisplayPeriodNs_);
+        }
+        else
+        {
+            // Submitted ahead of its release: its latency once it is out.
+            labSurfaceAhead_.push_back({choice.picture.pts_us, LabSurfaceSteadyNs(displayTime),
+                                        predictedDisplayPeriodNs_});
+            while (labSurfaceAhead_.size() > 8)
+            {
+                labSurfaceAhead_.pop_front(); // its picture never came
+            }
         }
         presentedVideoFrame_.renderPose = pose;
         presentedVideoFrame_.hasRenderPose = choice.has_pose;
@@ -8118,6 +8138,30 @@ bool XrApp::LabSurfaceFrame(XrTime displayTime)
     else
     {
         presentedVideoFrame_.consecutiveReuses++;
+    }
+    lab::SurfacePicture out;
+    while (!labSurfaceAhead_.empty())
+    {
+        const LabSurfaceAhead ahead = labSurfaceAhead_.front();
+        if (!lab::Surface().Find(ahead.ptsUs, &out))
+        {
+            // Not out yet; or never, if a later one is: the decoder's output thread dropped it.
+            lab::SurfacePicture later;
+            const bool laterOut = std::any_of(labSurfaceAhead_.begin() + 1, labSurfaceAhead_.end(),
+                                              [&](const LabSurfaceAhead& a) { return lab::Surface().Find(a.ptsUs, &later); });
+            if (!laterOut)
+            {
+                break;
+            }
+            labSurfaceAhead_.pop_front();
+            continue;
+        }
+        labSurfaceAhead_.pop_front();
+        LabSurfaceLatency(out, ahead.displayNs, ahead.displayPeriodNs);
+        if (presentedVideoFrame_.valid && presentedVideoFrame_.presentationTimeUs == ahead.ptsUs)
+        {
+            presentedVideoFrame_.localReceiveTimeNs = out.receive_ns;
+        }
     }
     if (presentedVideoFrame_.localReceiveTimeNs > 0 && nowNs >= presentedVideoFrame_.localReceiveTimeNs)
     {

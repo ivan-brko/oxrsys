@@ -535,6 +535,14 @@ static void TestPerf()
     CHECK(Described("surface") == "surface");
     CHECK(Described("metrics p1 surface") == "cpu=high gpu=high surface metrics");
     CHECK(Described("Surface") == "refused: unknown word 'Surface'");
+    CHECK(Described("lead=10 surface") == "surface lead=10");
+    CHECK(Described("lead=0") == "lead=0");
+    CHECK(Described("lead=20") == "lead=20");
+    CHECK(Described("lead=21") == "refused: unknown word 'lead=21'");
+    CHECK(Described("lead=") == "refused: unknown word 'lead='");
+    CHECK(Described("lead=-1") == "refused: unknown word 'lead=-1'");
+    CHECK(Described("lead=100") == "refused: unknown word 'lead=100'");
+    CHECK(Described("lead=8ms") == "refused: unknown word 'lead=8ms'");
 
     PerfOptions options;
     options.cache = true;
@@ -615,6 +623,30 @@ static void TestSurface()
     CHECK(!latch.IsOn());
     latch.Start(kXrMinusSteady, true);
     CHECK(latch.IsOn());
+    CHECK(latch.LatchLeadNs() == kSurfaceLatchLeadNs);
+
+    // Another latch lead (lab option lead=<ms>): composed that long before the display time, and only what was
+    // released by then is in the queue.
+    {
+        SurfaceLatch led;
+        led.Start(kXrMinusSteady, true, 10 * kMs);
+        CHECK(led.LatchLeadNs() == 10 * kMs);
+        Announce(led, 20, 30 * kMs, 1 * kMs);
+        CHECK(Release(led, 20, 11 * kMs));
+        SurfaceChoice early = led.Expect(40 * kMs, 14 * kMs);
+        CHECK(early.found && early.picture.pts_us == 20);
+        led.Submitted(40 * kMs, 20);
+        led.Check(30 * kMs - 1);
+        CHECK(led.Totals().match == 0); // not composed yet
+        // 21 is due at 40 ms. Its release call starts at 29 ms, before the latch at 30 ms, and ends at 31 ms, after
+        // it: the composition, which comes after the call, shows 20 (with 4 ms it would take 21).
+        Announce(led, 21, 40 * kMs, 20 * kMs);
+        int64_t timestampNs = 0;
+        CHECK(led.PlanRelease(21, 29 * kMs, &timestampNs) && timestampNs == 36 * kMs);
+        led.Released({21, timestampNs, 31 * kMs, 28 * kMs}, 2 * kMs);
+        led.Check(31 * kMs);
+        CHECK(led.Totals().match == 1 && led.Totals().mismatch == 0);
+    }
 
     // Timestamps: a little before the display time the picture was drawn for; never far after its release; without an
     // id the release itself.
