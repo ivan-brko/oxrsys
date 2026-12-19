@@ -90,6 +90,11 @@ bool HasMoved(const Pose& from, const Pose& to)
     return ChangeOf(from, to).IsMoreThan(kMovedMetres, kMovedDegrees);
 }
 
+bool HasMoved(const Pose& from, const Pose& to, bool usePosition)
+{
+    return usePosition ? HasMoved(from, to) : !(ChangeOf(from, to).degrees <= kMovedDegrees);
+}
+
 // --- JumpDetector ---------------------------------------------------------------------------------------------------
 
 bool JumpDetector::OnTracked(int64_t displayNs, const Pose& head, Pose* from, Pose* to)
@@ -141,28 +146,37 @@ bool JumpDetector::OnTracked(int64_t displayNs, const Pose& head, Pose* from, Po
 
 void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
-    const uint32_t needed = mustLieStill_ ? kFullyTracked : kValid;
+    const uint32_t needed = allow3dof_ ? kOrientationTracked : mustLieStill_ ? kFullyTracked : kValid;
+    const bool positionTracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
     if (retakeSteadyHead_ && (viewStateFlags & needed) == needed)
     {
         retakeSteadyHead_ = false;
         steadyHead_ = realHead;
+        steadyPositionKnown_ = positionTracked;
+    }
+    if (!steadyPositionKnown_ && positionTracked)
+    {
+        steadyHead_.p = realHead.p; // taken in 3DOF: its position did not count
+        steadyPositionKnown_ = true;
     }
     if ((viewStateFlags & needed) != needed)
     {
         steady_ = false;
     }
-    else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead)))
+    else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead, steadyPositionKnown_ && positionTracked)))
     {
         if (steady_)
         {
             ++movements_;
             lastMovement_ = ChangeOf(steadyHead_, realHead);
+            lastMovement_.metres = steadyPositionKnown_ && positionTracked ? lastMovement_.metres : 0.0;
         }
         steady_ = true;
         steadySinceNs_ = displayNs;
         if (!wasSteady_)
         {
             steadyHead_ = realHead;
+            steadyPositionKnown_ = positionTracked;
         }
     }
     if (connectionLost_)
@@ -175,6 +189,7 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
     {
         wasSteady_ = true;
         steadyHead_ = realHead; // from now on movement counts from here
+        steadyPositionKnown_ = positionTracked;
     }
     if (pathStartNs_ == 0 && pictureShown_ && steadyNow && displayNs - connectedSinceNs_ >= kSteadyNs)
     {
@@ -362,7 +377,15 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
 {
 #if OXRSYS_LAB_MOTION
     ApplySpaceChange(displayNs);
-    const bool tracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
+    positionTracked_ = (viewStateFlags & kFullyTracked) == kFullyTracked;
+    // With allow3dof a tracked orientation is enough; the position then counts only while it is tracked.
+    const bool tracked =
+        positionTracked_ || (allow3dof_ && (viewStateFlags & kOrientationTracked) == kOrientationTracked);
+    if (allow3dof_ && tracked && threeDof_ == positionTracked_)
+    {
+        threeDof_ = !positionTracked_;
+        LOGI("LAB tracking %s: view_state_flags %u", threeDof_ ? "3DOF" : "6DOF", static_cast<unsigned>(viewStateFlags));
+    }
     const bool moving = startClock_.PathStartNs() != 0;
     const int movementsBefore = startClock_.Movements();
 #endif
@@ -384,8 +407,9 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
         CheckMovementBeforeArmed(movementsBefore, tracked, realHead);
         stopOnMovement_ = startClock_.WasSteady();
         startHead_ = realHead;
+        startPositionKnown_ = positionTracked_;
     }
-    else if (pathOn_ && tracked && HasMoved(startHead_, realHead))
+    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, startPositionKnown_ && positionTracked_))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
         CheckLastingMovement(displayNs, realHead);
@@ -420,8 +444,11 @@ void Run::CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose
     {
         firstHeadKnown_ = true;
         firstHead_ = realHead;
+        firstPositionKnown_ = positionTracked_;
     }
-    const Change sinceFirst = ChangeOf(firstHead_, realHead);
+    TakePositionsIfKnown(realHead);
+    Change sinceFirst = ChangeOf(firstHead_, realHead);
+    sinceFirst.metres = firstPositionKnown_ && positionTracked_ ? sinceFirst.metres : 0.0; // 3DOF: turns only
     const Change& last = startClock_.LastMovement();
     if (startClock_.Movements() != movementsBefore)
     {
@@ -455,8 +482,15 @@ void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHea
     {
         retakeStartHead_ = false;
         startHead_ = realHead;
+        startPositionKnown_ = positionTracked_;
         movedSinceNs_ = 0;
         LOGI("LAB movement stop armed again at the first fully tracked pose in the new reference space");
+    }
+    TakePositionsIfKnown(realHead);
+    if (!positionTracked_)
+    {
+        jumps_.Break(); // corrections are of the position
+        return;
     }
     Pose from, to;
     if (!jumps_.OnTracked(displayNs, realHead, &from, &to))
@@ -481,9 +515,29 @@ void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHea
     }
 }
 
+void Run::TakePositionsIfKnown(const Pose& realHead)
+{
+    if (!positionTracked_)
+    {
+        return;
+    }
+    if (firstHeadKnown_ && !firstPositionKnown_)
+    {
+        firstHead_.p = realHead.p;
+        firstPositionKnown_ = true;
+    }
+    if (stopOnMovement_ && !startPositionKnown_)
+    {
+        startHead_.p = realHead.p;
+        startPositionKnown_ = true;
+        LOGI("LAB movement stop: position taken from the first refresh with a tracked position");
+    }
+}
+
 void Run::CheckLastingMovement(int64_t displayNs, const Pose& realHead)
 {
-    const Change change = ChangeOf(startHead_, realHead);
+    Change change = ChangeOf(startHead_, realHead);
+    change.metres = startPositionKnown_ && positionTracked_ ? change.metres : 0.0; // 3DOF: turns only
     if (movedSinceNs_ == 0)
     {
         movedSinceNs_ = displayNs;

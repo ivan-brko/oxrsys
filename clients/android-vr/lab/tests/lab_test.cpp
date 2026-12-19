@@ -519,6 +519,32 @@ static void TestStartClock()
     CHECK(run(0, 100000, 0, 0) == std::pair<int64_t, int64_t>(0, 0));
 }
 
+// Lab word allow3dof: orientation valid and tracked is enough, and the position counts only while it is tracked.
+static void TestAllow3dof()
+{
+    CHECK(!HasMoved(At(0, 0), At(0.5, 9.9), false) && HasMoved(At(0, 0), At(0, 10.1), false));
+    CHECK(HasMoved(At(0, 0), At(0.06, 0), true) && HasMoved(At(0, 0), At(std::nan(""), std::nan("")), false));
+    const auto start = [](bool allow3dof, uint32_t flags, double wander, double turnAt) {
+        StartClock clock;
+        clock.SetMustLieStill(true);
+        clock.SetAllow3dof(allow3dof);
+        for (int64_t n = 1; n < 3000; ++n)
+        {
+            // In 3DOF the runtime's position wanders off; then from refresh 2000 it is tracked again.
+            const bool tracked = n >= 2000;
+            clock.OnRefresh(n * kFrame, tracked ? 15 : flags, At(tracked ? 0.3 : wander * n, n >= turnAt ? 12 : 0));
+            clock.OnPictureShown();
+        }
+        return clock.PathStartNs() / kFrame;
+    };
+    const int64_t ten = (10000000000 + kFrame - 1) / kFrame;
+    CHECK(start(false, 5, 0, 1e9) == 2000 + ten);         // without the word 3DOF is not steady
+    CHECK(start(true, 5, 0.0001, 1e9) == 1 + ten);        // with it the wandering position does not count
+    CHECK(start(true, 7, 0.0001, 1e9) == 1 + ten);
+    CHECK(start(true, 1, 0, 1e9) == 2000 + ten);          // the orientation is not tracked
+    CHECK(start(true, 5, 0, 500) == 500 + ten);           // a turn counts
+}
+
 // --- The injector with a path that stands still somewhere else ------------------------------------------------------
 
 static Pose Turned(double yawDegrees, double pitchDegrees, const Vec3& p)
@@ -593,6 +619,7 @@ static void TestPerf()
     CHECK(Described("p1boost") == "cpu=boost gpu=boost");
     CHECK(Described("p2") == "fence cache");
     CHECK(Described("p3") == "thread");
+    CHECK(Described("lead=8 allow3dof metrics surface") == "surface metrics allow3dof lead=8");
     CHECK(Described("p1,p2 p3\n") == "cpu=high gpu=high fence cache thread");
     CHECK(Described("cpu=save gpu=low") == "cpu=save gpu=low");
     CHECK(Described("p1 cpu=boost") == "cpu=boost gpu=high"); // the later word counts
@@ -892,6 +919,7 @@ int main()
     TestMoved();
     TestJumpDetector();
     TestStartClock();
+    TestAllow3dof();
     TestConstantPath();
     TestPerf();
     TestSurface();

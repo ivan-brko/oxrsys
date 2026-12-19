@@ -444,6 +444,72 @@ class Motion(ClientTest):
                 stop = self.stop_refresh(out, "HeadsetMoved")
                 self.assertLessEqual((stop - at - 100) * PERIOD, 450e6)
 
+    # --- Lab word allow3dof: a Quest after a sleep tracks only the orientation (view state flags 5) ------------------
+    def three_dof(self, refreshes, word=True, **options):
+        prepare = (lambda files: (files / "lab-perf.txt").write_text("allow3dof")) if word else None
+        return self.client(motion_order(), prepare, refreshes=refreshes, three_dof_at=1, **options)
+
+    def test_path_in_3dof(self):
+        # The position the runtime gives wanders off by 15 cm; it does not count, nor does it start the 10 s again.
+        out = self.three_dof(PATH_START + 1500)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(len(out.ends), PATH_START + 1500)
+        self.assertEqual(self.path_start(out), PATH_START)
+        self.assertIn("LAB perf options: allow3dof", out.log)
+        self.assertEqual(re.findall(r"LAB tracking \w+: view_state_flags \d+", out.log),
+                         ["LAB tracking 3DOF: view_state_flags 5"])
+        self.assertNotIn("LAB headset moved", out.log)
+        self.assertEqual({s["view_state_flags"] for s in out.records["samples"][5:]}, {5})
+
+    def test_3dof_without_the_word(self):
+        # As before: no steady tracking, no path, and nothing logged about 3DOF.
+        out = self.three_dof(PATH_START + 600, word=False)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertNotIn("PathStart", [e[0] for e in out.events])
+        self.assertNotIn("LAB tracking 3DOF", out.log)
+
+    def test_turned_in_3dof_stops(self):
+        # 30 degrees within 300 ms, no position: the rotation alone stops the run, as quickly as with 6DOF.
+        at = PATH_START + 300
+        for options, within_ms in (({"pickup_mm": 0}, 450), ({"pickup_mm": 0, "pickup_deg": 6}, None),
+                                   ({"pickup_mm": 0, "drop_at": 500, "pickup_at": PATH_START + 100}, 450)):
+            with self.subTest(options):
+                out = self.three_dof(at + 1200, **{"pickup_at": at, **options})
+                start = options.get("pickup_at", at)
+                if within_ms is None:  # under 10 degrees, also with the wobble of the hands: allowed
+                    self.assertEqual(self.exit_reason(out), "SessionStopped")
+                    continue
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                self.assertGreaterEqual(stop - start, self.LASTING)
+                self.assertLessEqual((stop - start) * PERIOD, within_ms * 1e6)
+        # Before the stop is armed the 30 degrees of the first tracked pose count too.
+        out = self.three_dof(PATH_START + 600, pickup_at=300, pickup_mm=0, pickup_deg=40)
+        self.stop_refresh(out, "HeadsetMoved")
+        self.assertRegex(out.log, r"LAB headset moved, (change since the first tracked pose|third movement before the "
+                                  r"stop was armed): 0.0 cm")
+        self.assertNotIn("PathStart", [e[0] for e in out.events])
+
+    def test_3dof_then_6dof(self):
+        # Back to 6DOF 200 refreshes after PathStart, 15 cm from where 3DOF had it: the position counts from there.
+        at = PATH_START + 200
+        out = self.three_dof(at + 1200, three_dof_for=at - 1)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(re.findall(r"LAB tracking \w+: view_state_flags \d+", out.log),
+                         ["LAB tracking 3DOF: view_state_flags 5", "LAB tracking 6DOF: view_state_flags 15"])
+        self.assertIn("LAB movement stop: position taken from the first refresh with a tracked position", out.log)
+        # And then a lift of 10 cm without a turn stops it.
+        out = self.three_dof(at + 1200, three_dof_for=at - 1, pickup_at=at + 300, pickup_deg=0)
+        stop = self.stop_refresh(out, "HeadsetMoved")
+        self.assertLessEqual((stop - at - 300) * PERIOD, 500e6)
+
+    def test_orientation_lost_in_3dof(self):
+        # Without a tracked orientation (flags 1) for 0.5 s after PathStart: TrackingLost; shorter is allowed.
+        at = PATH_START + 300
+        out = self.three_dof(at + 600, orientation_lost_at=at, orientation_lost_for=100)
+        self.assertEqual(self.stop_refresh(out, "TrackingLost"), at + 46)
+        out = self.three_dof(at + 600, orientation_lost_at=at, orientation_lost_for=40)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+
 
 class Reference(unittest.TestCase):
     """The separate code itself, against the fixed numbers of the contracts."""
