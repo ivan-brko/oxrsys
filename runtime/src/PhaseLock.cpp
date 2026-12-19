@@ -158,8 +158,12 @@ void Controller::AlignExplained(int64_t frameNs, int64_t periodNs)
     // way while the lock went the short way (review of 0984fd7, F1: a real wake step of 0.75 P gave up, no_lock). So
     // after the explained move changed by more than leadChange, it is shifted by whole periods to match the grid's own
     // move since before the change: the adjusted offset (offset - explained) stays within half a period of where it was.
-    // A shift never leaves more than half a period + leadChange explained since the reference (a step near half a period
-    // may be followed either way), so a peer gains little by it, and the clamp around the anchor stays.
+    // A shift is taken when it leaves at most half a period + leadChange explained since the reference (a step near half
+    // a period may be followed either way), or (v3f) when the grid's own move since the reference matches the explained
+    // move after the shift to within alignMatch: the lock may go the other way round, farther than that (run bb30 of 18
+    // December at 120 Hz: the headset woke 2.5 ms earlier, the grid went 5.9 ms later, a shift of 5.9 ms was refused,
+    // and no_lock gave up at the end of the lead hold). Either way the clamp around the anchor stays, so a peer gains at
+    // most one period by the leads, and the budget holds.
     if (!leadKnown_ || anchorNs_ == 0)
     {
         return; // before the grid's first anchor (the start-up hold) there is nothing to align to
@@ -186,7 +190,11 @@ void Controller::AlignExplained(int64_t frameNs, int64_t periodNs)
     {
         const int64_t candidateNs = explainedNs_ + periods * periodNs;
         const int64_t limitNs = static_cast<int64_t>(settings_.leadDiscountPeriods * static_cast<double>(periodNs));
-        if (std::llabs(candidateNs - alignRefExplainedNs_) <= periodNs / 2 + settings_.leadChangeNs)
+        const bool near = std::llabs(candidateNs - alignRefExplainedNs_) <= periodNs / 2 + settings_.leadChangeNs;
+        // The grid's move less the explained move after the shift: the adjusted offset's move less the shift.
+        const bool matches =
+            std::llabs(adjustedNs - alignRefAdjustedNs_ - periods * periodNs) <= settings_.alignMatchNs;
+        if (near || matches)
         {
             const int64_t shiftNs =
                 std::clamp(candidateNs, explainedAnchorNs_ - limitNs, explainedAnchorNs_ + limitNs) - explainedNs_;

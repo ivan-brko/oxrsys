@@ -1923,3 +1923,42 @@ TEST_CASE("Phase lock follows the drift through a lock that keeps breaking", "[p
         CHECK(o.firstGiveUpSeconds < 60.0);
     }
 }
+
+// v3f: run bb30 of 18 December, at 316 s (120 Hz): the headset's lead grew by 2.5 ms (it wakes 2.5 ms earlier), and the
+// lock went the other way round, 5.9 ms later (pictures decoded just after the earlier wake were shown a refresh later,
+// and the reports in between said later). The explained move (-2.5 ms) is then a period off the grid's (+5.9 ms), but
+// the shift that aligns them was refused, as it explained more than half a period + leadChange (5.17 ms) since the
+// reference. The adjusted offset stayed a period off, and no_lock gave up when the lead hold ended. A shift is now
+// taken also when the grid's own move matches the explained move after it, to within alignMatchNs: here 5.9 ms = 5.9 ms.
+// The phase moves within 1 s, as there (6.3 ms in that second): slow enough for the lock to follow it the long way.
+TEST_CASE("Phase lock aligns the leads to a grid that went the other way round", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        const int64_t leadStepNs = periodNs * 3 / 10;   // the headset wakes this much earlier
+        const int64_t gridMoveNs = periodNs - leadStepNs; // and the phase moves the other way round, within 1 s
+        const auto phase = [=](double s) {
+            const double x = std::clamp((s - 30.0) / 1.0, 0.0, 1.0);
+            return 5'000'000 + static_cast<int64_t>(x * static_cast<double>(gridMoveNs));
+        };
+        const auto lead = [=](double s) { return s < 30.0 ? 18'400'000 : 18'400'000 + leadStepNs; };
+        Controller controller;
+        int64_t before = 0;
+        const StreamOutcome o =
+            RunStream(controller, periodNs, 60.0, phase, lead, [&](double s, const Controller& c) {
+                if (s < 29.9)
+                {
+                    before = c.OffsetNs() - c.ExplainedNs(); // the adjusted offset before the change
+                }
+            });
+        const int64_t after = controller.OffsetNs() - controller.ExplainedNs();
+        INFO("period " << periodNs << ": explained " << o.explainedMs << " ms, adjusted offset " << before / 1e6
+                       << " -> " << after / 1e6 << " ms, gave up " << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp)
+                       << ")");
+        CHECK(o.giveUps == 0);
+        CHECK(o.lastState == State::Locked);
+        // The leads explain the grid's move as it went: the adjusted offset is where it was.
+        CHECK(std::llabs(after - before) < 1'000'000);
+        CHECK(std::fabs(o.explainedMs * 1e6 - static_cast<double>(gridMoveNs)) < 1.5e6);
+    }
+}

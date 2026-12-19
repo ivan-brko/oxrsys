@@ -50,8 +50,10 @@
 // frame by frame modulo the period, so that a step of a whole period explains nothing). It is clamped to one period
 // around its value at the grid's first anchor (the end of the start-up hold; retries keep it), so a peer that lies about
 // it gains at most one period per grid: the bound is then the hold's bound + two periods + 200 ppm. After a change, the
-// explained move is shifted by whole periods to the grid's own move (see AlignExplained), and no_lock and slide judge
-// the smaller of the grid's plain and adjusted moves (the explained move runs a few frames ahead of the lock). A change
+// explained move is shifted by whole periods to the grid's own move (see AlignExplained: when that leaves at most half
+// a period + leadChange explained, or, v3f, when the grid's move matches the explained move to within alignMatch), and
+// no_lock and slide judge the smaller of the grid's plain and adjusted moves (the explained move runs a few frames ahead
+// of the lock). A change
 // of the lead by more than leadChange also starts a hold like the start-up hold (the budget stays checked in it, and its
 // end renews neither the anchor nor the no_lock reference), at most once per leadHoldGap. Reports without a lead
 // (version 1) explain nothing: the guard is the one above.
@@ -166,6 +168,9 @@ struct Settings
     int64_t alignLookbackNs = 1'000'000'000; // the reference for aligning it: the grid this long before the change
     int64_t alignTransientNs = 1'000'000'000; // after a lead change, no_lock and slide judge the smaller of the plain
                                               // and the adjusted move for this long (see Guard)
+    // A shift by whole periods is taken also when the grid's own move matches the explained move after it to within
+    // this much (v3f, see AlignExplained): the lock's lag behind a step and the median's noise are well under it.
+    int64_t alignMatchNs = 1'500'000;
 };
 
 struct Report
@@ -287,6 +292,7 @@ public:
         return {anchorNs_, anchorOffsetNs_, unlockedSinceValid_, unlockedSinceOffsetNs_};
     }
     int64_t OffsetNs() const { return offsetNs_; }
+    int64_t ExplainedNs() const { return explainedNs_; }
     uint32_t GiveUps() const { return giveUps_; }
     bool InHold() const { return holdActive_; }
     // No raise on trial or blocked, no "worse" timer running: true in GaveUp, so that a retry starts clean (tests).
