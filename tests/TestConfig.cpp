@@ -657,6 +657,34 @@ TEST_CASE("Config parser reads pacing_thread and falls back to default", "[confi
     }
 }
 
+TEST_CASE("Config parser reads phase_sync and clamps its target", "[config][pacing]")
+{
+    {
+        std::istringstream input("[streaming]\nbitrate_mbps = 50\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.phaseSync);
+        CHECK(values.phaseSyncTargetMs == 1.5f);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync = false\nphase_sync_target_ms = 2.25\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK_FALSE(values.phaseSync);
+        CHECK(values.phaseSyncTargetMs == 2.25f);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_ms = 40\n");
+        CHECK(ParseConfigToml(input).phaseSyncTargetMs == 5.0f);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_ms = -1\n");
+        CHECK(ParseConfigToml(input).phaseSyncTargetMs == 0.5f);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_ms = soon\n");
+        CHECK(ParseConfigToml(input).phaseSyncTargetMs == 1.5f);
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {

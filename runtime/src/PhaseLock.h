@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MPL-2.0
+// Phase lock of the Mac's frame grid to the headset's refresh (phase_sync).
+//
+// The headset reports, for every picture it shows for the first time, how long before the wake-up of its frame
+// (xrWaitFrame returning) the picture came out of the decoder: decodedBeforeWake, on the headset's clock. With the
+// picture's presentation time echoed back (the Mac's clock, set when the frame was submitted) the Mac knows which of its
+// frames the report is about, and how much it has moved its grid since then. Both are differences on one clock, so no
+// relation between the clocks is needed.
+//
+// Moving the Mac's grid later by d makes every later picture decode d later, so its decodedBeforeWake shrinks by d (modulo
+// one period). The controller holds the median of the recent reports, corrected for the moves made since each report's
+// frame, at a target of a little more than a millisecond: the picture is decoded just before the headset picks it up,
+// instead of waiting a random 0-11 ms.
+//
+// Rules: the grid moves by at most max_step per frame (about 0.9 % of a 90 Hz period), so the frame rate never deviates
+// by more than that, and only while the error is not yet corrected; locked, the average period equals the headset's.
+// Without fresh reports the grid is not moved at all: the pacing is the plain 90 Hz grid of before. Reports with
+// another display period than the Mac's are not used.
+//
+// Reports that do not follow the grid (a stuck stamp, a buggy or hostile peer, a pipeline not paced by the Mac's frame
+// start) would otherwise move it without end. So the lock gives up, holds the grid where it is (the plain grid from
+// then on) and logs why, when:
+//   no_lock  it moved more than 3/4 of a period since it was last locked for 2 s: reaching any phase needs at most half;
+//   slide    locked, it still moved more than 3 ms in 2 s or 5 ms in 10 s. Simulated real headsets (150 ppm, a long
+//            decoder tail, 20 % of the reports lost) moved at most 1.7 and 2.9 ms; a stuck stamp near the target 5.5 and 25;
+//   budget   the move since the anchor (the grid was seeded) would exceed one period + 200 ppm of the time since.
+// It tries again after 30 s, then after 60, 120, up to 300 s, and back to 30 s once it has been locked for 60 s.
+// The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
+// stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
+// (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
+// A new connection does not renew any of this (anchor, give-up and its wait, the no_lock reference): a peer that
+// reconnects gets no fresh budget. Only a grid seeded anew (by the Mac: start, other period, a hitch) moves the anchor.
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+
+namespace oxrsys::phase_lock
+{
+
+struct Settings
+{
+    int64_t targetNs = 1'500'000;    // wanted decodedBeforeWake (median)
+    int64_t minTargetNs = 1'000'000; // the target is raised when pictures miss their refresh, lowered when they stop
+    int64_t maxTargetNs = 5'000'000; // as far as phase_sync_target_ms goes: a picture that is usable only some time
+                                     // after its output stamp needs that much more
+
+    int64_t targetStepNs = 250'000;
+    double gain = 0.1;               // share of the estimated error corrected in one frame
+    int64_t maxStepNs = 100'000;     // per frame
+    size_t window = 31;              // reports in the median
+    size_t minReports = 8;           // before the first move
+    int64_t staleNs = 500'000'000;   // no move when the newest report is older
+    int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
+    double periodTolerance = 0.005;  // relative difference of the display periods that is still accepted
+    int64_t lockedNs = 500'000;      // |median error| below this: locked
+    size_t repeatWindow = 360;       // reports over which misses are counted (4 s at 90 Hz: a raise is judged on as many)
+    double raiseRepeatShare = 0.04;  // more repeated refreshes than this, locked: target up by one step
+    double lowerRepeatShare = 0.01;  // fewer: target down by one step
+    uint32_t freezeRefreshes = 10;   // a longer gap is a freeze or a slow app, not a matter of phase
+    int64_t adaptEveryNs = 5'000'000'000;  // between lowerings
+    int64_t raiseEveryNs = 2'000'000'000;  // between raises: from 1 to 5 ms in about 30 s
+    // A raise must pay: the misses (a period each) must fall by at least the step it adds to every picture's wait, or
+    // it is undone and no raise is tried for raiseBlockNs. So a long decoder tail does not buy a few % of repeats with
+    // milliseconds of wait, while a picture usable only some time after its stamp (all of them missing) does climb.
+    int64_t raiseBlockNs = 60'000'000'000;
+    // Locked, a picture waits about the target and a miss costs a period; unlocked, half a period and the misses of the
+    // beat (about 3 %). Locked worse than that for worseAfterNs, once raising cannot help (at maxTargetNs, or raises
+    // blocked): give up (reason repeats).
+    double freeMissShare = 0.03;
+    double lagSkippedShare = 0.5; // more of the reports skipped a wake: raise by two steps at once, without a trial
+    int64_t worseAfterNs = 10'000'000'000;
+    // Giving up (see above).
+    double noLockPeriods = 0.75;             // moved this many periods since last locked
+    int64_t slideWindowNs = 10'000'000'000;  // locked this long, but moved more than slideLimitNs in that time
+    int64_t slideLimitNs = 5'000'000;
+    int64_t fastSlideWindowNs = 2'000'000'000; // the same over a shorter time
+    int64_t fastSlideLimitNs = 3'000'000;
+    double budgetPeriods = 1.0;              // |moves since the anchor| <= budgetPeriods x period + budgetPpm x elapsed
+    double budgetPpm = 200.0;
+    int64_t retryAfterNs = 30'000'000'000;   // first wait after giving up; doubles up to maxRetryAfterNs
+    int64_t maxRetryAfterNs = 300'000'000'000;
+    int64_t trustAfterNs = 60'000'000'000;   // locked this long: the wait is back to retryAfterNs
+};
+
+struct Report
+{
+    int64_t presentationTimeNs = 0;  // the Mac's clock: when the frame was submitted (echoed by the headset)
+    int64_t decodedBeforeWakeNs = 0; // the headset's clock
+    int64_t displayPeriodNs = 0;     // the headset's display period
+    uint32_t refreshes = 1;          // refreshes since the previous new picture, this one included: 2 = one repeat
+};
+
+enum class State
+{
+    NoData,         // never any usable report, or none for forgetNs
+    Holding,        // reports, but too few or too old: no move
+    Acquiring,      // moving towards the target
+    Locked,         // within lockedNs of the target
+    PeriodMismatch, // the newest reports have another display period than the Mac's grid
+    GaveUp,         // the reports did not follow the moves: the grid is held until the retry
+};
+
+enum class GiveUpReason
+{
+    None,
+    NoLock,
+    Slide,
+    Budget,
+    Repeats, // the misses cost more than the lock saves: worse than unlocked
+};
+
+const char* GiveUpReasonName(GiveUpReason reason);
+
+const char* StateName(State state);
+
+// What happened since the last TakeStats().
+struct Stats
+{
+    State state = State::NoData;
+    uint32_t reports = 0;          // received
+    uint32_t used = 0;             // matched to a frame of the grid
+    uint32_t unmatched = 0;        // frame too old or from before a grid reset
+    uint32_t periodMismatches = 0;
+    uint32_t invalid = 0;          // out of bounds
+    uint32_t frames = 0;
+    uint32_t lateReports = 0;      // decoded after the wake-up it was aimed at (shown one refresh later)
+    uint32_t refreshes = 0;        // refreshes that the used reports cover
+    uint32_t repeatedRefreshes = 0; // of these, the ones without a new picture
+    uint32_t skippedWakes = 0;     // reports decoded a whole period or more before their wake: the picture was not
+                                   // usable at the first wake after its stamp (it is usable only some time later)
+    bool errorKnown = false;
+    double errorMs = 0.0;          // last median error: positive = decoded earlier than the target
+    double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
+    double targetMs = 0.0;
+    double movedMs = 0.0;          // sum of the moves (positive = frames later)
+    double offsetMs = 0.0;         // all moves since the grid was seeded
+    uint32_t gaveUp = 0;           // times the lock gave up
+    GiveUpReason lastGiveUp = GiveUpReason::None; // the reason of the latest give-up, ever
+    int64_t retryAtNs = 0;         // GaveUp: frame time of the next try (the caller's clock)
+};
+
+// Wraps x into [-period/2, period/2).
+int64_t Wrap(int64_t x, int64_t period);
+
+class Controller
+{
+public:
+    explicit Controller(Settings settings = {});
+
+    // Any thread (the control receive thread). Invalid reports are counted and dropped.
+    void Push(const Report& report);
+
+    // Pacing thread, once per frame, right after the wait for the deadline: frameNs is the time of this frame (the Mac's
+    // steady clock), periodNs the grid's period. Returns the time to add to the next deadline, in [-maxStep, maxStep].
+    int64_t OnFrame(int64_t frameNs, int64_t periodNs);
+
+    // Pacing thread: the grid was seeded anew (first frame, another period, a hitch). What is known is about the old grid.
+    void ResetGrid();
+
+    // Any thread: a new connection. Its headset wakes at another phase, so the reports so far count no more. The grid,
+    // its moves, the budget's anchor and a give-up with its retry wait stay.
+    void ForgetReports() { forgetReports_.store(true, std::memory_order_release); }
+
+    // Pacing thread.
+    Stats TakeStats();
+    State CurrentState() const { return state_; }
+    int64_t TargetNs() const { return targetNs_; }
+    int64_t OffsetNs() const { return offsetNs_; }
+    uint32_t GiveUps() const { return giveUps_; }
+    // No raise on trial or blocked, no "worse" timer running: true in GaveUp, so that a retry starts clean (tests).
+    bool AdaptationIdle() const { return !raiseOnTrial_ && worseSinceNs_ == 0 && raiseBlockedUntilNs_ == 0; }
+
+private:
+    struct HistoryEntry
+    {
+        int64_t frameNs = 0;
+        int64_t offsetNs = 0; // sum of the moves before this frame
+    };
+    struct Phase
+    {
+        int64_t valueNs = 0;  // decodedBeforeWake + offset of its frame: decodedBeforeWake if the grid had never moved
+        int64_t arrivedNs = 0;
+    };
+
+    bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
+    void Use(const Report& report, int64_t nowNs, int64_t periodNs);
+    // Returns true when the lock gave up.
+    bool AdaptTarget(int64_t nowNs, int64_t periodNs);
+    // Returns true when the step must not be made (and the lock gave up).
+    bool Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked);
+    void GiveUp(GiveUpReason reason, int64_t frameNs);
+    void ResetGuard();
+
+    Settings settings_;
+
+    std::atomic<bool> forgetReports_{false};
+    std::mutex pendingMutex_;
+    std::vector<Report> pending_;     // guarded
+    uint32_t pendingInvalid_ = 0;     // guarded
+    std::vector<Report> draining_;    // pacing thread
+
+    // Pacing thread from here on.
+    static constexpr size_t kHistory = 2048; // 23 s at 90 Hz, 17 s at 120 Hz: more than the slide window
+    std::array<HistoryEntry, kHistory> history_ = {};
+    size_t historyCount_ = 0;
+    size_t historyNext_ = 0;
+    int64_t offsetNs_ = 0;
+
+    std::vector<Phase> phases_; // ring of settings_.window
+    size_t phaseNext_ = 0;
+    int64_t newestArrivalNs_ = 0;
+    std::vector<uint32_t> repeats_; // refreshes of each report, ring of settings_.repeatWindow (0: a freeze, not counted)
+    std::vector<uint8_t> skipped_;  // 1: that report skipped a wake (see Stats::skippedWakes)
+    size_t repeatNext_ = 0;
+    size_t repeatCount_ = 0;
+    int64_t lastAdaptNs_ = 0;
+    int64_t worseSinceNs_ = 0;       // 0: not worse than unlocked
+    bool raiseOnTrial_ = false;      // the last change was a raise, not judged yet
+    double shareBeforeRaise_ = 0.0;
+    int64_t raiseBlockedUntilNs_ = 0;
+    int64_t targetNs_ = 0;
+    int64_t lastMismatchNs_ = 0;
+    State state_ = State::NoData;
+    // Guard (pacing thread).
+    int64_t anchorNs_ = 0;           // 0: set at the next move
+    int64_t anchorOffsetNs_ = 0;
+    bool unlockedSinceValid_ = false;
+    int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
+    int64_t lockedSinceNs_ = 0;      // 0: not locked
+    int64_t gaveUpUntilNs_ = 0;      // 0: not given up
+    int64_t retryWaitNs_ = 0;
+    uint32_t giveUps_ = 0;
+    GiveUpReason lastGiveUp_ = GiveUpReason::None;
+    Stats stats_;
+    bool statsErrorSeen_ = false;
+};
+
+} // namespace oxrsys::phase_lock

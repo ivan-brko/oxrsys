@@ -245,6 +245,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestStreamingFrameQueue.cpp
     tests/TestPacingThreadPolicy.cpp
     tests/TestPacketPacer.cpp
+    tests/TestPhaseLock.cpp
     tests/TestPeerToPeerFraming.cpp
     tests/TestStreamingReconfigure.cpp
     tests/TestSnapshotLeasePool.cpp
@@ -273,6 +274,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/StreamingFrameQueue.cpp
     runtime/src/LabRecorder.cpp
     runtime/src/PacketPacer.cpp
+    runtime/src/PhaseLock.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
     runtime/src/VulkanDispatch.cpp
