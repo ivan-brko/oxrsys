@@ -102,7 +102,7 @@ struct MetalPremultiplyUniforms
 {
     vector_uint2 sourceOrigin;
     vector_uint2 size;
-    uint32_t linearSource;
+    uint32_t srgbTextures;
     uint32_t padding[3];
 };
 
@@ -111,7 +111,8 @@ struct MetalVideoCopyUniforms
     vector_uint2 destinationOrigin;
     vector_uint2 destinationSize;
     uint32_t sourceSrgb;
-    uint32_t padding[3];
+    uint32_t premultiplied;
+    uint32_t padding[2];
 };
 
 constexpr const char* kVideoCopyMetalSource = R"METAL(
@@ -123,7 +124,7 @@ struct VideoCopyUniforms
     uint2 destinationOrigin;
     uint2 destinationSize;
     uint sourceSrgb;
-    uint padding0;
+    uint premultiplied;
     uint padding1;
     uint padding2;
 };
@@ -187,6 +188,14 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
             color += row * wy[dy + 1];
         }
         color = clamp(color, float4(0.0), float4(1.0));
+        if (params.premultiplied != 0)
+        {
+            // Premultiplied colour never exceeds alpha in linear light, but the negative lobes of
+            // Catmull-Rom can push it above. The client takes max(alpha, colour), which would make a
+            // halo of it. An sRGB source reads linear here; a unorm one holds sRGB codes.
+            const float3 limit = params.sourceSrgb != 0 ? float3(color.a) : linear_to_srgb(float3(color.a));
+            color.rgb = min(color.rgb, limit);
+        }
     }
     if (params.sourceSrgb != 0)
     {
@@ -202,7 +211,7 @@ struct PremultiplyUniforms
 {
     uint2 sourceOrigin;
     uint2 size;
-    uint linearSource;
+    uint srgbTextures;
     uint padding0;
     uint padding1;
     uint padding2;
@@ -215,8 +224,9 @@ static float3 srgb_to_linear(float3 value)
 }
 
 // An eye of straight colour to premultiplied colour, which the Quest client expects of packed-alpha
-// video: colour goes to linear (read() of an sRGB texture already is; a unorm texel holds sRGB codes),
-// is multiplied by alpha and written back as sRGB codes into a BGRA8Unorm eye, alpha unchanged.
+// video: colour is multiplied by alpha in linear light, alpha unchanged. An sRGB source goes into an
+// sRGB eye: read() decodes and write() encodes, as in the copy without premultiplication. A unorm
+// texel holds sRGB codes, so it is decoded, multiplied and encoded again into a BGRA8Unorm eye.
 kernel void premultiply_kernel(texture2d<float, access::read> sourceTexture [[texture(0)]],
                                texture2d<float, access::write> outputTexture [[texture(1)]],
                                constant PremultiplyUniforms& params [[buffer(0)]],
@@ -227,11 +237,12 @@ kernel void premultiply_kernel(texture2d<float, access::read> sourceTexture [[te
         return;
     }
     float4 color = sourceTexture.read(params.sourceOrigin + gid);
-    if (params.linearSource == 0)
+    if (params.srgbTextures != 0)
     {
-        color.rgb = srgb_to_linear(color.rgb);
+        outputTexture.write(float4(color.rgb * color.a, color.a), gid);
+        return;
     }
-    outputTexture.write(float4(linear_to_srgb(color.rgb * color.a), color.a), gid);
+    outputTexture.write(float4(linear_to_srgb(srgb_to_linear(color.rgb) * color.a), color.a), gid);
 }
 
 struct AlphaPackUniforms
@@ -871,7 +882,7 @@ bool EncodePremultiply(id<MTLCommandBuffer> commandBuffer,
     MetalPremultiplyUniforms uniforms = {};
     uniforms.sourceOrigin = {rect.sourceX, rect.sourceY};
     uniforms.size = {rect.sourceWidth, rect.sourceHeight};
-    uniforms.linearSource = oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(source.pixelFormat)) ? 1u : 0u;
+    uniforms.srgbTextures = oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(source.pixelFormat)) ? 1u : 0u;
 
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     if (encoder == nil)
@@ -899,7 +910,8 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
                             id<MTLTexture> destination,
                             MTLOrigin destinationOrigin,
                             MTLSize destinationSize,
-                            bool sourceSrgb)
+                            bool sourceSrgb,
+                            bool premultiplied)
 {
     if (commandBuffer == nil || pipeline == nil || sampler == nil ||
         source == nil || destination == nil ||
@@ -922,6 +934,7 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
         static_cast<uint32_t>(destinationSize.height),
     };
     uniforms.sourceSrgb = sourceSrgb ? 1u : 0u;
+    uniforms.premultiplied = premultiplied ? 1u : 0u;
 
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     if (encoder == nil)
@@ -2381,9 +2394,16 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 src.sourceWidth == (uint32_t)tex.width &&
                 src.sourceHeight == (uint32_t)tex.height) return tex;
 
-            const MTLPixelFormat eyeFormat = premultiplyColor ? MTLPixelFormatBGRA8Unorm : tex.pixelFormat;
+            // A premultiplied eye is written by a compute kernel: BGRA8Unorm, or BGRA8Unorm_sRGB for an
+            // sRGB source so that overlays blend and later passes filter in linear light as without
+            // premultiplication. The cached eye may come from a frame without premultiplication, so
+            // it is reallocated when it cannot be written by a shader.
+            const MTLPixelFormat eyeFormat = !premultiplyColor ? tex.pixelFormat
+                : oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(tex.pixelFormat)) ? MTLPixelFormatBGRA8Unorm_sRGB
+                : MTLPixelFormatBGRA8Unorm;
             id<MTLTexture> eye = (__bridge id<MTLTexture>)*cachedTexture;
             if (eye == nil || eye.pixelFormat != eyeFormat ||
+                (premultiplyColor && !TextureAllowsUsage(eye, MTLTextureUsageShaderWrite)) ||
                 eye.width != (NSUInteger)src.sourceWidth ||
                 eye.height != (NSUInteger)src.sourceHeight)
             {
@@ -2609,13 +2629,15 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             MTLOriginMake(0, 0, 0),
             MTLSizeMake(stereo ? eyeWidth_ : width_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(leftTex.pixelFormat)));
+                static_cast<uint64_t>(leftTex.pixelFormat)),
+            premultiplyColor);
         const bool rightCopied = !stereo || EncodeVideoTextureCopy(
             cmdBuf, pipeline, sampler, rightTex, dstTexture,
             MTLOriginMake(eyeWidth_, 0, 0),
             MTLSizeMake(eyeWidth_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(rightTex.pixelFormat)));
+                static_cast<uint64_t>(rightTex.pixelFormat)),
+            premultiplyColor);
         if (!leftCopied || !rightCopied)
         {
             return dropAcquiredSlot("failed explicit Metal texture conversion");
@@ -2631,11 +2653,11 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             EncodeVideoTextureCopy(cmdBuf, pipeline, sampler, leftTex, dstTexture,
                                    MTLOriginMake(0, 0, 0),
                                    MTLSizeMake(eyeWidth_, height_, 1),
-                                   false) &&
+                                   false, premultiplyColor) &&
             EncodeVideoTextureCopy(cmdBuf, pipeline, sampler, rightTex, dstTexture,
                                    MTLOriginMake(eyeWidth_, 0, 0),
                                    MTLSizeMake(eyeWidth_, height_, 1),
-                                   false);
+                                   false, premultiplyColor);
         if (!bicubicDownscaled)
         {
             id<MTLTexture> tmpLeft = (id<MTLTexture>)slot.tmpLeftTexture;
