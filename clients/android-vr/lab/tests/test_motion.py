@@ -105,8 +105,12 @@ class Motion(ClientTest):
         self.assertNotIn("PathStart", [e[0] for e in out.events])
 
     def test_safety_stops(self):
+        # A person: the change must last 300 ms (LASTING refreshes) and then stops the run. A step of 6 cm without a turn,
+        # still before and after, is a correction of the tracking (test_tracking_jump_of_a_headset_that_lies_still); with
+        # 3 degrees it is no correction. The person's real pick-up: test_picked_up_stops_quickly.
         at = PATH_START + 300
-        for options, reason in (({"move_at": at}, "HeadsetMoved"), ({"turn_at": at}, "HeadsetMoved"),
+        for options, reason in (({"move_at": at, "turn_at": at, "turn_by": 3}, "HeadsetMoved"),
+                                ({"turn_at": at}, "HeadsetMoved"),
                                 ({"untracked_at": at - 46, "untracked_for": 100}, "TrackingLost"),
                                 ({"drop_at": at}, "StreamLost"), ({"stop_at": at}, "SessionStopped"),
                                 ({"pause_at": at}, "SessionStopped"), ({"boot_jump_at": at}, "EndTime")):
@@ -114,9 +118,10 @@ class Motion(ClientTest):
                 out = self.client(motion_order(), refreshes=at + 3000, **options)
                 self.assertEqual(self.exit_reason(out), reason)
                 last = out.ends[-1]
-                self.assertLessEqual(last[0], at + (300 if reason == "StreamLost" else 1))
+                stop = at + (self.LASTING if reason == "HeadsetMoved" else 0)
+                self.assertLessEqual(last[0], at + 300 if reason == "StreamLost" else stop + 1)
                 if reason in ("HeadsetMoved", "TrackingLost", "EndTime"):
-                    self.assertEqual((last[0], last[2]), (at, 0), "nothing is shown in the refresh of the stop")
+                    self.assertEqual((last[0], last[2]), (stop, 0), "nothing is shown in the refresh of the stop")
                     self.assertEqual(out.records["intervals"][-1]["presentation_time_us"], 0)
                 self.assertEqual(out.log.count("FAKE connect loopback port 9944"), 1)
                 self.assertNotIn("Reconnecting", out.log)
@@ -141,7 +146,7 @@ class Motion(ClientTest):
         at = PATH_START + 100
         out = self.client(motion_order(), refreshes=at + 600, untracked_at=at, untracked_for=20, move_at=at + 5)
         self.assertEqual(self.exit_reason(out), "HeadsetMoved")
-        self.assertEqual(out.ends[-1][0], at + 20)  # as soon as it is tracked again
+        self.assertEqual(out.ends[-1][0], at + 20 + self.LASTING)  # 300 ms after it is tracked again
 
     def test_allowed_movement(self):
         out = self.client(motion_order(), refreshes=PATH_START + 600, shift_at=PATH_START + 300)
@@ -169,12 +174,12 @@ class Motion(ClientTest):
     def test_lifted_before_the_start(self):
         # It was steady for 10 s, but the connection was lost meanwhile, so the path does not move yet.
         at = PATH_START + 100
-        for options in ({"move_at": at}, {"turn_at": at}, {"move_at": at, "untracked_at": at},
+        for options in ({"move_at": at, "turn_at": at, "turn_by": 3}, {"turn_at": at}, {"move_at": at, "untracked_at": at},
                         {"move_at": PATH_START + 1}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=PATH_START + 600, drop_at=500, **options)
                 self.assertEqual(self.exit_reason(out), "HeadsetMoved")
-                last = options.get("move_at", at) + ("untracked_at" in options)
+                last = options.get("move_at", at) + ("untracked_at" in options) + self.LASTING
                 self.assertEqual((out.ends[-1][0], out.ends[-1][2]), (last, 0))
                 self.assertNotIn("PathStart", [e[0] for e in out.events])
 
