@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "XrApp.h"
+#include "PackedAlphaLuma.h"
 #include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
@@ -187,18 +188,50 @@ vec3 sampleSource(vec2 uv) {
     return texture(uTexture, clampSourceUv(uv)).rgb;
 }
 
+// The alpha rows are grey, so alpha is the luma (Y) of the picture; its chroma is only codec noise.
+// With GL_EXT_YUV_target the Y plane is read as it was coded (limited range, 16-235 in 8 bits), with
+// texelFetch, so neither the sampler's filtering nor the chroma enter. Without it the luma is rebuilt
+// from the converted colour with the stream's BT.709 weights, which cancel the chroma that .r carried.
+// CPU copy for the host tests: PackedAlphaLuma.h; change both together.
+#ifdef OXR_ALPHA_LUMA_SAMPLER
+uniform __samplerExternal2DY2YEXT uAlphaTexture;
+
+float expandLimitedLuma(float y) {
+    return clamp((y * 255.0 - 16.0) / 219.0, 0.0, 1.0);
+}
+
+float codedLuma(ivec2 pixel) {
+    return texelFetch(uAlphaTexture, clamp(pixel, ivec2(0), textureSize(uAlphaTexture, 0) - 1), 0).r;
+}
+
+// Bilinear luma at a decoded-picture uv, from the four nearest coded samples.
+float packedAlphaAt(vec2 uv) {
+    vec2 position = uv / uContentTexelSize - 0.5;
+    vec2 base = floor(position);
+    vec2 f = position - base;
+    ivec2 p = ivec2(base);
+    float top = mix(codedLuma(p), codedLuma(p + ivec2(1, 0)), f.x);
+    float bottom = mix(codedLuma(p + ivec2(0, 1)), codedLuma(p + ivec2(1, 1)), f.x);
+    return expandLimitedLuma(mix(top, bottom, f.y));
+}
+#else
+float packedAlphaAt(vec2 uv) {
+    return clamp(dot(texture(uTexture, uv).rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+}
+#endif
+
 float samplePackedAlpha(vec2 texel) {
     texel = clamp(texel, vec2(0.0), vec2(uAlphaTileSize.x - 1.0, uAlphaTileSize.y * 2.0 - 1.0));
     float lowerHalf = step(uAlphaTileSize.y, texel.y);
     vec2 packedTexel = texel + vec2(uAlphaTileSize.x, -uAlphaTileSize.y) * lowerHalf;
-    return texture(uTexture, uAlphaOrigin + (packedTexel + 0.5) * uContentTexelSize).r;
+    return packedAlphaAt(uAlphaOrigin + (packedTexel + 0.5) * uContentTexelSize);
 }
 
 float bilinearPackedAlpha(vec2 encodedUv, vec2 grid) {
     vec2 position = clamp(encodedUv * grid, vec2(0.5), grid - 0.5);
     float lowerHalf = step(uAlphaTileSize.y, position.y);
     vec2 packedPosition = position + vec2(uAlphaTileSize.x, -uAlphaTileSize.y) * lowerHalf;
-    return texture(uTexture, uAlphaOrigin + packedPosition * uContentTexelSize).r;
+    return packedAlphaAt(uAlphaOrigin + packedPosition * uContentTexelSize);
 }
 
 vec3 srgbToLinear(vec3 color) {
@@ -1085,6 +1118,21 @@ static GLuint CreateProgram(const char* vertexShaderSource, const char* fragment
 static GLuint CreateBlitProgram(const char* fragmentShaderSource)
 {
     return CreateProgram(BLIT_VERTEX_SHADER, fragmentShaderSource);
+}
+
+static bool HasGlExtension(const char* name)
+{
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i)
+    {
+        const char* extension = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+        if (extension != nullptr && std::strcmp(extension, name) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ─── Initialization ──────────────────────────────────────────────────────────
@@ -2073,7 +2121,20 @@ bool XrApp::CreateSwapchains()
     }
 
     // Create GL resources for video blit (uses samplerExternalOES for GPU YUV→RGB)
-    blitProgram_ = CreateBlitProgram(BLIT_FRAGMENT_SHADER_OES);
+    // Packed alpha is read from the coded Y plane where the GPU offers it, else from rebuilt luma.
+    blitAlphaLumaSampler_ = false;
+    if (HasGlExtension(packed_alpha::kLumaSamplerExtension))
+    {
+        const std::string lumaShader = packed_alpha::WithLumaSampler(BLIT_FRAGMENT_SHADER_OES);
+        blitProgram_ = lumaShader.empty() ? 0 : CreateBlitProgram(lumaShader.c_str());
+        blitAlphaLumaSampler_ = blitProgram_ != 0;
+    }
+    if (blitProgram_ == 0)
+    {
+        blitProgram_ = CreateBlitProgram(BLIT_FRAGMENT_SHADER_OES);
+    }
+    LOGI("Packed alpha read from %s", blitAlphaLumaSampler_ ? "the coded Y plane (GL_EXT_YUV_target)"
+                                                            : "BT.709 luma of the decoded colour");
     if (blitProgram_ == 0)
     {
         LOGE("Failed to create blit shader program with external OES sampler");
@@ -2081,6 +2142,7 @@ bool XrApp::CreateSwapchains()
         return false;
     }
     blitTextureUniform_ = glGetUniformLocation(blitProgram_, "uTexture");
+    blitAlphaTextureUniform_ = glGetUniformLocation(blitProgram_, "uAlphaTexture");
     blitEyeSourceMinUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMin");
     blitEyeSourceMaxUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMax");
     blitLogicalTexelSizeUniform_ = glGetUniformLocation(blitProgram_, "uLogicalTexelSize");
@@ -2112,6 +2174,10 @@ bool XrApp::CreateSwapchains()
 
     glUseProgram(blitProgram_);
     glUniform1i(blitTextureUniform_, 0);
+    if (blitAlphaTextureUniform_ >= 0)
+    {
+        glUniform1i(blitAlphaTextureUniform_, 1);
+    }
     glUniform1f(blitUpscaleEdgeThresholdUniform_, 4.0f / 255.0f);
     glUniform1f(blitUpscaleSharpnessUniform_, 2.0f);
     glUniform1i(blitReprojectionWarpEnabledUniform_, 0);
@@ -2206,6 +2272,8 @@ void XrApp::DestroySwapchains()
         blitProgram_ = 0;
     }
     blitTextureUniform_ = -1;
+    blitAlphaTextureUniform_ = -1;
+    blitAlphaLumaSampler_ = false;
     blitEyeSourceMinUniform_ = -1;
     blitEyeSourceMaxUniform_ = -1;
     blitLogicalTexelSizeUniform_ = -1;
@@ -5080,6 +5148,12 @@ void XrApp::BlitVideoToSwapchain(int eye)
     const uint32_t alphaTileWidth = std::max(videoContentWidth_ / 4u, 1u);
 
     glUseProgram(blitProgram_);
+    if (blitAlphaLumaSampler_)
+    {
+        // The same image on a second unit, sampled as raw YUV by uAlphaTexture.
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
     glUniform2f(blitEyeSourceMinUniform_, uMin, contentVMin);

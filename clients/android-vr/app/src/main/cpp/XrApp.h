@@ -264,6 +264,8 @@ private:
     GLuint shellVbo_ = 0;
     GLuint fbo_ = 0;               // Framebuffer for blit-to-swapchain
     GLint blitTextureUniform_ = -1;
+    GLint blitAlphaTextureUniform_ = -1;
+    bool blitAlphaLumaSampler_ = false;
     GLint blitEyeSourceMinUniform_ = -1;
     GLint blitEyeSourceMaxUniform_ = -1;
     GLint blitLogicalTexelSizeUniform_ = -1;

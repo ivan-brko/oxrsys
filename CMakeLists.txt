@@ -255,6 +255,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
     tests/TestProtocolLayout.cpp
+    tests/TestPackedAlphaLuma.cpp
     tests/TestQuestPassthroughAlphaPolicy.cpp
     tests/TestQuestShellInteraction.cpp
     tests/TestQuestFoveation.cpp
@@ -292,6 +293,7 @@ target_link_libraries(oxrsys_runtime_tests PRIVATE
 )
 target_compile_definitions(oxrsys_runtime_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
+    OXRSYS_QUEST_XRAPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/clients/android-vr/app/src/main/cpp/XrApp.cpp"
     XR_USE_GRAPHICS_API_METAL
     XR_USE_GRAPHICS_API_VULKAN
 )
