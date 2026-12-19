@@ -33,9 +33,26 @@ constexpr int64_t kTrackingLostNs = 500000000;     // while the path moves
 constexpr int kMovementsLimit = 3;
 constexpr double kFarMetres = 0.20;
 constexpr double kFarDegrees = 30.0;
+// After the stop was armed: a change over the limit ends the run only once it has lasted this long, in display time.
+// A correction of the tracking is known about 3 refreshes after it began, and is taken out then. A person who lifts the
+// headset or puts it on stays over the limit.
+constexpr int64_t kMovedForNs = 300000000;
+// More corrections than this, or more centimetres in all, are no longer trusted: the run ends as TrackingJump.
+constexpr int kCorrectionsLimit = 3;
+constexpr double kCorrectionsMetres = 0.20;
 #endif
 constexpr double kMovedMetres = 0.05;
 constexpr double kMovedDegrees = 10.0;
+// JumpDetector. Still: under 3 mm and 0.5 degrees from one refresh to the next. A headset on its stand moves by under
+// 0.2 mm and 0.1 degrees (19 Dec, 13000 refreshes at 120 Hz).
+constexpr double kStillMetres = 0.003;
+constexpr double kStillDegrees = 0.5;
+constexpr int kStillBefore = 3;      // refreshes in a row
+constexpr int kStillAfter = 2;
+constexpr int kJumpFramesLimit = 2;
+constexpr double kJumpMetresPerFrame = 0.02;
+constexpr double kJumpDegreesLimit = 2.0;
+constexpr int64_t kNeighbourNs = 20000000; // longer from one refresh to the next is a gap
 
 int64_t ClockNs(clockid_t clock)
 {
@@ -73,11 +90,63 @@ bool HasMoved(const Pose& from, const Pose& to)
     return ChangeOf(from, to).IsMoreThan(kMovedMetres, kMovedDegrees);
 }
 
+// --- JumpDetector ---------------------------------------------------------------------------------------------------
+
+bool JumpDetector::OnTracked(int64_t displayNs, const Pose& head, Pose* from, Pose* to)
+{
+    const Pose before = last_;
+    const bool neighbour = known_ && displayNs > lastNs_ && displayNs - lastNs_ <= kNeighbourNs;
+    known_ = true;
+    last_ = head;
+    lastNs_ = displayNs;
+    if (!neighbour)
+    {
+        stillFrames_ = 0;
+        burstFrames_ = 0;
+        return false;
+    }
+    const Change step = ChangeOf(before, head);
+    if (step.IsMoreThan(kStillMetres, kStillDegrees))
+    {
+        if (burstFrames_ == 0 || stillFrames_ > 0)
+        {
+            stillBeforeBurst_ = stillFrames_;
+            burstFrom_ = before;
+            burstFrames_ = 0;
+        }
+        ++burstFrames_;
+        stillFrames_ = 0;
+        return false;
+    }
+    ++stillFrames_;
+    if (burstFrames_ == 0 || stillFrames_ < kStillAfter)
+    {
+        return false;
+    }
+    const int frames = burstFrames_;
+    burstFrames_ = 0;
+    const Change jump = ChangeOf(burstFrom_, head);
+    if (stillBeforeBurst_ < kStillBefore || frames > kJumpFramesLimit ||
+        !(jump.metres > kJumpMetresPerFrame * frames) || !(jump.degrees < kJumpDegreesLimit))
+    {
+        return false;
+    }
+    lastFrames_ = frames;
+    *from = burstFrom_;
+    *to = head;
+    return true;
+}
+
 // --- StartClock -----------------------------------------------------------------------------------------------------
 
 void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
     const uint32_t needed = mustLieStill_ ? kFullyTracked : kValid;
+    if (retakeSteadyHead_ && (viewStateFlags & needed) == needed)
+    {
+        retakeSteadyHead_ = false;
+        steadyHead_ = realHead;
+    }
     if ((viewStateFlags & needed) != needed)
     {
         steady_ = false;
@@ -115,6 +184,18 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
         displayNs - pathStartNs_ >= standard_v1::MeasureStartPathTimeNs(warmupS_))
     {
         measureStartNs_ = displayNs;
+    }
+}
+
+void StartClock::Rebase(const Pose* toNew)
+{
+    if (toNew != nullptr)
+    {
+        steadyHead_ = Compose(*toNew, steadyHead_);
+    }
+    else
+    {
+        retakeSteadyHead_ = true;
     }
 }
 
@@ -280,6 +361,7 @@ void Run::RecordExit(ExitReason reasonIfNone)
 void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
 #if OXRSYS_LAB_MOTION
+    ApplySpaceChange(displayNs);
     const bool tracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
     const bool moving = startClock_.PathStartNs() != 0;
     const int movementsBefore = startClock_.Movements();
@@ -292,6 +374,10 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
         recorder_.Event(EventType::PathStart, displayNs);
         LOGI("LAB path starts");
     }
+    if (pathOn_ && stopOnMovement_)
+    {
+        FollowCorrections(displayNs, tracked, realHead);
+    }
     if (pathOn_ && !stopOnMovement_)
     {
         // Not before the headset was steady: its tracking may correct itself after the app has started.
@@ -302,7 +388,11 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
     else if (pathOn_ && tracked && HasMoved(startHead_, realHead))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
-        EndAsMoved("change since the stop was armed", ChangeOf(startHead_, realHead));
+        CheckLastingMovement(displayNs, realHead);
+    }
+    else if (tracked)
+    {
+        movedSinceNs_ = 0;
     }
     if (tracked || !moving)
     {
@@ -354,6 +444,91 @@ void Run::CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose
     }
 }
 
+void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHead)
+{
+    if (!tracked)
+    {
+        jumps_.Break();
+        return;
+    }
+    if (retakeStartHead_)
+    {
+        retakeStartHead_ = false;
+        startHead_ = realHead;
+        movedSinceNs_ = 0;
+        LOGI("LAB movement stop armed again at the first fully tracked pose in the new reference space");
+    }
+    Pose from, to;
+    if (!jumps_.OnTracked(displayNs, realHead, &from, &to))
+    {
+        return;
+    }
+    const Change jump = ChangeOf(from, to);
+    startHead_ = Rebase(to, from, startHead_);
+    const Pose shift = Compose(to, Inverse(from));
+    startClock_.Rebase(&shift); // the 10 s before PathStart, too
+    ++corrections_;
+    correctionMetres_ += jump.metres;
+    LOGI("LAB pose correction %d: %.1f cm, %.2f degrees within %d refreshes of a headset that lay still; %.1f cm in "
+         "all", corrections_, jump.metres * 100.0, jump.degrees, jumps_.LastFrames(), correctionMetres_ * 100.0);
+    if (corrections_ > kCorrectionsLimit || correctionMetres_ > kCorrectionsMetres)
+    {
+        if (endReason_.load() == ExitReason::Unknown)
+        {
+            LOGE("LAB tracking jumps: %d corrections, %.1f cm in all", corrections_, correctionMetres_ * 100.0);
+        }
+        RequestEnd(ExitReason::TrackingJump);
+    }
+}
+
+void Run::CheckLastingMovement(int64_t displayNs, const Pose& realHead)
+{
+    const Change change = ChangeOf(startHead_, realHead);
+    if (movedSinceNs_ == 0)
+    {
+        movedSinceNs_ = displayNs;
+        movedFirst_ = change;
+    }
+    const int64_t forNs = displayNs - movedSinceNs_;
+    if (forNs >= kMovedForNs)
+    {
+        if (endReason_.load() == ExitReason::Unknown)
+        {
+            LOGE("LAB headset moved, change since the stop was armed: %.1f cm, %.1f degrees, over the limit for %lld "
+                 "ms, at the end %.1f cm, %.1f degrees", movedFirst_.metres * 100.0, movedFirst_.degrees,
+                 static_cast<long long>(forNs / 1000000), change.metres * 100.0, change.degrees);
+        }
+        RequestEnd(ExitReason::HeadsetMoved);
+    }
+}
+
+void Run::ApplySpaceChange(int64_t displayNs)
+{
+    if (!spaceChangePending_ || displayNs < spaceChangeNs_)
+    {
+        return;
+    }
+    spaceChangePending_ = false;
+    jumps_.Break();
+    movedSinceNs_ = 0;
+    if (spaceChangePoseValid_)
+    {
+        const Pose toNew = Inverse(spaceChangeOrigin_);
+        startHead_ = Compose(toNew, startHead_);
+        firstHead_ = Compose(toNew, firstHead_);
+        startClock_.Rebase(&toNew);
+        LOGI("LAB reference space changed: reference poses carried over");
+    }
+    else
+    {
+        // Taken again from the next fully tracked pose: until then nothing to compare with.
+        firstHeadKnown_ = false;
+        retakeStartHead_ = stopOnMovement_;
+        startClock_.Rebase(nullptr);
+        LOGI("LAB reference space changed: without its pose, reference poses taken again from the next tracked pose");
+    }
+}
+
 void Run::EndAsMoved(const char* rule, const Change& change)
 {
     if (endReason_.load() == ExitReason::Unknown)
@@ -363,6 +538,24 @@ void Run::EndAsMoved(const char* rule, const Change& change)
     RequestEnd(ExitReason::HeadsetMoved);
 }
 #endif
+
+void Run::OnReferenceSpaceChange(int64_t changeNs, bool poseValid, const Pose& newOrigin)
+{
+    if (!active_)
+    {
+        return;
+    }
+    const Change shift = ChangeOf({}, newOrigin);
+    LOGI("LAB reference space change pending at %lld: %s %.1f cm, %.1f degrees", static_cast<long long>(changeNs),
+         poseValid ? "new origin" : "no pose;", poseValid ? shift.metres * 100.0 : 0.0,
+         poseValid ? shift.degrees : 0.0);
+#if OXRSYS_LAB_MOTION
+    spaceChangePending_ = true;
+    spaceChangeNs_ = changeNs;
+    spaceChangePoseValid_ = poseValid;
+    spaceChangeOrigin_ = newOrigin;
+#endif
+}
 
 void Run::AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
