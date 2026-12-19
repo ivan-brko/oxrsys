@@ -182,8 +182,15 @@ void Run::TakeOrder(const char* filesFolder)
 #if OXRSYS_LAB_MOTION
     pathStartLimitNs_ = bootNowNs + kPathStartLimitNs;
 #endif
+    decoderFault_ = order.decoderFault;
     active_ = true;
     LOGI("LAB order accepted: %s", order.runId.c_str());
+    if (decoderFault_ != DecoderFault::None)
+    {
+        LOGI("LAB decoder fault ordered: %s", decoderFault_ == DecoderFault::RefuseFirstInput
+                                                   ? "refuse_first_input"
+                                                   : "first_keyframe_without_parameters");
+    }
 }
 
 void Run::Begin(RoomSpace roomSpace)

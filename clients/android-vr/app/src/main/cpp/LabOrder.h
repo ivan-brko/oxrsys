@@ -9,6 +9,16 @@
 namespace lab
 {
 
+// A fault that a lab run puts into the decoder on purpose, to see the client get over it. Only from an order with the
+// optional eighth line decoder_fault=<name>; the bench never writes it. Each happens once per process.
+enum class DecoderFault
+{
+    None,
+    RefuseFirstInput,              // refuse_first_input: the first input buffer is refused, as the failed starts saw
+    FirstKeyframeWithoutParameters, // first_keyframe_without_parameters: the first keyframe goes in without its first
+                                   // parameter set (VPS for H.265), as the slice did in the failed starts
+};
+
 struct Order
 {
     std::string runId;
@@ -17,6 +27,7 @@ struct Order
     int64_t createdS = 0;
     int64_t warmupS = 0;
     int64_t endS = 0;
+    DecoderFault decoderFault = DecoderFault::None;
 };
 
 enum class OrderResult

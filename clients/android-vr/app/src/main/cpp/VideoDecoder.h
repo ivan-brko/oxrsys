@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "DecoderHealth.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -43,6 +45,45 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
                     protocol::VideoCodec codec);
     void Shutdown();
+
+    // A new codec with the size and codec of the current one, for a decoder that has stopped working. In steps, so that
+    // the slow ones run without the lock the caller holds around the decoder (XrApp::RebuildDecoderOnWorker):
+    //   with the lock     PlanRebuild   the size and codec of the current one; false if none runs
+    //   without it        Prepare       a new codec beside the old one, configured and started; false if it cannot
+    //   with the lock     Install       the new one takes the place of the old one, unless the decoder was shut down
+    //                                   or built again meanwhile (then false). parts then holds what is left over
+    //   without it        Release       stops and deletes what parts holds: the old codec, or the unused new one
+    // If Prepare fails because the old codec holds what the new one needs:
+    //   with the lock     DetachForRebuild  takes the old codec out into parts, unless the decoder changed meanwhile;
+    //                                   until Install or AbandonRebuild, IsWaitingForRebuild says so
+    //   without it        Release, then Prepare again
+    //   with the lock     Install, or AbandonRebuild if Prepare failed again
+    struct Plan
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t maxWidth = 0;
+        uint32_t maxHeight = 0;
+        protocol::VideoCodec codec = protocol::VideoCodec::H265;
+        uint64_t generation = 0;
+    };
+    struct Parts
+    {
+        Plan plan;
+        AImageReader* imageReader = nullptr;
+        ANativeWindow* outputWindow = nullptr; // owned by imageReader
+        AMediaCodec* codec = nullptr;
+    };
+    bool PlanRebuild(Plan* plan) const;
+    static bool Prepare(const Plan& plan, Parts* parts);
+    bool Install(Parts* parts);
+    static void Release(Parts* parts);
+    bool DetachForRebuild(Plan* plan, Parts* old);
+    void AbandonRebuild(const Plan& plan);
+    // No codec, because a new one is being built for the one taken out: nobody else should make one meanwhile.
+    bool IsWaitingForRebuild() const { return waitingForRebuild_; }
+    // What the decoder has done lately, for decoder_health::Evaluate. Any thread.
+    decoder_health::State Health() const;
 
     // Feed an encoded video NAL unit to the decoder. Pieces that are no picture (parameter sets, SEI) are held and go
     // in with the next slice of the same presentation time, in one input buffer; for them it returns true.
@@ -96,6 +137,15 @@ private:
     void RememberSubmittedFrame(int64_t presentationTimeUs, int64_t receiveTimeNs, int64_t submitTimeNs,
                                 bool alphaBlend);
     bool ConsumeSubmittedFrameMetadata(int64_t presentationTimeUs, PendingFrameMetadata* outMetadata);
+    // An input buffer was refused (code AMEDIACODEC_INFO_TRY_AGAIN_LATER), taken, or a call returned an error.
+    void NoteInputRefused(ssize_t code, int64_t nowNs);
+    void NoteInputTaken(int64_t nowNs);
+    void NoteError(const char* call, ssize_t code);
+    void ResetHealth();
+    // Takes the codec and image reader out (into *old) and stops the output thread; nothing runs afterwards.
+    void Detach(Parts* old);
+    // The codec in *parts takes the place of the current one, which is left in *parts.
+    void Swap(Parts* parts);
 
     AMediaCodec* codec_ = nullptr;
     protocol::VideoCodec activeCodec_ = protocol::VideoCodec::H265;
@@ -106,6 +156,8 @@ private:
     std::atomic<bool> outputThreadRunning_{false};
     std::atomic<uint32_t> outputFramesReleasedSinceAcquire_{0};
 
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
     uint32_t maxWidth_ = 0;
     uint32_t maxHeight_ = 0;
     std::mutex metadataMutex_;
@@ -114,6 +166,17 @@ private:
 #if OXRSYS_LAB
     std::atomic<bool> labBufferLogged_{false};
 #endif
+    // Health of the current codec (decoder_health::State), and what the log has said about it
+    std::atomic<bool> failed_{false};
+    std::atomic<int64_t> keyframeWithoutOutputNs_{0};
+    std::atomic<int64_t> inputRefusedFirstNs_{0};
+    std::atomic<int64_t> inputRefusedLastNs_{0};
+    std::atomic<uint32_t> inputRefusals_{0};      // since the last input taken
+    std::atomic<uint32_t> errorsLogged_{0};
+    bool inputWaitDone_ = false;                  // the first input buffer of this codec was waited for, or not
+    bool needsWholeKeyframe_ = true;              // nothing went in yet but a keyframe with its parameter sets
+    uint64_t generation_ = 0;                     // one more for every codec taken out (Detach)
+    bool waitingForRebuild_ = false;              // DetachForRebuild, until Install, AbandonRebuild or Detach
     // Parameter sets and SEI waiting for the slice of their frame (SubmitNalUnit)
     std::vector<uint8_t> heldNals_;
     int64_t heldPresentationTimeUs_ = 0;
