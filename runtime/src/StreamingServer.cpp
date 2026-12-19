@@ -3328,7 +3328,9 @@ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe
     bool force = false;
     {
         std::lock_guard<std::mutex> lock(keyframeMutex_);
-        force = keyframeCoalescer_.OnRequest(SteadyClockNowNs());
+        force = keyframeCoalescer_.OnRequest(
+            SteadyClockNowNs(),
+            (request.reasonFlags & oxr::protocol::KEYFRAME_REASON_KEYFRAME_FAILED) != 0);
     }
     if (!force)
     {
