@@ -5,6 +5,7 @@
 #include "UsbNetworkLink.h"
 #if OXRSYS_LAB
 #include "LabRun.h"
+#include "LabSurface.h"
 #endif
 
 #include <android/log.h>
@@ -538,7 +539,10 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
                 StoreRenderPose(*reinterpret_cast<const protocol::TcpRenderPose*>(payload.data()));
 #if OXRSYS_LAB
                 const auto& pose = *reinterpret_cast<const protocol::TcpRenderPose*>(payload.data());
-                lab::Records().RenderPose(pose.presentationTimeNs / 1000, lab::JoinId(pose.reserved, pose.reserved2));
+                const int64_t sampleId = lab::JoinId(pose.reserved, pose.reserved2);
+                lab::Records().RenderPose(pose.presentationTimeNs / 1000, sampleId);
+                lab::Surface().PoseArrived(pose.presentationTimeNs / 1000, sampleId, SteadyClockNowNs(), pose.position,
+                                           pose.orientation);
 #endif
             }
             continue;
@@ -606,6 +610,9 @@ void NetworkReceiver::StoreRenderPose(const protocol::VideoPacketHeader& header,
     memcpy(pose.position, poseData, sizeof(float) * 3);
     memcpy(pose.orientation, poseData + 3, sizeof(float) * 4);
     pose.valid = true;
+#if OXRSYS_LAB
+    lab::Surface().PoseArrived(pose.presentationTimeUs, 0, SteadyClockNowNs(), pose.position, pose.orientation);
+#endif
 
     std::lock_guard<std::mutex> lock(renderPoseMutex_);
     latestRenderPose_ = pose;

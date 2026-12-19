@@ -58,6 +58,8 @@ bool TakeWord(const std::string& word, PerfOptions* options)
                  : word == "fence"  ? &options->fence
                  : word == "cache"  ? &options->cache
                  : word == "thread" ? &options->thread
+                 : word == "surface" ? &options->surface
+                 : word == "metrics" ? &options->metrics
                  : word == "p3"     ? &options->thread
                                     : nullptr;
     if (flag == nullptr)
@@ -92,6 +94,8 @@ std::string PerfOptions::Describe() const
     if (fence) add("fence");
     if (cache) add("cache");
     if (thread) add("thread");
+    if (surface) add("surface");
+    if (metrics) add("metrics");
     return text.empty() ? "none" : text;
 }
 

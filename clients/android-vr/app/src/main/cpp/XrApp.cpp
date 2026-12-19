@@ -27,6 +27,10 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <openxr/openxr_platform.h>
+#if OXRSYS_LAB
+#include <android/native_window_jni.h>
+#include <cstdio>
+#endif
 #include <Foveation.h>
 #include <HandOrientationPacking.h>
 
@@ -1257,6 +1261,36 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     }
+    // Lab option "surface": both surface swapchain extensions, and XrTime against the clock of the pictures' times.
+    labJavaVm_ = app->activity->vm;
+    if (lab::Perf().surface)
+    {
+        const char* missing = !hasExtension(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME)
+                                  ? XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME
+                              : !hasExtension(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME)
+                                  ? XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME
+                              : !labTimespecAvailable ? XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME
+                                                      : nullptr;
+        labSurfaceAvailable_ = missing == nullptr;
+        if (!labSurfaceAvailable_)
+        {
+            LOGE("LAB surface refused: the runtime lacks %s; the normal path draws", missing);
+        }
+        else
+        {
+            extensions.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
+            extensions.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
+        }
+    }
+    const bool labMetrics = lab::Perf().metrics && hasExtension(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+    if (lab::Perf().metrics)
+    {
+        LOGI("LAB metrics: runtime %s XR_META_performance_metrics", labMetrics ? "has" : "does not have");
+    }
+    if (labMetrics)
+    {
+        extensions.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+    }
 #endif
     LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
 
@@ -1289,6 +1323,26 @@ bool XrApp::CreateInstance(struct android_app* app)
                                         reinterpret_cast<PFN_xrVoidFunction*>(&xrSetAndroidApplicationThreadKHR_))))
     {
         xrSetAndroidApplicationThreadKHR_ = nullptr;
+    }
+    if (labSurfaceAvailable_ &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrCreateSwapchainAndroidSurfaceKHR",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrCreateSwapchainAndroidSurfaceKHR_))))
+    {
+        xrCreateSwapchainAndroidSurfaceKHR_ = nullptr;
+        labSurfaceAvailable_ = false;
+        LOGE("LAB surface refused: no xrCreateSwapchainAndroidSurfaceKHR; the normal path draws");
+    }
+    if (labMetrics &&
+        (XR_FAILED(xrGetInstanceProcAddr(instance_, "xrEnumeratePerformanceMetricsCounterPathsMETA",
+                                         reinterpret_cast<PFN_xrVoidFunction*>(
+                                             &xrEnumeratePerformanceMetricsCounterPathsMETA_))) ||
+         XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetPerformanceMetricsStateMETA",
+                                         reinterpret_cast<PFN_xrVoidFunction*>(&xrSetPerformanceMetricsStateMETA_))) ||
+         XR_FAILED(xrGetInstanceProcAddr(instance_, "xrQueryPerformanceMetricsCounterMETA",
+                                         reinterpret_cast<PFN_xrVoidFunction*>(
+                                             &xrQueryPerformanceMetricsCounterMETA_)))))
+    {
+        xrSetPerformanceMetricsStateMETA_ = nullptr;
     }
 #endif
 
@@ -2291,6 +2345,12 @@ bool XrApp::CreateSwapchains()
         }
     }
 
+#if OXRSYS_LAB
+    if (labSurfaceAvailable_ && !LabStartSurface())
+    {
+        LOGE("LAB surface: not started; the normal path draws");
+    }
+#endif
     // Start networking after swapchains are ready
     StartNetworking();
 
@@ -2299,6 +2359,9 @@ bool XrApp::CreateSwapchains()
 
 void XrApp::DestroySwapchains()
 {
+#if OXRSYS_LAB
+    LabDestroySurfaceSwapchain();
+#endif
     ShutdownFoveation();
     appliedFoveationPreset_ = -1;  // fresh swapchains must re-apply foveation
 
@@ -2505,6 +2568,9 @@ void XrApp::StartNetworking()
         trackingSender_ = std::make_unique<TrackingSender>();
     }
     videoDecoder_ = std::make_unique<VideoDecoder>();
+#if OXRSYS_LAB
+    videoDecoder_->UseSurface(lab::Surface().IsOn());
+#endif
     StartStreamConfigWorker();
     lastLatencyReportTime_ = {};
     lastKeyframeRequestTime_ = {};
@@ -2651,6 +2717,11 @@ void XrApp::ResetConnection(const char* reason)
         videoDecoder_->Shutdown();
         videoDecoder_.reset();
     }
+#if OXRSYS_LAB
+    // Nothing of this connection stays on the surface: the shell shows until the next picture.
+    lab::Surface().Forget();
+    labSurfaceTimings_.clear();
+#endif
 
     transportMode_ = TransportMode::WifiUdp;
     connectionState_.store(ConnectionState::Disconnected);
@@ -3342,6 +3413,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         decoderEncodedWidth_ = decoderWidth;
         decoderEncodedHeight_ = decoderHeight;
     }
+#if OXRSYS_LAB
+    // Lab option "surface": asked for now, at the announced size, so that the frame thread has made it by the first
+    // piece, and the first pictures do not wait for it in a burst.
+    lab::Surface().AwaitWindow(static_cast<int32_t>(decoderWidth), static_cast<int32_t>(decoderHeight), 0);
+#endif
     LOGI("Video decoder will initialize from first NAL codec: %ux%u (encoded), render %ux%u",
          decoderWidth, decoderHeight, videoWidth_.load(), videoHeight_.load());
 
@@ -3925,11 +4001,21 @@ void XrApp::StreamConfigWorkerMain()
 
         bool accepted = false;
         bool decoderKept = false;
+#if OXRSYS_LAB
+        LabSurfaceForNewSize(update.encodedWidth, update.encodedHeight);
+#endif
         {
             std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
             decoderKept = videoDecoder_ && videoDecoder_->IsInitialized() &&
                 update.encodedWidth <= videoDecoder_->GetMaxWidth() &&
                 update.encodedHeight <= videoDecoder_->GetMaxHeight();
+#if OXRSYS_LAB
+            // Lab option "surface": the surface is declared at the pictures' size, so a new size takes a new decoder
+            // and a new surface (LabSurfaceForNewSize took the old one out), and the new crop counts at once.
+            decoderKept = decoderKept && (!videoDecoder_->UsesSurface() ||
+                                          (update.encodedWidth == decoderEncodedWidth_ &&
+                                           update.encodedHeight == decoderEncodedHeight_));
+#endif
             if (decoderKept)
             {
                 accepted = true;
@@ -4057,6 +4143,9 @@ void XrApp::ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& upda
     videoHeight_.store(update.renderHeight);
     decodedTexelWidth_ = 1.0f / static_cast<float>(std::max(update.encodedWidth, 1u));
     decodedTexelHeight_ = 1.0f / static_cast<float>(std::max(update.encodedHeight, 1u));
+#if OXRSYS_LAB
+    labSurfaceStreamWarned_ = false;
+#endif
     serverFoveatedEncodingEnabled_ =
         (update.flags & protocol::STREAM_CONFIG_FLAG_FOVEATED_ENCODING) != 0 &&
         update.foveatedEncodingPreset != protocol::FoveationPreset::Off;
@@ -4278,7 +4367,12 @@ void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
     }
     // The new codec is made and started beside the old one without the lock: the network thread and the drawing go on.
     VideoDecoder::Parts parts;
+#if OXRSYS_LAB
+    // A surface takes one codec at a time: with the lab option "surface" the old one always goes first.
+    bool prepared = plan.surface == nullptr && VideoDecoder::Prepare(plan, &parts);
+#else
     bool prepared = VideoDecoder::Prepare(plan, &parts);
+#endif
     if (!prepared)
     {
         // The dead codec may hold what a second one needs (the hardware has only so many decoder instances). It is
@@ -4291,10 +4385,29 @@ void XrApp::RebuildDecoderOnWorker(decoder_health::Rebuild why)
         }
         if (detached)
         {
+#if OXRSYS_LAB
+            if (plan.surface != nullptr)
+            {
+                LOGI("LAB surface: the old decoder lets the surface go before the new one is made (%s)",
+                     decoder_health::Text(why));
+            }
+            else
+#endif
             LOGE("The new decoder did not start beside the old one (%s); the old one is shut down first",
                  decoder_health::Text(why));
+#if OXRSYS_LAB
+            // Held while no codec writes into it: the frame thread does not take it away meanwhile (quads refused).
+            const bool held = plan.surface == nullptr || lab::Surface().HoldWindow(plan.surface);
+            VideoDecoder::Release(&parts);
+            prepared = held && VideoDecoder::Prepare(plan, &parts);
+            if (plan.surface != nullptr && held)
+            {
+                lab::Surface().ProducerDisconnected(); // the hold; a new codec is a producer of its own
+            }
+#else
             VideoDecoder::Release(&parts);
             prepared = VideoDecoder::Prepare(plan, &parts);
+#endif
             if (!prepared)
             {
                 LOGE("The new decoder did not start either; the next NAL unit tries again");
@@ -4565,6 +4678,9 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
              VideoCodecName(videoCodec), nalType, (long long)timestampNs);
     }
 
+#if OXRSYS_LAB
+    LabAwaitSurface(videoCodec);
+#endif
     std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
     if (videoDecoder_ && !videoDecoder_->IsWaitingForRebuild() &&
         (!videoDecoder_->IsInitialized() || videoDecoder_->GetCodec() != videoCodec))
@@ -4646,6 +4762,10 @@ void XrApp::RunFrame()
     {
         return;
     }
+#if OXRSYS_LAB
+    // Before anything that takes the decoder's lock: a decoder thread may hold it while it waits for this surface.
+    LabServeSurface();
+#endif
 
 #if OXRSYS_LAB
     // Other threads set these flags. Each is read once, so that the lab run and the reconnect see the same value.
@@ -4898,7 +5018,13 @@ void XrApp::RunFrame()
     };
     XrCompositionLayerPassthroughFB passthroughCompositionLayer = {
         XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+#if OXRSYS_LAB
+    const XrCompositionLayerBaseHeader* layers[3] = {}; // the surface may need a quad per eye
+    XrCompositionLayerQuad labSurfaceQuads[2] = {};
+    labSurfaceLayer_ = false;
+#else
     const XrCompositionLayerBaseHeader* layers[2] = {};
+#endif
     uint32_t layerCount = 0;
 
 #if OXRSYS_LAB
@@ -5028,7 +5154,11 @@ void XrApp::RunFrame()
         refreshesSinceNewPicture_ = std::min<uint32_t>(refreshesSinceNewPicture_ + 1, 0xffff);
 #if OXRSYS_LAB
         const int64_t labRenderStartNs = SteadyClockNowNs();
-        const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
+        // Lab option "surface": while there is video on the surface swapchain nothing is drawn.
+        labSurfaceLayer_ = LabSurfaceFrame(frameState.predictedDisplayTime);
+        swapchainsReady = labSurfaceLayer_;
+        const bool renderedVideo =
+            labSurfaceLayer_ || RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
         labPerfStats_.Add(lab::PerfStats::Render, SteadyClockNowNs() - labRenderStartNs);
 #else
         const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
@@ -5037,6 +5167,9 @@ void XrApp::RunFrame()
         if (renderedVideo)
         {
             submitPassthroughLayer =
+#if OXRSYS_LAB
+                !labSurfaceLayer_ && // the decoder's picture has no alpha: no passthrough on the surface path
+#endif
                 serverMixedRealityPassthroughEnabled_ &&
                 CanUseShellPassthrough() &&
                 SetShellPassthroughActive(true);
@@ -5107,6 +5240,25 @@ void XrApp::RunFrame()
                 }
                 projectionViews[eye].subImage.imageArrayIndex = 0;
             }
+#if OXRSYS_LAB
+            if (labSurfaceLayer_)
+            {
+                // The stream's eyes side by side: each eye its half of the surface, which is declared at the size of the
+                // decoder's pictures, so that the declared size and the buffers' agree.
+                for (int eye = 0; eye < 2; eye++)
+                {
+                    projectionViews[eye].subImage.swapchain = labSurfaceSwapchain_;
+                    projectionViews[eye].subImage.imageRect.offset = {eye * (labSurfaceWidth_ / 2), 0};
+                    projectionViews[eye].subImage.imageRect.extent = {labSurfaceWidth_ / 2, labSurfaceHeight_};
+                }
+                if (!labSurfaceStreamWarned_ && (serverFoveatedEncodingEnabled_ || clientUpscalingEnabled_))
+                {
+                    labSurfaceStreamWarned_ = true;
+                    LOGE("LAB surface: the stream is %s; the compositor shows the picture as encoded",
+                         serverFoveatedEncodingEnabled_ ? "foveated" : "for client upscaling");
+                }
+            }
+#endif
 
 #if OXRSYS_LAB
             XrPosef labDrawnHead = BuildCurrentHeadPose();
@@ -5163,6 +5315,16 @@ void XrApp::RunFrame()
             projectionLayer.views = projectionViews;
             layers[layerCount++] =
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
+#if OXRSYS_LAB
+            if (labSurfaceLayer_)
+            {
+                projectionLayer.layerFlags = 0; // the decoder's picture has no alpha
+                if (labSurfaceKind_ == LabSurfaceKind::Quads)
+                {
+                    layerCount = LabSurfaceLayers(projectionViews, labSurfaceQuads, layers, layerCount);
+                }
+            }
+#endif
         }
 
 #if OXRSYS_TRACKING_SAMPLES_PER_REFRESH == 1 && !OXRSYS_LAB
@@ -5192,15 +5354,23 @@ void XrApp::RunFrame()
     labInterval.end_ns = SteadyClockNowNs();
     labInterval.end_result = endResult;
     lab::Records().Interval(labInterval);
+    LabSurfaceEnded(frameState.predictedDisplayTime, endResult, layerCount > 0);
     if (frameState.shouldRender == XR_TRUE)
     {
         labPerfStats_.Add(lab::PerfStats::WakeToEnd, labInterval.end_ns - frameWakeNs_);
     }
     if (labPerfStats_.Due(labInterval.display_ns, 10000000000) && lab::TheRun().IsActive()) // every 10 s
     {
-        LOGI("LAB perf stats: %s", labPerfStats_.Report().c_str());
+        std::string labStats = labPerfStats_.Report();
+        if (lab::Surface().IsOn())
+        {
+            labStats += " " + lab::Surface().Report();
+        }
+        labStats += LabMetricsText();
+        LOGI("LAB perf stats: %s", labStats.c_str());
     }
-    if (labInterval.acquire_ns != 0 && XR_SUCCEEDED(endResult)) // a new picture, not a repeated one
+    if ((labInterval.acquire_ns != 0 || (labSurfaceLayer_ && labSurfaceNewPicture_)) &&
+        XR_SUCCEEDED(endResult)) // a new picture, not a repeated one
     {
         lab::TheRun().OnPictureShown();
     }
@@ -7445,6 +7615,7 @@ bool XrApp::RecordClockOffset()
 void XrApp::LabApplyPerfSettings()
 {
     const lab::PerfOptions& perf = lab::Perf();
+    LabStartMetrics();
     const auto setLevel = [this](XrPerfSettingsDomainEXT domain, const char* name, int level) {
         if (level < 0)
         {
@@ -7569,6 +7740,497 @@ void XrApp::LabClearImageCache()
         AHardwareBuffer_release(entry.buffer);
     }
     labImageCache_.clear();
+}
+
+// ─── Lab option "surface" (LabSurface.h) ────────────────────────────────────
+
+bool XrApp::LabStartSurface()
+{
+    if (xrCreateSwapchainAndroidSurfaceKHR_ == nullptr || labJavaVm_ == nullptr ||
+        xrConvertTimespecTimeToTimeKHR_ == nullptr)
+    {
+        return false;
+    }
+    // The pictures' times are XrTime of their tracking samples; the decoder releases them in steady_clock.
+    timespec monotonic = {};
+    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    const int64_t steadyNs = SteadyClockNowNs();
+    XrTime xrTime = 0;
+    if (XR_FAILED(xrConvertTimespecTimeToTimeKHR_(instance_, &monotonic, &xrTime)))
+    {
+        LOGE("LAB surface: XrTime cannot be converted");
+        return false;
+    }
+    labSurfaceXrMinusSteadyNs_ = xrTime - steadyNs;
+    labSurfaceKind_ = LabSurfaceKind::Projection;
+    lab::Surface().Start(labSurfaceXrMinusSteadyNs_, true);
+    LOGI("LAB surface: on; XrTime minus steady_clock %lld ns; the surface comes with the decoder's size",
+         static_cast<long long>(labSurfaceXrMinusSteadyNs_));
+    return true;
+}
+
+// The surface of the decoder's size is made by the frame thread, which takes the decoder's lock: a decoder thread
+// waits for it before it takes that lock (VideoDecoder::Initialize then finds it there). Network thread, before a piece
+// that makes a decoder.
+void XrApp::LabAwaitSurface(protocol::VideoCodec videoCodec)
+{
+    if (!lab::Surface().IsOn())
+    {
+        return;
+    }
+    uint32_t width = 0;
+    uint32_t height = 0;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (!videoDecoder_ || !videoDecoder_->UsesSurface() || videoDecoder_->IsWaitingForRebuild() ||
+            (videoDecoder_->IsInitialized() && videoDecoder_->GetCodec() == videoCodec))
+        {
+            return;
+        }
+        width = decoderEncodedWidth_ > 0 ? decoderEncodedWidth_ : videoWidth_.load();
+        height = decoderEncodedHeight_ > 0 ? decoderEncodedHeight_ : videoHeight_.load();
+    }
+    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), LabSurfaceWaitNs());
+}
+
+// Only while the frame thread runs refreshes (a paused session runs none): otherwise no surface would come, and every
+// piece would hold the network thread.
+int64_t XrApp::LabSurfaceWaitNs() const
+{
+    return SteadyClockNowNs() - labSurfaceServedNs_.load() < kLabSurfaceFramesRunNs ? kLabSurfaceWaitNs : 0;
+}
+
+// Stream configuration worker, before a new size: the codec of the old size lets its surface go, and the surface of the
+// new size is made, both before the worker takes the decoder's lock to make the new codec.
+void XrApp::LabSurfaceForNewSize(uint32_t width, uint32_t height)
+{
+    if (!lab::Surface().IsOn())
+    {
+        return;
+    }
+    VideoDecoder::Parts old;
+    VideoDecoder::Plan plan;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (!videoDecoder_ || !videoDecoder_->UsesSurface())
+        {
+            return;
+        }
+        if (videoDecoder_->PlanRebuild(&plan) && plan.width == width && plan.height == height)
+        {
+            return; // the same size: the worker keeps the decoder
+        }
+        // From now on a decoder of the network thread is of the new size too. The old codec is taken out here and
+        // stopped without the lock; meanwhile the network thread makes none (IsWaitingForRebuild).
+        decoderEncodedWidth_ = width;
+        decoderEncodedHeight_ = height;
+        if (videoDecoder_->IsInitialized() && !videoDecoder_->DetachForRebuild(&plan, &old))
+        {
+            return;
+        }
+    }
+    VideoDecoder::Release(&old);
+    lab::Surface().AwaitWindow(static_cast<int32_t>(width), static_cast<int32_t>(height), LabSurfaceWaitNs());
+    std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+    if (videoDecoder_)
+    {
+        videoDecoder_->AbandonRebuild(plan); // the worker makes the new codec next, as for any new size
+    }
+}
+
+// Frame thread, at the start of a refresh: no layer uses the surface swapchain then. Makes the surface a decoder asks
+// for, of its pictures' size, and takes away one that no codec writes into when another size is asked for or the
+// option has ended.
+void XrApp::LabServeSurface()
+{
+    labSurfaceServedNs_.store(SteadyClockNowNs());
+    int32_t width = 0;
+    int32_t height = 0;
+    const bool wanted = lab::Surface().WindowWanted(&width, &height);
+    const bool ended = !lab::Surface().IsOn() && labSurfaceSwapchain_ != XR_NULL_HANDLE;
+    if ((!wanted && !ended) || !lab::Surface().MayTakeWindow())
+    {
+        return;
+    }
+    LabDropSurfaceSwapchain();
+    if (wanted && !LabMakeSurfaceSwapchain(width, height))
+    {
+        LOGE("LAB surface: no surface swapchain of %dx%d", width, height);
+    }
+}
+
+bool XrApp::LabMakeSurfaceSwapchain(int32_t width, int32_t height)
+{
+    // The runtime makes a Java Surface: this thread is attached to the VM while it does, and while the native window
+    // is taken from it.
+    JNIEnv* env = nullptr;
+    const bool attach = labJavaVm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK;
+    if (attach && labJavaVm_->AttachCurrentThread(&env, nullptr) != JNI_OK)
+    {
+        LOGE("LAB surface: this thread cannot be attached to the VM");
+        return false;
+    }
+    XrAndroidSurfaceSwapchainCreateInfoFB surfaceInfo = {XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB};
+    surfaceInfo.createFlags =
+        XR_ANDROID_SURFACE_SWAPCHAIN_SYNCHRONOUS_BIT_FB | XR_ANDROID_SURFACE_SWAPCHAIN_USE_TIMESTAMPS_BIT_FB;
+    XrSwapchainCreateInfo info = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.next = &surfaceInfo;
+    info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    // Format, samples, faces, array and mip counts must be 0 (XR_KHR_android_surface_swapchain). The size is that of the
+    // decoder's pictures, both eyes side by side: then the views' imageRect mean the same whether the runtime measures
+    // them in the declared size or in the producer's buffers.
+    info.width = static_cast<uint32_t>(width);
+    info.height = static_cast<uint32_t>(height);
+    jobject surface = nullptr;
+    const XrResult result = xrCreateSwapchainAndroidSurfaceKHR_(session_, &info, &labSurfaceSwapchain_, &surface);
+    if (XR_SUCCEEDED(result) && surface != nullptr)
+    {
+        labSurfaceWindow_ = ANativeWindow_fromSurface(env, surface);
+    }
+    if (attach)
+    {
+        labJavaVm_->DetachCurrentThread();
+    }
+    if (labSurfaceWindow_ == nullptr)
+    {
+        LOGE("LAB surface: xrCreateSwapchainAndroidSurfaceKHR result %d, no native window", static_cast<int>(result));
+        if (labSurfaceSwapchain_ != XR_NULL_HANDLE)
+        {
+            xrDestroySwapchain(labSurfaceSwapchain_);
+            labSurfaceSwapchain_ = XR_NULL_HANDLE;
+        }
+        return false;
+    }
+    labSurfaceWidth_ = width;
+    labSurfaceHeight_ = height;
+    labSurfaceChoice_ = {};
+    labSurfaceSeenReleaseNs_ = 0;
+    labSurfaceTimings_.clear();
+    lab::Surface().OfferWindow(labSurfaceWindow_, width, height);
+    LOGI("LAB surface swapchain: %dx%d, synchronous, timestamps", width, height);
+    return true;
+}
+
+void XrApp::LabDropSurfaceSwapchain()
+{
+    if (labSurfaceSwapchain_ == XR_NULL_HANDLE)
+    {
+        return;
+    }
+    lab::Surface().OfferWindow(nullptr, 0, 0);
+    ANativeWindow_release(labSurfaceWindow_);
+    labSurfaceWindow_ = nullptr;
+    xrDestroySwapchain(labSurfaceSwapchain_);
+    labSurfaceSwapchain_ = XR_NULL_HANDLE;
+    labSurfaceChoice_ = {};
+    labSurfaceSeenReleaseNs_ = 0;
+    labSurfaceTimings_.clear();
+    LOGI("LAB surface swapchain destroyed");
+}
+
+void XrApp::LabDestroySurfaceSwapchain()
+{
+    if (!lab::Surface().IsOn() && labSurfaceSwapchain_ == XR_NULL_HANDLE)
+    {
+        return;
+    }
+    if (videoDecoder_)
+    {
+        // Every caller stops the network first; a decoder that wrote on into the surface would use a freed window.
+        LOGE("LAB surface: the decoder still runs when its surface goes; the network stops first");
+        StopNetworking();
+    }
+    lab::Surface().Stop();
+    LOGI("LAB surface totals: %s", lab::Describe(lab::Surface().Totals()).c_str());
+    LabDropSurfaceSwapchain();
+}
+
+// The runtime refused the layer of the surface: a quad per eye, and if it refuses those too, the normal path again. Only
+// the errors of a layer the runtime does not take count; any other failure of xrEndFrame changes nothing.
+void XrApp::LabSurfaceRefused(XrResult endResult)
+{
+    const bool refusal = endResult == XR_ERROR_VALIDATION_FAILURE || endResult == XR_ERROR_LAYER_INVALID ||
+                         endResult == XR_ERROR_SWAPCHAIN_RECT_INVALID || endResult == XR_ERROR_HANDLE_INVALID;
+    if (!refusal)
+    {
+        LOGW("LAB surface: xrEndFrame failed (%d), not a refusal of the layer", static_cast<int>(endResult));
+        return;
+    }
+    if (labSurfaceKind_ == LabSurfaceKind::Projection)
+    {
+        labSurfaceKind_ = LabSurfaceKind::Quads;
+        LOGE("LAB surface: xrEndFrame refused the projection layer of the surface (%d); a quad per eye from now on",
+             static_cast<int>(endResult));
+        return;
+    }
+    labSurfaceKind_ = LabSurfaceKind::Off;
+    LOGE("LAB surface: xrEndFrame refused the quads of the surface too (%d); the normal path draws from now on",
+         static_cast<int>(endResult));
+    // The decoder gets an image reader again; the surface goes once its codec is deleted (LabServeSurface).
+    lab::Surface().Stop();
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (videoDecoder_)
+        {
+            videoDecoder_->UseSurface(false);
+            videoDecoder_->Shutdown();
+        }
+    }
+    hasVideoTexture_ = false;
+    presentedVideoFrame_ = {};
+    RequestKeyframe(protocol::KEYFRAME_REASON_STREAM_RECOVERY, decoderRebuilds_, true);
+}
+
+bool XrApp::LabSurfaceFrame(XrTime displayTime)
+{
+    labSurfaceNewPicture_ = false;
+    if (labSurfaceSwapchain_ == XR_NULL_HANDLE || labSurfaceKind_ == LabSurfaceKind::Off)
+    {
+        return false;
+    }
+    const int64_t nowNs = SteadyClockNowNs();
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (videoDecoder_ && videoDecoder_->IsInitialized())
+        {
+            // The compositor takes the pictures: on this path the decoder never waits for the app to draw.
+            decoder_health::NoteDrawn(&decoderDrawing_, nowNs);
+        }
+    }
+    const lab::SurfaceChoice expected = lab::Surface().Expect(LabSurfaceSteadyNs(displayTime), nowNs);
+    // Nothing expected (all queued pictures gone with their codec): the compositor still shows what it showed, with
+    // the pose submitted last; no refresh without a layer.
+    if (expected.found || !hasVideoTexture_)
+    {
+        labSurfaceChoice_ = expected;
+    }
+    const int64_t newestReleaseNs = lab::Surface().NewestReleaseNs();
+    if (newestReleaseNs != 0 && newestReleaseNs != labSurfaceSeenReleaseNs_)
+    {
+        // A new picture is in the surface: the stream lives, as when the normal path takes one from the decoder.
+        labSurfaceSeenReleaseNs_ = newestReleaseNs;
+        hasVideoTexture_ = true;
+        lastVideoFrameTime_ = std::chrono::steady_clock::now();
+        shellHint_ = {};
+        if (transportMode_ == TransportMode::WifiUdp)
+        {
+            RememberWifiServer(serverIp_);
+        }
+        // The pictures' sizes are not seen on this path: a deferred stream configuration counts after its wait.
+        if (hasFrameDeferredStreamConfig_ &&
+            std::chrono::steady_clock::now() - frameDeferredStreamConfigSince_ > std::chrono::milliseconds(500))
+        {
+            hasFrameDeferredStreamConfig_ = false;
+            ApplyStreamConfigParameters(frameDeferredStreamConfig_);
+        }
+    }
+    if (!labSurfaceChoice_.found || !hasVideoTexture_)
+    {
+        return false;
+    }
+
+    const lab::SurfaceChoice& choice = labSurfaceChoice_;
+    NetworkReceiver::RenderPose pose = {};
+    pose.presentationTimeUs = choice.picture.pts_us;
+    pose.presentationTimeNs = choice.picture.pts_us * 1000;
+    std::memcpy(pose.position, choice.position, sizeof(pose.position));
+    std::memcpy(pose.orientation, choice.orientation, sizeof(pose.orientation));
+    pose.valid = choice.has_pose;
+    currentRenderPose_ = choice.has_pose ? pose : NetworkReceiver::RenderPose{};
+    hasCurrentRenderPose_ = choice.has_pose;
+    labRenderPoseFallback_ = false;
+
+    if (!presentedVideoFrame_.valid || presentedVideoFrame_.presentationTimeUs != choice.picture.pts_us)
+    {
+        presentedVideoFrame_ = {};
+        presentedVideoFrame_.valid = true;
+        presentedVideoFrame_.texture = videoTexture_;
+        presentedVideoFrame_.presentationTimeUs = choice.picture.pts_us;
+        // The records' acquire_ns: when the picture went into the surface. 0 for a picture submitted before that
+        // (its decoder output is in the frames' records); it stays the picture's first refresh all the same.
+        presentedVideoFrame_.localAcquireTimeNs = choice.released ? choice.picture.release_ns : 0;
+        labSurfaceNewPicture_ = true;
+        presentedVideoFrame_.renderPose = pose;
+        presentedVideoFrame_.hasRenderPose = choice.has_pose;
+        // FrameTiming for this picture, with this refresh's wake-up, once its decoder output is known.
+        LabSurfaceTiming timing;
+        timing.ptsUs = choice.picture.pts_us;
+        timing.wakeNs = frameWakeNs_;
+        timing.refreshes = std::max<uint32_t>(refreshesSinceNewPicture_, 1);
+        timing.wakeLeadNs = frameWakeLeadNs_;
+        timing.displayPeriodNs = predictedDisplayPeriodNs_;
+        labSurfaceTimings_.push_back(timing);
+        while (labSurfaceTimings_.size() > 8)
+        {
+            labSurfaceTimings_.pop_front(); // its picture never came
+        }
+        refreshesSinceNewPicture_ = 0;
+    }
+    else
+    {
+        presentedVideoFrame_.consecutiveReuses++;
+    }
+
+    // The Mac's phase lock (FrameTiming): as on the normal path, how long before the wake-up of the refresh whose layer
+    // carries the picture the decoder gave it. Here that is often negative: the compositor takes pictures after it.
+    lab::SurfacePicture released;
+    while (!labSurfaceTimings_.empty() && !frameTimingPending_)
+    {
+        if (!lab::Surface().Find(labSurfaceTimings_.front().ptsUs, &released))
+        {
+            // Not out yet; or never, if a later one is: the decoder's output thread dropped it.
+            lab::SurfacePicture later;
+            const bool laterOut = std::any_of(labSurfaceTimings_.begin() + 1, labSurfaceTimings_.end(),
+                                              [&](const LabSurfaceTiming& t) { return lab::Surface().Find(t.ptsUs, &later); });
+            if (!laterOut)
+            {
+                break;
+            }
+            labSurfaceTimings_.pop_front();
+            continue;
+        }
+        const LabSurfaceTiming timing = labSurfaceTimings_.front();
+        labSurfaceTimings_.pop_front();
+        const bool rateKnown =
+            timing.displayPeriodNs > 0 &&
+            quest_refresh::IsSettled(
+                requestedRefreshRateHz_,
+                quest_refresh::RoundToHz(1.0e9f / static_cast<float>(timing.displayPeriodNs)),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - refreshRequestTime_).count());
+        const int64_t beforeWakeNs = timing.wakeNs - released.decoder_output_ns;
+        if (released.decoder_output_ns > 0 && timing.wakeNs > 0 && rateKnown && beforeWakeNs > -1000000000LL &&
+            beforeWakeNs < 1000000000LL)
+        {
+            pendingFrameTiming_ = {};
+            pendingFrameTiming_.refreshes = static_cast<uint16_t>(std::min<uint32_t>(timing.refreshes, 0xffff));
+            pendingFrameTiming_.displayPeriodNs =
+                static_cast<uint32_t>(std::min<int64_t>(timing.displayPeriodNs, 0xffffffffLL));
+            pendingFrameTiming_.presentationTimeNs = timing.ptsUs * 1000;
+            pendingFrameTiming_.decodedBeforeWakeNs = static_cast<int32_t>(beforeWakeNs);
+            pendingFrameTiming_.sequence = frameTimingSequence_++;
+            if (timing.wakeLeadNs >= 1000000 && timing.wakeLeadNs <= 200000000)
+            {
+                pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(timing.wakeLeadNs);
+            }
+            frameTimingPending_ = true;
+        }
+    }
+    return true;
+}
+
+uint32_t XrApp::LabSurfaceLayers(XrCompositionLayerProjectionView views[2], XrCompositionLayerQuad quads[2],
+                                 const XrCompositionLayerBaseHeader** layers, uint32_t layerCount)
+{
+    // In place of the projection layer, the last one: a quad per eye, far in front of the eye along its view and as
+    // large as its field of view, with the same pose and half of the surface.
+    constexpr float kDistance = 10.0f;
+    --layerCount;
+    for (int eye = 0; eye < 2; ++eye)
+    {
+        const XrFovf& fov = views[eye].fov;
+        const float left = std::tan(fov.angleLeft), right = std::tan(fov.angleRight);
+        const float up = std::tan(fov.angleUp), down = std::tan(fov.angleDown);
+        const XrVector3f centre = RotateVector(views[eye].pose.orientation,
+                                               {kDistance * (left + right) * 0.5f, kDistance * (up + down) * 0.5f,
+                                                -kDistance});
+        quads[eye] = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        quads[eye].space = appSpace_;
+        quads[eye].eyeVisibility = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        quads[eye].subImage = views[eye].subImage;
+        quads[eye].pose.orientation = views[eye].pose.orientation;
+        quads[eye].pose.position = {views[eye].pose.position.x + centre.x, views[eye].pose.position.y + centre.y,
+                                    views[eye].pose.position.z + centre.z};
+        quads[eye].size = {kDistance * (right - left), kDistance * (up - down)};
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[eye]);
+    }
+    return layerCount;
+}
+
+void XrApp::LabSurfaceEnded(XrTime displayTime, XrResult endResult, bool submitted)
+{
+    if (!labSurfaceLayer_ || !submitted)
+    {
+        return;
+    }
+    if (XR_SUCCEEDED(endResult))
+    {
+        lab::Surface().Submitted(LabSurfaceSteadyNs(displayTime), labSurfaceChoice_.picture.pts_us);
+    }
+    else
+    {
+        LabSurfaceRefused(endResult);
+    }
+}
+
+// ─── Lab option "metrics" ───────────────────────────────────────────────────
+
+void XrApp::LabStartMetrics()
+{
+    if (!lab::Perf().metrics)
+    {
+        return;
+    }
+    if (xrSetPerformanceMetricsStateMETA_ == nullptr)
+    {
+        LOGE("LAB metrics not started: no XR_META_performance_metrics");
+        return;
+    }
+    XrPerformanceMetricsStateMETA state = {XR_TYPE_PERFORMANCE_METRICS_STATE_META};
+    state.enabled = XR_TRUE;
+    const XrResult result = xrSetPerformanceMetricsStateMETA_(session_, &state);
+    uint32_t count = 0;
+    std::vector<XrPath> paths;
+    if (XR_SUCCEEDED(xrEnumeratePerformanceMetricsCounterPathsMETA_(instance_, 0, &count, nullptr)))
+    {
+        paths.resize(count);
+        if (XR_FAILED(xrEnumeratePerformanceMetricsCounterPathsMETA_(instance_, count, &count, paths.data())))
+        {
+            count = 0;
+        }
+        paths.resize(count);
+    }
+    labMetricsCounters_.clear();
+    std::string names;
+    for (XrPath path : paths)
+    {
+        std::string name = PathToString(instance_, path);
+        static const std::string kPrefix = "/perfmetrics_meta/";
+        if (name.rfind(kPrefix, 0) == 0)
+        {
+            name = name.substr(kPrefix.size());
+        }
+        names += (names.empty() ? "" : " ") + name;
+        labMetricsCounters_.emplace_back(path, name);
+    }
+    LOGI("LAB metrics: result %d, %zu counters: %s", static_cast<int>(result), labMetricsCounters_.size(),
+         names.c_str());
+}
+
+// " meta:<counter>=<value> ..." for each counter, "-" for one without a valid value.
+std::string XrApp::LabMetricsText()
+{
+    std::string text;
+    for (const auto& [path, name] : labMetricsCounters_)
+    {
+        XrPerformanceMetricsCounterMETA counter = {XR_TYPE_PERFORMANCE_METRICS_COUNTER_META};
+        char part[160];
+        if (XR_FAILED(xrQueryPerformanceMetricsCounterMETA_(session_, path, &counter)) ||
+            (counter.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_ANY_VALUE_VALID_BIT_META) == 0)
+        {
+            std::snprintf(part, sizeof(part), " meta:%s=-", name.c_str());
+        }
+        else if ((counter.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META) != 0)
+        {
+            std::snprintf(part, sizeof(part), " meta:%s=%.3f", name.c_str(), counter.floatValue);
+        }
+        else
+        {
+            std::snprintf(part, sizeof(part), " meta:%s=%u", name.c_str(), counter.uintValue);
+        }
+        text += part;
+    }
+    return text;
 }
 
 void XrApp::StopForLab()

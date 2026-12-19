@@ -4,6 +4,8 @@
 // and the Mac's runtime at the other end of the three connections. connect() hands out socket pairs: no port is opened.
 //
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
+// With the lab option "surface" the decoder writes into a surface swapchain: the fake compositor latches its pictures
+// as BufferQueue does with presentation times, and counts the poses that did not belong to the picture shown.
 // Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
 // calls.csv (when it made the calls that the records have time stamps for), timing.csv (the FrameTiming reports for
 // the Mac's phase lock), waits.csv (with xr_lead_us: predicted display time and return of each xrWaitFrame).
@@ -12,6 +14,7 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/multinetwork.h>
+#include <android/native_window_jni.h>
 #include <android_native_app_glue.h>
 #include <lab/lab_motion.h>
 #include <lab/lab_records.h>
@@ -132,6 +135,18 @@ struct Options
     long native_fence = 1;      // EGL has EGL_ANDROID_native_fence_sync
     long fence_fails = 0;       // and still makes no fence
     long image_fails = 0;       // the first so many EGLImages cannot be made
+    // Lab option "surface". The fake compositor latches kLatchLeadNs before each display time of a refresh whose layers
+    // used the surface: first in, first out, the front picture retired while the next is due, then taken if due.
+    long surface_ext = 1;       // 1: XR_KHR_android_surface_swapchain and XR_FB_android_surface_swapchain_create,
+                                // 2: only the first, 0: neither
+    long surface_projection = 1; // 0: xrEndFrame refuses a projection layer on the surface swapchain
+    long surface_slots = 3;     // pictures the surface's queue holds before the decoder's next release has to wait
+    long surface_quads = 1;     // 0: xrEndFrame refuses quad layers on the surface swapchain too
+    long end_error_at = 0;
+    long resize_at = 0;         // the Mac's stream gets another encoded size from this frame on      // xrEndFrame fails with XR_ERROR_RUNTIME_FAILURE in this refresh
+    long late_output_us = 0;    // the decoder gives a picture this long after its input, and the Mac does not wait
+    long id_ahead_us = 0;       // the Mac draws for a display time this much later than the sample's
+    long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
 } options;
 
 static std::string folder;
@@ -528,6 +543,137 @@ static void SendPiece(uint32_t frame, int64_t timeNs, uint8_t nalHeader, bool la
 
 static void WaitForPicture(int64_t presentationTimeUs);
 
+// --- Surface swapchain ----------------------------------------------------------------------------------------------
+// XR_KHR_android_surface_swapchain with XR_FB_android_surface_swapchain_create (lab option "surface"). The decoder is
+// the surface's one producer; it queues pictures with releaseOutputBufferAtTime. The compositor composes each refresh
+// whose layers used the surface kLatchLeadNs before its display time, as BufferQueue acquires with a presentation time:
+// first in, first out, the front picture retired while the next one is due, then taken if due itself. Times are those
+// of the client's steady_clock, display times converted from XrTime.
+
+constexpr int64_t kLatchLeadNs = 4000000;
+static long jniAttaches = 0, jniDetaches = 0;
+static XrSwapchain const kSurfaceSwapchain = (XrSwapchain)0x5f;
+static ANativeWindow* const kSurfaceWindow = (ANativeWindow*)0x5e;
+static jobject const kSurfaceObject = (jobject)0x5d;
+static int64_t ClientNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct SurfaceBuffer
+{
+    int64_t us = 0;
+    int64_t timestampNs = 0;
+    int64_t queuedNs = 0;
+};
+struct SurfaceComposition
+{
+    long refresh = 0;
+    int64_t displayNs = 0;
+    XrQuaternionf orientation = {};
+    bool hasPosition = false; // the head's position: halfway between the eyes of a projection layer
+    XrVector3f position = {};
+};
+static struct FakeSurface
+{
+    std::mutex mutex;
+    bool exists = false;
+    long made = 0;
+    long windowRefs = 0;           // ANativeWindow_fromSurface minus ANativeWindow_release
+    long producer = 0;             // number of the codec connected, 0: none
+    long connects = 0;
+    std::deque<SurfaceBuffer> queue;
+    bool holding = false;
+    SurfaceBuffer shown;
+    std::deque<SurfaceComposition> compositions;
+    std::map<int64_t, XrPosef> sent; // each picture's render pose
+    long released = 0, latched = 0, retired = 0, blocked = 0, notRendered = 0, untimed = 0, afterFree = 0;
+    long secondProducer = 0, disconnectedQueued = 0, wrongCalls = 0, match = 0, mismatch = 0, none = 0, refused = 0;
+    long projectionLayers = 0, quadLayers = 0, earliest = 0, wrongSize = 0, rendered = 0;
+    uint32_t width = 0, height = 0;           // declared
+    uint32_t codecWidth = 0, codecHeight = 0; // of the pictures of the codec that writes into it
+    AMediaCodec* producerCodec = nullptr;
+    void (*renderedCallback)(AMediaCodec*, void*, int64_t, int64_t) = nullptr;
+    void* renderedContext = nullptr;
+    std::deque<std::pair<int64_t, int64_t>> renderedDue; // picture, when the compositor took it
+    int64_t mostAheadNs = 0;       // the latest timestamp after its release
+    int64_t lastShownUs = 0;
+} surface;
+
+static double Dot(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    return (double)a.x * b.x + (double)a.y * b.y + (double)a.z * b.z + (double)a.w * b.w;
+}
+
+// The compositions due by nowNs; surface.mutex held.
+static void SurfaceCompose(int64_t nowNs)
+{
+    while (!surface.compositions.empty() && surface.compositions.front().displayNs - kLatchLeadNs <= nowNs)
+    {
+        const SurfaceComposition composition = surface.compositions.front();
+        surface.compositions.pop_front();
+        const int64_t latchNs = composition.displayNs - kLatchLeadNs;
+        size_t size = 0;
+        while (size < surface.queue.size() && surface.queue[size].queuedNs <= latchNs) ++size;
+        const auto due = [&](size_t i) { return surface.queue[i].timestampNs <= composition.displayNs; };
+        while (size >= 2 && due(1))
+        {
+            surface.queue.pop_front();
+            --size;
+            ++surface.retired;
+        }
+        if (size >= 1 && due(0))
+        {
+            surface.shown = surface.queue.front();
+            surface.renderedDue.push_back({surface.shown.us, latchNs});
+            surface.queue.pop_front();
+            surface.holding = true;
+            ++surface.latched;
+            if (surface.shown.us < surface.lastShownUs) Log("FAKE ERROR the surface shows an older picture");
+            surface.lastShownUs = surface.shown.us;
+        }
+        if (!surface.holding)
+        {
+            ++surface.none;
+            continue;
+        }
+        // The picture whose render pose the layer has: the nearest one.
+        int64_t nearest = 0;
+        double best = 1e9;
+        for (const auto& [us, pose] : surface.sent)
+        {
+            double distance = 1 - std::fabs(Dot(pose.orientation, composition.orientation));
+            if (composition.hasPosition)
+            {
+                const XrVector3f& a = pose.position;
+                const XrVector3f& b = composition.position;
+                distance += std::fabs(a.x - b.x) + std::fabs(a.y - b.y) + std::fabs(a.z - b.z);
+            }
+            if (distance < best) best = distance, nearest = us;
+        }
+        if (nearest == surface.shown.us) ++surface.match;
+        else
+        {
+            if (surface.mismatch++ < 5)
+                Log("FAKE surface: refresh %ld shows picture %lld with the pose of %lld", composition.refresh,
+                    (long long)surface.shown.us, (long long)nearest);
+        }
+    }
+}
+
+static void SurfaceSummary()
+{
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (surface.made == 0 && surface.refused == 0) return;
+    Log("FAKE surface: made=%ld window_refs=%ld producer=%ld connects=%ld released=%ld latched=%ld retired=%ld "
+        "wrong_size=%ld rendered=%ld blocked=%ld not_rendered=%ld untimed=%ld after_free=%ld second_producer=%ld disconnected_queued=%ld "
+        "wrong_calls=%ld match=%ld mismatch=%ld none=%ld refused=%ld projection_layers=%ld quad_layers=%ld "
+        "most_ahead_us=%lld jni_attaches=%ld jni_detaches=%ld",
+        surface.made, surface.windowRefs, surface.producer, surface.connects, surface.released, surface.latched,
+        surface.retired, surface.wrongSize, surface.rendered, surface.blocked, surface.notRendered, surface.untimed, surface.afterFree,
+        surface.secondProducer, surface.disconnectedQueued, surface.wrongCalls, surface.match, surface.mismatch,
+        surface.none, surface.refused, surface.projectionLayers, surface.quadLayers,
+        (long long)(surface.mostAheadNs / 1000), jniAttaches, jniDetaches);
+}
+
+
 static bool IsSilent()
 {
     return options.silent_at != 0 && refresh >= options.silent_at &&
@@ -634,11 +780,28 @@ static void MacFrame()
         memcpy(pose.orientation, packet.headOrientation, sizeof(pose.orientation));
         if (options.no_id_every == 0 || frame % options.no_id_every != 0)
         {
-            const lab::IdHalves id = lab::SplitId(packet.timestampNs);
+            const lab::IdHalves id = lab::SplitId(packet.timestampNs + options.id_ahead_us * 1000);
             pose.reserved = id.reserved;
             pose.reserved2 = id.reserved2;
         }
         SendRecord(protocol::VIDEO_PORT, protocol::TcpRecordType::RenderPose, &pose, sizeof(pose));
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        surface.sent[timeNs / 1000] = {{pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]},
+                                       {pose.position[0], pose.position[1], pose.position[2]}};
+        while (surface.sent.size() > 256) surface.sent.erase(surface.sent.begin());
+    }
+    if (options.resize_at != 0 && (long)frame == options.resize_at && macSockets.count(protocol::CONTROL_PORT) != 0)
+    {
+        protocol::StreamConfigUpdate update;
+        update.sequence = 1;
+        update.renderWidth = 2880;
+        update.renderHeight = 1504;
+        update.encodedWidth = 2880;
+        update.encodedHeight = 1504;
+        update.refreshRateHz = (uint32_t)options.hz;
+        SendRecord(protocol::CONTROL_PORT, protocol::TcpRecordType::Control, &update, sizeof(update));
+        keyframeWanted = true;
+        Log("FAKE the Mac resizes its stream to 2880x1504 from frame %u", frame);
     }
     const bool wantH264 = (options.h264_from != 0 && (long)frame >= options.h264_from) ||
                           (options.switch_codec_on_rebuild && rebuildAsked);
@@ -693,6 +856,11 @@ static std::mutex decoderMutex;
 static std::condition_variable decoderWake;
 static std::deque<int64_t> decoded;   // waiting for dequeueOutputBuffer
 static std::deque<int64_t> pictures;  // released to the image reader
+static std::deque<int64_t> decodedAtNs; // when each of decoded came in (late_output_us)
+static int64_t surfaceNewestUs = 0;    // the newest picture released into the surface swapchain
+// The client asked for a surface swapchain. Its frame thread makes it of the decoder's size once the decoder asks,
+// while the decoder's thread waits: the Mac waits for no picture on the frame thread before the first one came.
+static std::atomic<bool> surfaceAsked{false};
 static int64_t outputUs = 0;
 static int64_t acquiredUs = 0;
 static uint8_t inputBuffer[4096];
@@ -703,13 +871,19 @@ constexpr size_t kInputBuffers = 8;
 
 static void WaitForPicture(int64_t presentationTimeUs)
 {
+    if (options.late_output_us != 0)
+    {
+        return; // the Mac does not wait for a decoder that is late
+    }
     const bool faults = options.lose_every || options.codec_error_at || options.codec_stuck_at ||
                         options.strict_parameters || options.first_input_after_us || options.cut_first_keyframe ||
                         options.answer_keyframes || options.start_mid_gop || options.h264_from;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(faults ? 20 : 2000);
     std::unique_lock<std::mutex> lock(decoderMutex);
+    const bool firstOnSurface = surfaceAsked && surfaceNewestUs == 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(faults || firstOnSurface ? 20 : 2000);
     decoderWake.wait_until(lock, until, [&] {
-        return pictures.size() >= kReaderImages || (!pictures.empty() && pictures.back() >= presentationTimeUs);
+        return pictures.size() >= kReaderImages || (!pictures.empty() && pictures.back() >= presentationTimeUs) ||
+               surfaceNewestUs >= presentationTimeUs;
     });
 }
 
@@ -740,6 +914,7 @@ struct AMediaCodec
     long errorReturns = 0;        // calls that returned an error
     long inputs = 0;              // buffers with data queued
     bool waitedAgain = false;     // asked to wait for an input buffer, not the first time
+    bool surface = false;         // configured with the surface swapchain's window
     std::chrono::steady_clock::time_point started;
 };
 static long codecsMade = 0;
@@ -764,6 +939,23 @@ static bool Faulty(const AMediaCodec* codec) { return codec->number == 1; }
 // Slow and failing starts are for the new decoders of a rebuild: those of the first codec's kind.
 static bool SlowKind(const AMediaCodec* codec) { return codec->number > 1 && (int)IsAvc(codec->name) == firstCodecKind; }
 
+
+// The codec lets the surface go: what it queued and no composition took goes with it.
+static void SurfaceDisconnect(AMediaCodec* codec)
+{
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (!codec->surface || surface.producer != codec->number) return;
+    SurfaceCompose(ClientNs());
+    surface.disconnectedQueued += (long)surface.queue.size();
+    surface.queue.clear();
+    surface.producer = 0;
+    surface.producerCodec = nullptr;
+    surface.renderedCallback = nullptr;
+    surface.renderedDue.clear();
+    codec->surface = false;
+    Log("FAKE surface: codec %ld lets the surface go", codec->number);
+}
+
 extern "C"
 {
 AMediaFormat* AMediaFormat_new() { return new AMediaFormat; }
@@ -786,9 +978,43 @@ AMediaCodec* AMediaCodec_createCodecByName(const char* name)
 }
 media_status_t AMediaCodec_getName(AMediaCodec* codec, char** name) { *name = strdup(codec->name.c_str()); return AMEDIA_OK; }
 void AMediaCodec_releaseName(AMediaCodec*, char* name) { free(name); }
-media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* format, ANativeWindow*, AMediaCrypto*, uint32_t)
+media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* format, ANativeWindow* window, AMediaCrypto*, uint32_t)
 {
     if (codec->refuses) return AMEDIA_ERROR_UNSUPPORTED;
+    if (window == kSurfaceWindow)
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if (!surface.exists || surface.windowRefs <= 0)
+        {
+            ++surface.afterFree;
+            Log("FAKE ERROR codec %ld is configured with a surface that is gone", codec->number);
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        if (surface.producer != 0)
+        {
+            ++surface.secondProducer;
+            Log("FAKE codec %ld cannot connect: codec %ld writes into the surface", codec->number, surface.producer);
+            return AMEDIA_ERROR_UNKNOWN; // as BufferQueue: one producer
+        }
+        surface.producer = codec->number;
+        surface.producerCodec = codec;
+        surface.renderedCallback = nullptr;
+        ++surface.connects;
+        codec->surface = true;
+        const auto size = [&](const char* key) {
+            const auto found = format->values.find(key);
+            return found == format->values.end() ? 0u : (uint32_t)std::stoul(found->second.substr(6)); // int32(N)
+        };
+        surface.codecWidth = size("width");
+        surface.codecHeight = size("height");
+        if (surface.codecWidth != surface.width || surface.codecHeight != surface.height)
+        {
+            ++surface.wrongSize;
+            Log("FAKE ERROR the surface is declared %ux%u, the pictures are %ux%u", surface.width, surface.height,
+                surface.codecWidth, surface.codecHeight);
+        }
+        Log("FAKE surface: codec %ld connects, %ux%u", codec->number, surface.codecWidth, surface.codecHeight);
+    }
     codec->configured.values = format->values;
     return AMEDIA_OK;
 }
@@ -819,6 +1045,7 @@ media_status_t AMediaCodec_start(AMediaCodec* codec)
 }
 media_status_t AMediaCodec_stop(AMediaCodec* codec)
 {
+    SurfaceDisconnect(codec);
     if (codec->number == 1 && options.codec_stop_ms)
     {
         Log("FAKE codec 1 stops slowly");
@@ -828,6 +1055,7 @@ media_status_t AMediaCodec_stop(AMediaCodec* codec)
 }
 media_status_t AMediaCodec_delete(AMediaCodec* codec)
 {
+    SurfaceDisconnect(codec);
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
         Log("FAKE codec %ld deleted after %ld error returns", codec->number, codec->errorReturns);
@@ -939,6 +1167,7 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* codec, size_t, off_t, s
     if (size >= 64 && inputBuffer[size - 64 + 5] != 0) // the last piece of a picture
     {
         decoded.push_back((int64_t)timeUs);
+        decodedAtNs.push_back(SteadyNs());
         decoderWake.notify_all();
     }
     return AMEDIA_OK;
@@ -956,20 +1185,89 @@ ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec* codec, AMediaCodecBufferInf
     {
         return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
     }
+    if (options.late_output_us != 0)
+    {
+        const int64_t readyNs = decodedAtNs.front() + options.late_output_us * 1000;
+        if (SteadyNs() < readyNs)
+        {
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(readyNs - SteadyNs(), timeoutUs * 1000)));
+            lock.lock();
+            if (SteadyNs() < readyNs || decoded.empty()) return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+        }
+    }
     lock.unlock();
     usleep(300); // decoding
     lock.lock();
     outputUs = decoded.front();
     decoded.pop_front();
+    decodedAtNs.pop_front();
     *info = {};
     info->presentationTimeUs = outputUs;
     return 0;
 }
-media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool)
+media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec* codec, size_t, bool render)
 {
+    if (codec->surface)
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        ++(render ? surface.untimed : surface.notRendered);
+        if (render) Log("FAKE ERROR a picture goes into the surface without its time");
+    }
+    if (codec->surface)
+    {
+        std::lock_guard<std::mutex> lock(decoderMutex);
+        surfaceNewestUs = std::max(surfaceNewestUs, outputUs); // decoded, though not shown
+        decoderWake.notify_all();
+        return AMEDIA_OK;
+    }
     Call call("release", outputUs);
     std::lock_guard<std::mutex> lock(decoderMutex);
     pictures.push_back(outputUs);
+    decoderWake.notify_all();
+    return AMEDIA_OK;
+}
+media_status_t AMediaCodec_setOnFrameRenderedCallback(AMediaCodec* codec,
+                                                      void (*callback)(AMediaCodec*, void*, int64_t, int64_t),
+                                                      void* context)
+{
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (codec->surface && surface.producer == codec->number)
+    {
+        surface.renderedCallback = callback;
+        surface.renderedContext = context;
+    }
+    return AMEDIA_OK;
+}
+media_status_t AMediaCodec_releaseOutputBufferAtTime(AMediaCodec* codec, size_t, int64_t timestampNs)
+{
+    Call call("release", outputUs);
+    const int64_t nowNs = ClientNs();
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if (!codec->surface || !surface.exists || surface.windowRefs <= 0 || surface.producer != codec->number)
+        {
+            ++surface.afterFree;
+            Log("FAKE ERROR codec %ld releases into a surface it has not got", codec->number);
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        SurfaceCompose(nowNs);
+        if ((long)surface.queue.size() + (surface.holding ? 1 : 0) >= options.surface_slots)
+        {
+            ++surface.blocked;
+            Log("FAKE ERROR the decoder's release waits for a free buffer of the surface");
+        }
+        surface.queue.push_back({outputUs, timestampNs, nowNs});
+        ++surface.released;
+        surface.mostAheadNs = std::max(surface.mostAheadNs, timestampNs - nowNs);
+        if (surface.released <= 3)
+        {
+            Log("FAKE surface: picture %lld released, due %lld us later", (long long)outputUs,
+                (long long)((timestampNs - nowNs) / 1000));
+        }
+    }
+    std::lock_guard<std::mutex> lock(decoderMutex);
+    surfaceNewestUs = std::max(surfaceNewestUs, outputUs);
     decoderWake.notify_all();
     return AMEDIA_OK;
 }
@@ -993,7 +1291,7 @@ struct Gpu
     long finished = 0;             // sequence of the last glFinish
     std::map<int, long> lastDraw;  // buffer -> sequence of its last draw
     int boundBuffer = -1;          // the buffer of the video texture
-    long finishes = 0, unsafe = 0, shutdownReleases = 0, wrongBinding = 0, destroyedBound = 0;
+    long finishes = 0, unsafe = 0, shutdownReleases = 0, wrongBinding = 0, destroyedBound = 0, draws = 0;
     long imagesMade = 0, imagesDestroyed = 0, fencesMade = 0, fencesUsed = 0, mostBuffersHeld = 0;
     std::map<int, long> refs;      // buffer -> references the client holds
     std::map<long, int> imageBuffer; // EGLImage -> buffer; erased when destroyed
@@ -1050,10 +1348,10 @@ static void GpuSummary()
     for (const auto& [buffer, count] : gpu.refs) refsLeft += count;
     Log("FAKE gpu: pictures=%ld readers=%ld unsafe_releases=%ld shutdown_releases=%ld glFinish=%ld images_made=%ld "
         "images_destroyed=%ld wrong_binding=%ld destroyed_bound=%ld buffer_refs_left=%ld fences_made=%ld fences_used=%ld "
-        "fence_fds_left=%zu most_buffers_held=%ld",
+        "fence_fds_left=%zu most_buffers_held=%ld draws=%ld",
         gpu.handedOut, gpu.readers, gpu.unsafe, gpu.shutdownReleases, gpu.finishes, gpu.imagesMade,
         gpu.imagesDestroyed, gpu.wrongBinding, gpu.destroyedBound, refsLeft, gpu.fencesMade, gpu.fencesUsed,
-        gpu.fenceFds.size(), gpu.mostBuffersHeld);
+        gpu.fenceFds.size(), gpu.mostBuffersHeld, gpu.draws);
 }
 
 media_status_t AImageReader_new(int32_t, int32_t, int32_t, int32_t, AImageReader** reader)
@@ -1250,6 +1548,7 @@ void glDisable(GLenum) {}
 void glDrawArrays(GLenum, GLint, GLsizei)
 {
     std::lock_guard<std::mutex> lock(gpu.mutex);
+    ++gpu.draws;
     if (gpu.boundBuffer >= 0) gpu.lastDraw[gpu.boundBuffer] = ++gpu.sequence; // it may sample the video texture
 }
 void glEnable(GLenum) {}
@@ -1288,6 +1587,56 @@ void glVertexAttribPointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void
 void glViewport(GLint, GLint, GLsizei, GLsizei) {}
 }
 
+// --- JNI and the surface's window -----------------------------------------------------------------------------------
+
+static JNIEnv fakeEnv = {};
+static thread_local bool jniAttached = false;
+static jint VmAttach(JavaVM*, JNIEnv** env, void*)
+{
+    jniAttached = true;
+    ++jniAttaches;
+    *env = &fakeEnv;
+    return JNI_OK;
+}
+static jint VmDetach(JavaVM*)
+{
+    if (!jniAttached) Log("FAKE ERROR a thread that is not attached detaches");
+    jniAttached = false;
+    ++jniDetaches;
+    return JNI_OK;
+}
+static jint VmGetEnv(JavaVM*, void** env, jint)
+{
+    *env = jniAttached ? &fakeEnv : nullptr;
+    return jniAttached ? JNI_OK : JNI_EDETACHED;
+}
+static const JNIInvokeInterface vmFunctions = {nullptr, nullptr, nullptr, nullptr, VmAttach, VmDetach, VmGetEnv, nullptr};
+static JavaVM fakeVm = {&vmFunctions};
+
+extern "C"
+{
+ANativeWindow* ANativeWindow_fromSurface(JNIEnv* env, jobject object)
+{
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (!jniAttached || env != &fakeEnv || object != kSurfaceObject || !surface.exists)
+    {
+        Log("FAKE ERROR ANativeWindow_fromSurface without an attached thread or a surface");
+        return nullptr;
+    }
+    ++surface.windowRefs;
+    return kSurfaceWindow;
+}
+void ANativeWindow_release(ANativeWindow* window)
+{
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (window != kSurfaceWindow || --surface.windowRefs < 0)
+    {
+        ++surface.afterFree;
+        Log("FAKE ERROR a window released that was not taken");
+    }
+}
+}
+
 // --- OpenXR ---------------------------------------------------------------------------------------------------------
 
 static std::deque<XrSessionState> sessionStates;
@@ -1297,6 +1646,74 @@ static const char* const kExtensions[] = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME
                                           XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME,
                                           XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
 static bool timespecEnabled = false;
+static bool surfaceKhrEnabled = false, surfaceFbEnabled = false, metricsEnabled = false, metricsOn = false;
+static std::map<XrPath, std::string> pathNames;
+static XrResult CreateSurfaceSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* chain, jobject* object)
+{
+    const auto* fb = (const XrAndroidSurfaceSwapchainCreateInfoFB*)info->next;
+    const bool valid = surfaceKhrEnabled && surfaceFbEnabled && info->format == 0 && info->sampleCount == 0 &&
+                       info->faceCount == 0 && info->arraySize == 0 && info->mipCount == 0 && info->width > 0 &&
+                       info->height > 0 && fb != nullptr && fb->type == XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB &&
+                       fb->createFlags == (XR_ANDROID_SURFACE_SWAPCHAIN_SYNCHRONOUS_BIT_FB |
+                                           XR_ANDROID_SURFACE_SWAPCHAIN_USE_TIMESTAMPS_BIT_FB);
+    if (!valid || !jniAttached)
+    {
+        Log("FAKE ERROR xrCreateSwapchainAndroidSurfaceKHR: %s", valid ? "the thread is not attached" : "invalid");
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (surface.exists) Log("FAKE ERROR a second surface swapchain");
+    surface.exists = true;
+    surface.width = info->width;
+    surface.height = info->height;
+    ++surface.made;
+    Log("FAKE surface swapchain %ux%u made", info->width, info->height);
+    *chain = kSurfaceSwapchain;
+    *object = kSurfaceObject;
+    return XR_SUCCESS;
+}
+static bool IsSurface(XrSwapchain chain)
+{
+    if (chain != kSurfaceSwapchain) return false;
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    ++surface.wrongCalls;
+    Log("FAKE ERROR a call other than xrDestroySwapchain on the surface swapchain");
+    return true;
+}
+static const char* const kMetrics[] = {"/perfmetrics_meta/app/motion_to_photon_latency", "/perfmetrics_meta/compositor/dropped_frame_count"};
+static XrResult EnumerateMetrics(XrInstance, uint32_t capacity, uint32_t* count, XrPath* paths)
+{
+    *count = 2;
+    for (uint32_t i = 0; i < capacity && i < 2; ++i)
+    {
+        paths[i] = std::hash<std::string>{}(kMetrics[i]) | 1;
+        pathNames[paths[i]] = kMetrics[i];
+    }
+    return XR_SUCCESS;
+}
+static XrResult SetMetrics(XrSession, const XrPerformanceMetricsStateMETA* state)
+{
+    metricsOn = state->enabled == XR_TRUE;
+    Log("FAKE metrics %s", metricsOn ? "on" : "off");
+    return XR_SUCCESS;
+}
+static XrResult QueryMetric(XrSession, XrPath path, XrPerformanceMetricsCounterMETA* counter)
+{
+    counter->counterFlags = 0;
+    if (!metricsOn) return XR_SUCCESS;
+    if (pathNames[path] == kMetrics[0])
+    {
+        counter->counterFlags = XR_PERFORMANCE_METRICS_COUNTER_ANY_VALUE_VALID_BIT_META | XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META;
+        counter->counterUnit = XR_PERFORMANCE_METRICS_COUNTER_UNIT_MILLISECONDS_META;
+        counter->floatValue = 1.5f;
+    }
+    else
+    {
+        counter->counterFlags = XR_PERFORMANCE_METRICS_COUNTER_ANY_VALUE_VALID_BIT_META | XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META;
+        counter->uintValue = 3;
+    }
+    return XR_SUCCESS;
+}
 static bool perfEnabled = false, threadEnabled = false;
 static int perfNoticesSent = 0;
 static std::atomic<int> nextThreadNumber{1000};
@@ -1415,6 +1832,10 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrLocateHandJointsEXT") *function = (PFN_xrVoidFunction)LocateHandJoints;
     if (wanted == "xrPerfSettingsSetPerformanceLevelEXT" && perfEnabled) *function = (PFN_xrVoidFunction)SetPerformanceLevel;
     if (wanted == "xrSetAndroidApplicationThreadKHR" && threadEnabled) *function = (PFN_xrVoidFunction)SetApplicationThread;
+    if (wanted == "xrCreateSwapchainAndroidSurfaceKHR" && surfaceKhrEnabled) *function = (PFN_xrVoidFunction)CreateSurfaceSwapchain;
+    if (wanted == "xrEnumeratePerformanceMetricsCounterPathsMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)EnumerateMetrics;
+    if (wanted == "xrSetPerformanceMetricsStateMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)SetMetrics;
+    if (wanted == "xrQueryPerformanceMetricsCounterMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)QueryMetric;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
@@ -1422,6 +1843,9 @@ XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, 
     std::vector<const char*> names(kExtensions, kExtensions + (options.rates ? 4 : options.timespec ? 3 : 2));
     if (options.perf_ext) names.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
     if (options.thread_ext) names.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    if (options.surface_ext != 0) names.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
+    if (options.surface_ext == 1) names.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
+    if (options.meta_metrics) names.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
     *count = (uint32_t)names.size();
     for (uint32_t i = 0; i < capacity && i < *count; ++i)
     {
@@ -1436,6 +1860,14 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance
         timespecEnabled |= strcmp(info->enabledExtensionNames[i], kExtensions[2]) == 0;
         perfEnabled |= strcmp(info->enabledExtensionNames[i], XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0;
         threadEnabled |= strcmp(info->enabledExtensionNames[i], XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME) == 0;
+        surfaceKhrEnabled |= strcmp(info->enabledExtensionNames[i], XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME) == 0;
+        surfaceFbEnabled |= strcmp(info->enabledExtensionNames[i], XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME) == 0;
+        metricsEnabled |= strcmp(info->enabledExtensionNames[i], XR_META_PERFORMANCE_METRICS_EXTENSION_NAME) == 0;
+    }
+    surfaceAsked = surfaceKhrEnabled;
+    if (surfaceKhrEnabled || surfaceFbEnabled)
+    {
+        Log("FAKE surface extensions enabled: khr=%d fb=%d", surfaceKhrEnabled, surfaceFbEnabled);
     }
     Log("FAKE performance settings %s, thread settings %s", perfEnabled ? "enabled" : "not enabled",
         threadEnabled ? "enabled" : "not enabled");
@@ -1445,6 +1877,7 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance
 XrResult xrDestroyInstance(XrInstance)
 {
     GpuSummary();
+    SurfaceSummary();
     Log("FAKE xrDestroyInstance");
     FlushFiles();
     return XR_SUCCESS;
@@ -1485,7 +1918,14 @@ XrResult xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* inf
 XrResult xrDestroySpace(XrSpace) { return XR_SUCCESS; }
 XrResult xrGetReferenceSpaceBoundsRect(XrSession, XrReferenceSpaceType, XrExtent2Df*) { return XR_SPACE_BOUNDS_UNAVAILABLE; }
 XrResult xrStringToPath(XrInstance, const char* text, XrPath* path) { *path = std::hash<std::string>{}(text) | 1; return XR_SUCCESS; }
-XrResult xrPathToString(XrInstance, XrPath, uint32_t, uint32_t* count, char*) { *count = 0; return XR_ERROR_PATH_INVALID; }
+XrResult xrPathToString(XrInstance, XrPath path, uint32_t capacity, uint32_t* count, char* text)
+{
+    const auto found = pathNames.find(path); // only the metrics' paths are known
+    if (found == pathNames.end() || capacity <= found->second.size()) { *count = 0; return XR_ERROR_PATH_INVALID; }
+    strcpy(text, found->second.c_str());
+    *count = (uint32_t)found->second.size() + 1;
+    return XR_SUCCESS;
+}
 XrResult xrCreateActionSet(XrInstance, const XrActionSetCreateInfo*, XrActionSet* set) { *set = (XrActionSet)1; return XR_SUCCESS; }
 XrResult xrCreateAction(XrActionSet, const XrActionCreateInfo*, XrAction* action) { *action = (XrAction)1; return XR_SUCCESS; }
 XrResult xrCreateActionSpace(XrSession, const XrActionSpaceCreateInfo*, XrSpace* space) { *space = (XrSpace)2; return XR_SUCCESS; }
@@ -1500,11 +1940,27 @@ XrResult xrGetActionStateFloat(XrSession, const XrActionStateGetInfo*, XrActionS
 XrResult xrGetActionStateBoolean(XrSession, const XrActionStateGetInfo*, XrActionStateBoolean* state) { state->isActive = options.hands; state->currentState = XR_TRUE; return XR_SUCCESS; }
 XrResult xrGetActionStateVector2f(XrSession, const XrActionStateGetInfo*, XrActionStateVector2f* state) { state->isActive = options.hands; state->currentState = {1, 1}; return XR_SUCCESS; }
 XrResult xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo*, XrSwapchain* chain) { *chain = (XrSwapchain)1; return XR_SUCCESS; }
-XrResult xrDestroySwapchain(XrSwapchain) { return XR_SUCCESS; }
-XrResult xrEnumerateSwapchainImages(XrSwapchain, uint32_t, uint32_t* count, XrSwapchainImageBaseHeader*) { *count = 3; return XR_SUCCESS; }
-XrResult xrAcquireSwapchainImage(XrSwapchain, const XrSwapchainImageAcquireInfo*, uint32_t* index) { *index = 0; return XR_SUCCESS; }
-XrResult xrWaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo*) { return XR_SUCCESS; }
-XrResult xrReleaseSwapchainImage(XrSwapchain, const XrSwapchainImageReleaseInfo*) { return XR_SUCCESS; }
+XrResult xrDestroySwapchain(XrSwapchain chain)
+{
+    if (chain != kSurfaceSwapchain) return XR_SUCCESS;
+    std::lock_guard<std::mutex> lock(surface.mutex);
+    if (surface.producer != 0)
+    {
+        ++surface.afterFree;
+        Log("FAKE ERROR the surface swapchain is destroyed while codec %ld writes into it", surface.producer);
+    }
+    if (surface.windowRefs != 0) Log("FAKE surface swapchain destroyed with %ld window references", surface.windowRefs);
+    surface.exists = false;
+    surface.queue.clear();
+    surface.holding = false;
+    surface.compositions.clear();
+    Log("FAKE surface swapchain destroyed");
+    return XR_SUCCESS;
+}
+XrResult xrEnumerateSwapchainImages(XrSwapchain chain, uint32_t, uint32_t* count, XrSwapchainImageBaseHeader*) { if (IsSurface(chain)) return XR_ERROR_VALIDATION_FAILURE; *count = 3; return XR_SUCCESS; }
+XrResult xrAcquireSwapchainImage(XrSwapchain chain, const XrSwapchainImageAcquireInfo*, uint32_t* index) { if (IsSurface(chain)) return XR_ERROR_VALIDATION_FAILURE; *index = 0; return XR_SUCCESS; }
+XrResult xrWaitSwapchainImage(XrSwapchain chain, const XrSwapchainImageWaitInfo*) { return IsSurface(chain) ? XR_ERROR_VALIDATION_FAILURE : XR_SUCCESS; }
+XrResult xrReleaseSwapchainImage(XrSwapchain chain, const XrSwapchainImageReleaseInfo*) { return IsSurface(chain) ? XR_ERROR_VALIDATION_FAILURE : XR_SUCCESS; }
 
 XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 {
@@ -1538,6 +1994,10 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     {
         frameThread = std::this_thread::get_id();
         Log("FAKE the frame loop is thread %d", gettid());
+    }
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        SurfaceCompose(ClientNs());
     }
     const long late = options.real_time ? std::min<long>(options.mac_late_us, basePeriodNs / 1000) : 0;
     if (late > 0) usleep(late);
@@ -1665,6 +2125,26 @@ XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* loc
 XrResult xrEndFrame(XrSession, const XrFrameEndInfo* info)
 {
     Call call("end", info->displayTime);
+    {
+        // MediaCodec says which pictures the consumer took, a little after it did.
+        std::unique_lock<std::mutex> lock(surface.mutex);
+        auto due = std::move(surface.renderedDue);
+        surface.renderedDue.clear();
+        const auto callback = surface.renderedCallback;
+        AMediaCodec* const codec = surface.producerCodec;
+        void* const context = surface.renderedContext;
+        surface.rendered += callback != nullptr ? (long)due.size() : 0;
+        lock.unlock();
+        for (const auto& [us, ns] : due)
+        {
+            if (callback != nullptr) callback(codec, context, us, ns);
+        }
+    }
+    if (refresh == options.end_error_at)
+    {
+        Log("FAKE xrEndFrame fails");
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
     fprintf(endFile, "%ld,%" PRId64 ",%u,%d,%d,%d", refresh, (int64_t)info->displayTime, info->layerCount, viewsLocated,
             spacesLocated, jointsLocated);
     const auto put = [](const XrPosef& pose) {
@@ -1672,13 +2152,77 @@ XrResult xrEndFrame(XrSession, const XrFrameEndInfo* info)
                 pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
     };
     const XrPosef none = {};
+    // The layer with the picture: the last one, or a quad per eye.
+    const XrCompositionLayerProjection* projection = nullptr;
+    const XrCompositionLayerQuad* quads[2] = {};
+    for (uint32_t i = 0; i < info->layerCount; ++i)
+    {
+        if (info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+            projection = (const XrCompositionLayerProjection*)info->layers[i];
+        if (info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+        {
+            const auto* quad = (const XrCompositionLayerQuad*)info->layers[i];
+            quads[quad->eyeVisibility == XR_EYE_VISIBILITY_RIGHT ? 1 : 0] = quad;
+        }
+    }
     for (int eye = 0; eye < 2; ++eye)
     {
         put(realEyes[eye]);
-        put(info->layerCount > 0 ? ((const XrCompositionLayerProjection*)info->layers[info->layerCount - 1])->views[eye].pose
-                                 : none);
+        put(projection != nullptr ? projection->views[eye].pose : quads[eye] != nullptr ? quads[eye]->pose : none);
     }
     fputc('\n', endFile);
+    // The surface: each eye its half, as the stream has them side by side.
+    const bool surfaceProjection = projection != nullptr && projection->views[0].subImage.swapchain == kSurfaceSwapchain;
+    const bool surfaceQuads = quads[0] != nullptr && quads[0]->subImage.swapchain == kSurfaceSwapchain;
+    if (surfaceProjection || surfaceQuads)
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if ((surfaceProjection && options.surface_projection == 0) || (surfaceQuads && options.surface_quads == 0))
+        {
+            if (surface.refused++ == 0 || surfaceQuads) Log("FAKE xrEndFrame refuses a %s layer on the surface swapchain",
+                                                           surfaceProjection ? "projection" : "quad");
+            return XR_ERROR_VALIDATION_FAILURE;
+        }
+        // Each eye its half of the decoder's pictures, which are as large as the surface is declared.
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            const XrSwapchainSubImage& image =
+                surfaceProjection ? projection->views[eye].subImage : quads[eye]->subImage;
+            const int32_t half = (int32_t)surface.codecWidth / 2;
+            if (image.swapchain != kSurfaceSwapchain || image.imageRect.offset.x != eye * half ||
+                image.imageRect.offset.y != 0 || image.imageRect.extent.width != half ||
+                image.imageRect.extent.height != (int32_t)surface.codecHeight)
+            {
+                ++surface.wrongSize;
+                Log("FAKE ERROR eye %d is not its half of the pictures: %d,%d %dx%d of %ux%u", eye,
+                    image.imageRect.offset.x, image.imageRect.offset.y, image.imageRect.extent.width,
+                    image.imageRect.extent.height, surface.codecWidth, surface.codecHeight);
+            }
+        }
+        ++(surfaceProjection ? surface.projectionLayers : surface.quadLayers);
+        SurfaceComposition composition;
+        composition.refresh = refresh;
+        composition.displayNs = info->displayTime - (XrNow() - ClientNs());
+        composition.orientation = surfaceProjection ? projection->views[0].pose.orientation : quads[0]->pose.orientation;
+        XrVector3f eyes[2];
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            eyes[eye] = projection != nullptr ? projection->views[eye].pose.position : quads[eye]->pose.position;
+            if (!surfaceProjection)
+            {
+                // A quad stands 10 m in front of its eye, its centre at the middle of the eye's field of view.
+                const XrPosef& q = quads[eye]->pose;
+                const double centre[3] = {-10 * (std::tan(-0.9) + std::tan(0.8)) / 2, -10 * (std::tan(0.8) + std::tan(-0.9)) / 2, 10};
+                const lab::Pose at = lab::Compose({{q.position.x, q.position.y, q.position.z},
+                                                   {q.orientation.x, q.orientation.y, q.orientation.z, q.orientation.w}},
+                                                  {{centre[0], centre[1], centre[2]}, {}});
+                eyes[eye] = {(float)at.p.x, (float)at.p.y, (float)at.p.z};
+            }
+        }
+        composition.hasPosition = true;
+        composition.position = {(eyes[0].x + eyes[1].x) / 2, (eyes[0].y + eyes[1].y) / 2, (eyes[0].z + eyes[1].z) / 2};
+        surface.compositions.push_back(composition);
+    }
     return XR_SUCCESS;
 }
 }
@@ -1702,7 +2246,9 @@ int main(int count, char** arguments)
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
         OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
-        OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails)};
+        OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
+        OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us),
+        OPTION(meta_metrics)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
@@ -1720,6 +2266,7 @@ int main(int count, char** arguments)
     const std::string files = folder + "/files";
     ANativeActivity activity = {};
     activity.externalDataPath = files.c_str();
+    activity.vm = &fakeVm;
     app.activity = &activity;
     if (options.resume) commands.push_back(APP_CMD_RESUME);
     android_main(&app);
