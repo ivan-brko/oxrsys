@@ -87,6 +87,9 @@ android {
     defaultConfig {
         applicationId = clientApplicationId
         manifestPlaceholders["oxrsysLabel"] = clientLabel
+        // Lab builds run in 3DOF too (lab word allow3dof): with headtracking required, Horizon parks the launch of a
+        // headset that woke in 3DOF behind its "tracking lost" dialog. The normal app keeps requiring it.
+        manifestPlaceholders["oxrsysHeadtrackingRequired"] = if (oxrsysLab) "false" else "true"
         minSdk = 29          // Quest 1 minimum
         targetSdk = 32       // Meta recommends targetSdk 32 for Quest
         versionCode = oxrsysBuild
