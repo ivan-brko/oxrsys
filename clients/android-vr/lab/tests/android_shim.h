@@ -21,3 +21,9 @@
 #define __BEGIN_DECLS
 #define __END_DECLS
 #endif
+// Bionic has gettid() in <unistd.h>, macOS has none. fake_headset.cpp gives every thread its own number.
+#ifdef __cplusplus
+extern "C" pid_t gettid(void);
+#else
+pid_t gettid(void);
+#endif

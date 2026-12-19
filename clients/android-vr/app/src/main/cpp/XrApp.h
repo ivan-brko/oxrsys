@@ -23,6 +23,7 @@
 #include <jni.h>
 #include <openxr/openxr_platform.h>
 
+#include "LabPerf.h"
 #include "LabRun.h"
 #if OXRSYS_LAB_MOTION
 #include "LabMotion.h"
@@ -610,6 +611,33 @@ private:
 #if OXRSYS_LAB_MOTION
     lab::Injector labInjector_;
 #endif
+
+    // Lab options of LabPerf.h. P1: performance levels; P3: thread of the frame loop. Session start, frame thread.
+    void LabApplyPerfSettings();
+    PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
+    PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
+    // P2 "fence": a GPU fence instead of glFinish before the previous picture goes back to the decoder. Returns the
+    // fence's fd, or -1 after glFinish when no fence could be made. Called by AcquireFrame with this XrApp.
+    static int LabReleasePrevious(void* app);
+    bool labFenceAvailable_ = false;
+    PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR_ = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR_ = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC eglDupNativeFenceFDANDROID_ = nullptr;
+    // P2 "cache": one EGLImage per decoder buffer, as Android's own SurfaceTexture keeps one per buffer slot. Each
+    // entry holds a reference to its buffer, so that its address cannot be taken by another buffer while it is here.
+    // Emptied when the decoder gets a new image reader, when the GL resources go, and when it is full.
+    struct LabCachedImage
+    {
+        AHardwareBuffer* buffer = nullptr;
+        EGLImageKHR image = EGL_NO_IMAGE_KHR;
+        uint64_t lastUse = 0;
+    };
+    EGLImageKHR LabCachedImageFor(AHardwareBuffer* buffer, uint64_t readerGeneration, bool* made);
+    void LabClearImageCache();
+    std::vector<LabCachedImage> labImageCache_;
+    uint64_t labImageCacheGeneration_ = 0;
+    uint64_t labImageUses_ = 0;
+    lab::PerfStats labPerfStats_;
 #endif
 };
 

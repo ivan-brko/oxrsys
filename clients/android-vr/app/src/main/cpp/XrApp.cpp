@@ -1235,6 +1235,28 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
     }
+    // Lab options P1 and P3 (LabPerf.h): their extensions only when asked for, so that a run without options enables
+    // exactly what it did before.
+    const bool labPerfSettings = lab::Perf().UsesPerfSettings() &&
+                                 hasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (lab::Perf().UsesPerfSettings())
+    {
+        LOGI("LAB perf: runtime %s XR_EXT_performance_settings", labPerfSettings ? "has" : "does not have");
+    }
+    if (labPerfSettings)
+    {
+        extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    }
+    const bool labThreadSettings = lab::Perf().thread &&
+                                   hasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    if (lab::Perf().thread)
+    {
+        LOGI("LAB perf: runtime %s XR_KHR_android_thread_settings", labThreadSettings ? "has" : "does not have");
+    }
+    if (labThreadSettings)
+    {
+        extensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    }
 #endif
     LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
 
@@ -1255,6 +1277,18 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         xrGetInstanceProcAddr(instance_, "xrConvertTimespecTimeToTimeKHR",
                               reinterpret_cast<PFN_xrVoidFunction*>(&xrConvertTimespecTimeToTimeKHR_));
+    }
+    if (labPerfSettings &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrPerfSettingsSetPerformanceLevelEXT_))))
+    {
+        xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
+    }
+    if (labThreadSettings &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetAndroidApplicationThreadKHR",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrSetAndroidApplicationThreadKHR_))))
+    {
+        xrSetAndroidApplicationThreadKHR_ = nullptr;
     }
 #endif
 
@@ -1478,6 +1512,23 @@ bool XrApp::InitEgl()
         LOGE("Failed to load EGL extension functions for AHardwareBuffer import");
         return false;
     }
+
+#if OXRSYS_LAB
+    if (lab::Perf().fence)
+    {
+        const char* eglExtensions = eglQueryString(eglDisplay_, EGL_EXTENSIONS);
+        const bool nativeFence = eglExtensions != nullptr &&
+                                 std::strstr(eglExtensions, "EGL_ANDROID_native_fence_sync") != nullptr;
+        eglCreateSyncKHR_ = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+        eglDestroySyncKHR_ = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+        eglDupNativeFenceFDANDROID_ =
+            (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+        labFenceAvailable_ = nativeFence && eglCreateSyncKHR_ != nullptr && eglDestroySyncKHR_ != nullptr &&
+                             eglDupNativeFenceFDANDROID_ != nullptr;
+        LOGI("LAB perf: fence %s", labFenceAvailable_ ? "with EGL_ANDROID_native_fence_sync"
+                                                      : "not possible, glFinish as before");
+    }
+#endif
 
     LOGI("EGL context created (OpenGL ES 3.0) with AHardwareBuffer extensions");
     return true;
@@ -2324,6 +2375,9 @@ void XrApp::DestroySwapchains()
         }
         videoTexture_ = 0;
     }
+#if OXRSYS_LAB
+    LabClearImageCache();
+#endif
     hasVideoTexture_ = false;
     presentedVideoFrame_ = {};
     shellPanelInitialized_ = false;
@@ -4738,6 +4792,27 @@ void XrApp::RunFrame()
 #endif
             running_ = false;
             break;
+#if OXRSYS_LAB
+        case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT:
+        {
+            // Only with the extension enabled (lab options). Warnings and impairments of CPU or GPU, also thermal.
+            const auto* perf = reinterpret_cast<const XrEventDataPerfSettingsEXT*>(&event);
+            static const char* const kSubDomains[] = {"?", "compositing", "rendering", "thermal"};
+            const auto level = [](XrPerfSettingsNotificationLevelEXT value) {
+                return value == XR_PERF_SETTINGS_NOTIF_LEVEL_NORMAL_EXT     ? "normal"
+                       : value == XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT  ? "warning"
+                       : value == XR_PERF_SETTINGS_NOTIF_LEVEL_IMPAIRED_EXT ? "impaired"
+                                                                            : "?";
+            };
+            const int subDomain = static_cast<int>(perf->subDomain);
+            LOGI("LAB perf notice: %s %s %s -> %s",
+                 perf->domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? "cpu"
+                 : perf->domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT ? "gpu" : "?",
+                 subDomain >= 1 && subDomain <= 3 ? kSubDomains[subDomain] : "?", level(perf->fromLevel),
+                 level(perf->toLevel));
+            break;
+        }
+#endif
         default:
             break;
         }
@@ -4951,7 +5026,13 @@ void XrApp::RunFrame()
         // Render to swapchains
         bool swapchainsReady = false;
         refreshesSinceNewPicture_ = std::min<uint32_t>(refreshesSinceNewPicture_ + 1, 0xffff);
+#if OXRSYS_LAB
+        const int64_t labRenderStartNs = SteadyClockNowNs();
         const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
+        labPerfStats_.Add(lab::PerfStats::Render, SteadyClockNowNs() - labRenderStartNs);
+#else
+        const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
+#endif
         bool submitPassthroughLayer = false;
         if (renderedVideo)
         {
@@ -5111,6 +5192,14 @@ void XrApp::RunFrame()
     labInterval.end_ns = SteadyClockNowNs();
     labInterval.end_result = endResult;
     lab::Records().Interval(labInterval);
+    if (frameState.shouldRender == XR_TRUE)
+    {
+        labPerfStats_.Add(lab::PerfStats::WakeToEnd, labInterval.end_ns - frameWakeNs_);
+    }
+    if (labPerfStats_.Due(labInterval.display_ns, 10000000000) && lab::TheRun().IsActive()) // every 10 s
+    {
+        LOGI("LAB perf stats: %s", labPerfStats_.Report().c_str());
+    }
     if (labInterval.acquire_ns != 0 && XR_SUCCEEDED(endResult)) // a new picture, not a repeated one
     {
         lab::TheRun().OnPictureShown();
@@ -5184,7 +5273,18 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
         {
             decoderReady = true;
             decoder_health::NoteDrawn(&decoderDrawing_, SteadyClockNowNs());
-            acquiredFrame = videoDecoder_->AcquireFrame(&frame, []() { glFinish(); });
+#if OXRSYS_LAB
+            const int64_t labAcquireStartNs = SteadyClockNowNs();
+            acquiredFrame = lab::Perf().fence
+                ? videoDecoder_->AcquireFrame(&frame, &XrApp::LabReleasePrevious, this)
+                : videoDecoder_->AcquireFrame(&frame, [](void*) { glFinish(); return -1; }, nullptr);
+            if (acquiredFrame)
+            {
+                labPerfStats_.Add(lab::PerfStats::Acquire, SteadyClockNowNs() - labAcquireStartNs);
+            }
+#else
+            acquiredFrame = videoDecoder_->AcquireFrame(&frame, [](void*) { glFinish(); return -1; }, nullptr);
+#endif
             if (acquiredFrame && frame.hardwareBuffer != nullptr)
             {
                 // Hold an independent reference so a concurrent decoder reconfiguration cannot
@@ -5253,8 +5353,22 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
             // The GPU handles YUV→RGB conversion natively — zero CPU copy.
             if (frame.hardwareBuffer != nullptr)
             {
+#if OXRSYS_LAB
+                const int64_t labImportStartNs = SteadyClockNowNs();
+                // P2 "cache": the buffer's kept EGLImage, made here if it is new. clientBuf then only says whether
+                // there is one; it is not used.
+                bool labImageMade = false;
+                const EGLImageKHR labCachedImage =
+                    lab::Perf().cache
+                        ? LabCachedImageFor(frame.hardwareBuffer, frame.readerGeneration, &labImageMade)
+                        : EGL_NO_IMAGE_KHR;
+                EGLClientBuffer clientBuf = lab::Perf().cache
+                    ? reinterpret_cast<EGLClientBuffer>(labCachedImage)
+                    : eglGetNativeClientBufferANDROID_(frame.hardwareBuffer);
+#else
                 EGLClientBuffer clientBuf =
                     eglGetNativeClientBufferANDROID_(frame.hardwareBuffer);
+#endif
 
                 if (clientBuf != nullptr)
                 {
@@ -5263,16 +5377,35 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         EGL_NONE
                     };
 
+#if OXRSYS_LAB
+                    EGLImageKHR eglImage = lab::Perf().cache ? labCachedImage
+                                                             : eglCreateImageKHR_(
+                        eglDisplay_, EGL_NO_CONTEXT,
+                        EGL_NATIVE_BUFFER_ANDROID,
+                        clientBuf, imageAttribs);
+#else
                     EGLImageKHR eglImage = eglCreateImageKHR_(
                         eglDisplay_, EGL_NO_CONTEXT,
                         EGL_NATIVE_BUFFER_ANDROID,
                         clientBuf, imageAttribs);
+#endif
 
                     if (eglImage != EGL_NO_IMAGE_KHR)
                     {
                         glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
                         glEGLImageTargetTexture2DOES_(GL_TEXTURE_EXTERNAL_OES, eglImage);
                         glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+#if OXRSYS_LAB
+                        labPerfStats_.Add(lab::PerfStats::Import, SteadyClockNowNs() - labImportStartNs);
+                        if (!lab::Perf().cache || labImageMade)
+                        {
+                            labPerfStats_.CountImageMade();
+                        }
+                        else
+                        {
+                            labPerfStats_.CountImageReused();
+                        }
+#endif
 
                         uint32_t sampleWidth = frame.bufferWidth;
                         uint32_t sampleHeight = frame.bufferHeight;
@@ -5422,14 +5555,25 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         }
 
                         // EGLImage can be destroyed after binding — texture retains the reference
+#if OXRSYS_LAB
+                        if (!lab::Perf().cache) // the cache keeps its images until it is emptied
+                        {
+                            eglDestroyImageKHR_(eglDisplay_, eglImage);
+                        }
+#else
                         eglDestroyImageKHR_(eglDisplay_, eglImage);
+#endif
                     }
                     else if (decodedFrameCount_ <= 5)
                     {
                         LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
                     }
                 }
+#if OXRSYS_LAB
+                else if (decodedFrameCount_ <= 5 && !lab::Perf().cache) // the cache says itself what failed
+#else
                 else if (decodedFrameCount_ <= 5)
+#endif
                 {
                     LOGE("eglGetNativeClientBufferANDROID failed");
                 }
@@ -7206,6 +7350,9 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         {
             sessionRunning_ = true;
             LOGI("Session READY -> started");
+#if OXRSYS_LAB
+            LabApplyPerfSettings();
+#endif
 
             // Attach action set to session once (OpenXR action set attachment is immutable per session)
             if (actionSet_ != XR_NULL_HANDLE && !actionSetAttached_)
@@ -7291,6 +7438,137 @@ bool XrApp::RecordClockOffset()
     const int64_t monotonicNs = static_cast<int64_t>(monotonic.tv_sec) * 1000000000 + monotonic.tv_nsec;
     lab::Records().Event(lab::EventType::ClockOffset, monotonicNs, xrTime - monotonicNs);
     return true;
+}
+
+// ─── Lab options of LabPerf.h ────────────────────────────────────────────────
+
+void XrApp::LabApplyPerfSettings()
+{
+    const lab::PerfOptions& perf = lab::Perf();
+    const auto setLevel = [this](XrPerfSettingsDomainEXT domain, const char* name, int level) {
+        if (level < 0)
+        {
+            return;
+        }
+        if (xrPerfSettingsSetPerformanceLevelEXT_ == nullptr)
+        {
+            LOGE("LAB perf level %s=%s not set: no XR_EXT_performance_settings", name, lab::PerfLevelName(level));
+            return;
+        }
+        const XrResult result =
+            xrPerfSettingsSetPerformanceLevelEXT_(session_, domain, static_cast<XrPerfSettingsLevelEXT>(level));
+        LOGI("LAB perf level %s=%s: result %d", name, lab::PerfLevelName(level), static_cast<int>(result));
+    };
+    setLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT, "cpu", perf.cpuLevel);
+    setLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT, "gpu", perf.gpuLevel);
+    if (perf.thread)
+    {
+        if (xrSetAndroidApplicationThreadKHR_ == nullptr)
+        {
+            LOGE("LAB perf thread not set: no XR_KHR_android_thread_settings");
+            return;
+        }
+        const uint32_t thread = static_cast<uint32_t>(gettid());
+        const XrResult result =
+            xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, thread);
+        LOGI("LAB perf thread renderer-main: result %d", static_cast<int>(result));
+    }
+}
+
+int XrApp::LabReleasePrevious(void* context)
+{
+    XrApp* app = static_cast<XrApp*>(context);
+    if (app->labFenceAvailable_)
+    {
+        // Signals when every GL command before it has finished, the draws of the previous picture included: they are
+        // all in this context, which the GPU runs in order.
+        const EGLint attributes[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, EGL_NO_NATIVE_FENCE_FD_ANDROID, EGL_NONE};
+        const EGLSyncKHR sync = app->eglCreateSyncKHR_(app->eglDisplay_, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+        if (sync != EGL_NO_SYNC_KHR)
+        {
+            glFlush(); // the fence gets its fd once it has been sent to the GPU
+            const int fd = app->eglDupNativeFenceFDANDROID_(app->eglDisplay_, sync);
+            app->eglDestroySyncKHR_(app->eglDisplay_, sync); // the fd stays valid
+            if (fd >= 0)
+            {
+                app->labPerfStats_.CountFence(true);
+                return fd;
+            }
+        }
+        app->labPerfStats_.CountFence(false);
+    }
+    glFinish();
+    return -1;
+}
+
+EGLImageKHR XrApp::LabCachedImageFor(AHardwareBuffer* buffer, uint64_t readerGeneration, bool* made)
+{
+    *made = false;
+    if (readerGeneration != labImageCacheGeneration_)
+    {
+        LabClearImageCache();
+        labImageCacheGeneration_ = readerGeneration;
+    }
+    ++labImageUses_;
+    for (LabCachedImage& entry : labImageCache_)
+    {
+        if (entry.buffer == buffer)
+        {
+            entry.lastUse = labImageUses_;
+            return entry.image;
+        }
+    }
+    const EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID_(buffer);
+    if (clientBuffer == nullptr)
+    {
+        if (decodedFrameCount_ <= 5)
+        {
+            LOGE("LAB perf cache: eglGetNativeClientBufferANDROID failed");
+        }
+        return EGL_NO_IMAGE_KHR;
+    }
+    const EGLint attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    const EGLImageKHR image =
+        eglCreateImageKHR_(eglDisplay_, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuffer, attributes);
+    if (image == EGL_NO_IMAGE_KHR)
+    {
+        if (decodedFrameCount_ <= 5)
+        {
+            LOGE("LAB perf cache: eglCreateImageKHR failed: 0x%x", eglGetError());
+        }
+        return EGL_NO_IMAGE_KHR;
+    }
+    // An image reader with 3 images has a few more buffers behind it; more than this means it has made new ones. Only
+    // once the new image exists does the oldest one go.
+    constexpr size_t kMaxImages = 12;
+    if (labImageCache_.size() >= kMaxImages)
+    {
+        auto oldest = std::min_element(labImageCache_.begin(), labImageCache_.end(),
+                                       [](const LabCachedImage& a, const LabCachedImage& b) {
+                                           return a.lastUse < b.lastUse;
+                                       });
+        eglDestroyImageKHR_(eglDisplay_, oldest->image);
+        AHardwareBuffer_release(oldest->buffer);
+        labImageCache_.erase(oldest);
+    }
+    AHardwareBuffer_acquire(buffer);
+    labImageCache_.push_back({buffer, image, labImageUses_});
+    *made = true;
+    return image;
+}
+
+void XrApp::LabClearImageCache()
+{
+    // A texture that still has one of these images keeps its contents (as after eglDestroyImageKHR in the normal path).
+    for (const LabCachedImage& entry : labImageCache_)
+    {
+        if (eglDisplay_ != EGL_NO_DISPLAY && eglDestroyImageKHR_ != nullptr)
+        {
+            eglDestroyImageKHR_(eglDisplay_, entry.image);
+        }
+        AHardwareBuffer_release(entry.buffer);
+    }
+    labImageCache_.clear();
 }
 
 void XrApp::StopForLab()

@@ -111,6 +111,13 @@ android {
                 providers.gradleProperty("oxrsysOpenXrSource").orNull?.let {
                     arguments += listOf("-DFETCHCONTENT_SOURCE_DIR_OPENXR=$it", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
                 }
+                // At most N compiles and links at once in the native build (-PoxrsysNativeJobs=N); --max-workers does
+                // not reach the NDK's ninja.
+                providers.gradleProperty("oxrsysNativeJobs").orNull?.let {
+                    require((it.toIntOrNull() ?: 0) > 0) { "oxrsysNativeJobs must be a positive whole number, not '$it'" }
+                    arguments += listOf("-DCMAKE_JOB_POOLS=native=$it", "-DCMAKE_JOB_POOL_COMPILE=native",
+                                        "-DCMAKE_JOB_POOL_LINK=native")
+                }
             }
         }
     }
