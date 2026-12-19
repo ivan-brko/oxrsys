@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# All tests that need no headset. Opens no port, uses no network, no Gradle and no adb.
+# Usage: OPENXR_SRC=<checkout of OpenXR-SDK release-1.1.57> lab/test.sh
+# lab/tests/mutations.py shows that these tests can fail.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+echo "== Contracts unchanged"
+(cd "$REPO_DIR/common/lab" && shasum -a 256 -c headers.sha256)
+
+echo "== Parts"
+for sanitizer in address,undefined thread; do
+  "$LAB_DIR/tests/build-parts.sh" "$OUT/lab_test" -fsanitize=$sanitizer
+  "$OUT/lab_test"
+done
+
+echo "== The whole client with records"
+"$LAB_DIR/tests/build-host.sh" "$OUT/records" -DOXRSYS_LAB=1
+FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_records.py"
+
+echo "== The whole client with the path"
+"$LAB_DIR/tests/build-host.sh" "$OUT/motion" -DOXRSYS_LAB=1 -DOXRSYS_LAB_MOTION=1
+FAKE_HEADSET="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_motion.py"
+
+echo "== The display rate of the normal client and of both lab clients"
+"$LAB_DIR/tests/build-host.sh" "$OUT/normal"
+FAKE_HEADSET=- FAKE_NORMAL="$OUT/normal/fake_headset" FAKE_PLAIN="$OUT/records/fake_headset" \
+  FAKE_MOTION="$OUT/motion/fake_headset" python3 "$LAB_DIR/tests/test_rates.py"
+
+echo "== What CMake accepts, and what is in the libraries"
+"$LAB_DIR/test-build.sh"
+echo "All tests passed"

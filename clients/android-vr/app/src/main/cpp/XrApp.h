@@ -18,6 +18,16 @@
 #include <vector>
 
 #include <openxr/openxr.h>
+#if OXRSYS_LAB
+#include <ctime>
+#include <jni.h>
+#include <openxr/openxr_platform.h>
+
+#include "LabRun.h"
+#if OXRSYS_LAB_MOTION
+#include "LabMotion.h"
+#endif
+#endif
 
 #include "NetworkReceiver.h"
 #include "QuestPassthroughAlphaPolicy.h"
@@ -56,6 +66,10 @@ public:
 
     bool IsRunning() const { return running_; }
     bool IsSessionActive() const { return sessionRunning_; }
+#if OXRSYS_LAB
+    // The end of a lab run: last clock comparison, Exit event, then no more network.
+    void StopForLab();
+#endif
 
 private:
     enum class TransportMode
@@ -84,6 +98,7 @@ private:
     bool InitializeFoveation();
     bool InitializeDisplayRefreshRate(float preferredRefreshRateHz);
     bool RefreshCurrentDisplayRate(const char* context, bool logIfUnavailable = false);
+    void LogRefreshReached();
     void ApplyClientFoveationPreset(protocol::ClientFoveationPreset preset);
     void ShutdownFoveation();
     void ShutdownPassthrough();
@@ -127,6 +142,7 @@ private:
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
+    void CompleteServerConnectionIfReady();
     void SendClientConnect(const char* serverIp);
     void StartControlReceiver();
     void StopControlReceiver();
@@ -353,6 +369,13 @@ private:
     uint32_t videoContentHeight_ = 0;
     std::atomic<bool> streamHasPackedAlpha_{false};
     uint32_t clientRefreshRateHz_ = 90;
+    uint32_t requestedRefreshRateHz_ = 0; // 0 = no refresh change requested
+    std::chrono::steady_clock::time_point refreshRequestTime_;
+    XrSession refreshRequestSession_ = XR_NULL_HANDLE; // the session that requestedRefreshRateHz_ belongs to
+    bool refreshReachLogged_ = true; // the line on how long the requested rate took to come is written
+    // Set when the sockets are ready and only ClientConnect is missing. RunFrame() sends it once
+    // the requested display refresh is active, because the server keeps that rate for the session.
+    std::atomic<bool> clientConnectPending_{false};
     protocol::ClientFoveationPreset clientFoveationPreset_ =
         protocol::ClientFoveationPreset::Off;
     // Foveation preset requested by the server, applied on the render thread in RunFrame().
@@ -492,6 +515,20 @@ private:
     bool appSpaceIsStage_ = false;
     float shellFloorY_ = 0.0f;
     quest_shell::ButtonId shellHoveredButton_ = quest_shell::ButtonId::None;
+
+#if OXRSYS_LAB
+    // OpenXR time against CLOCK_MONOTONIC, for the records.
+    bool RecordClockOffset();
+    PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
+    bool labClockOffsetRecorded_ = false;        // at least once
+    int64_t labClockOffsetDueNs_ = 0;            // display time of the next comparison
+    lab::QuestSample labSample_;                 // of this refresh
+    bool labRenderPoseFallback_ = false;         // of the picture being shown
+    int64_t labShownPresentationTimeUs_ = 0;     // last picture shown
+#if OXRSYS_LAB_MOTION
+    lab::Injector labInjector_;
+#endif
+#endif
 };
 
 } // namespace oxr

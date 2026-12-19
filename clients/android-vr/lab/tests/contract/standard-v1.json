@@ -1,0 +1,55 @@
+{
+  "name": "standard-v1",
+  "format": 1,
+  "period_s": 120,
+  "mode": "ideal",
+  "units": "metres, degrees, seconds; y up, -z forward; quaternion x y z w",
+  "formulas": {
+    "time": "t = predicted display time - time of the PathStart event, in the warm-up and in the measured time; below 0 it counts as 0. p = t modulo period_s. Measuring starts at the first refresh at or after PathStart + k*period_s, k at least 1",
+    "step": "step(u) = 10u^3 - 15u^4 + 6u^5 for u in 0..1",
+    "moves": "move number i = 0..count-1 starts at start_s + i*every_s, lasts move_s, and adds delta*step(u), with the sign changing from one to the next. After its end the full delta stays. A channel is the sum of its moves, from 0 at the start of each period",
+    "sway": "per axis: sum over both bands and their cycles of rms*amplitude*sin(2 pi (cycles*p/period_s + phase/997)), times step(t/fade_in_s) while t < fade_in_s in the first period",
+    "phase": "(37 + 173*c + 389*s + 61*c*s) modulo 997. c = 6*body + axis; body: head 0, left hand 1, right hand 2; axis: x y z pitch yaw roll. s = 0 1 2 for the drift cycles, 3 4 5 for the tremor cycles",
+    "rotation": "q = yaw about y x pitch about x x roll about z; each angle is sway plus moves",
+    "head": "position = neck + (moves, sway) + q rotating neck_to_head",
+    "hands": "position = rest + (moves, sway); these are grip poses",
+    "velocity": "exact derivatives, in room space"
+  },
+  "sines": {"amplitude": 0.4714045207910317, "drift_cycles": [29, 47, 71], "tremor_cycles": [787, 947, 1123], "fade_in_s": 2},
+  "sway_rms": {
+    "head": {"drift_m": 0.002, "tremor_m": 6.6e-05, "drift_deg": 0.4, "tremor_deg": 0},
+    "hand": {"drift_m": 0.002, "tremor_m": 6.6e-05, "drift_deg": 0.5, "tremor_deg": 0.03}
+  },
+  "rest": {"neck": [0, 1.48, 0.08], "neck_to_head": [0, 0.12, -0.08], "left_hand": [-0.12, 1.25, -0.38], "right_hand": [0.12, 1.25, -0.38], "aim_on_grip_pitch_deg": -45},
+  "segments": [
+    {"name": "hold", "start_s": 0, "length_s": 20},
+    {"name": "slow_look", "start_s": 20, "length_s": 20},
+    {"name": "fast_turn", "start_s": 40, "length_s": 20},
+    {"name": "side_step", "start_s": 60, "length_s": 30},
+    {"name": "carry", "start_s": 90, "length_s": 30}
+  ],
+  "moves": [
+    {"channel": "head_yaw_deg", "start_s": 20.5, "move_s": 2, "every_s": 2, "count": 1, "delta": -20},
+    {"channel": "head_yaw_deg", "start_s": 23, "move_s": 2.5, "every_s": 3, "count": 5, "delta": 40},
+    {"channel": "head_yaw_deg", "start_s": 38, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": -20},
+    {"channel": "head_yaw_deg", "start_s": 40.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": -35},
+    {"channel": "head_yaw_deg", "start_s": 42.5, "move_s": 0.66, "every_s": 1.5, "count": 10, "delta": 70},
+    {"channel": "head_yaw_deg", "start_s": 57.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": 35},
+    {"channel": "head_x_m", "start_s": 60.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": -0.2},
+    {"channel": "head_x_m", "start_s": 62.5, "move_s": 1.5, "every_s": 2, "count": 12, "delta": 0.4},
+    {"channel": "head_x_m", "start_s": 86.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": 0.2},
+    {"channel": "right_hand_x_m", "start_s": 90.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": -0.2},
+    {"channel": "right_hand_x_m", "start_s": 92.5, "move_s": 0.75, "every_s": 1.25, "count": 20, "delta": 0.4},
+    {"channel": "right_hand_x_m", "start_s": 117.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": 0.2},
+    {"channel": "right_hand_roll_deg", "start_s": 90.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": -17},
+    {"channel": "right_hand_roll_deg", "start_s": 92.5, "move_s": 0.75, "every_s": 1.25, "count": 20, "delta": 34},
+    {"channel": "right_hand_roll_deg", "start_s": 117.5, "move_s": 1.5, "every_s": 1.5, "count": 1, "delta": 17},
+    {"channel": "head_yaw_deg", "start_s": 90.5, "move_s": 2.5, "every_s": 2.5, "count": 1, "delta": -10},
+    {"channel": "head_yaw_deg", "start_s": 93.5, "move_s": 5, "every_s": 5.5, "count": 4, "delta": 20},
+    {"channel": "head_yaw_deg", "start_s": 115.5, "move_s": 2.5, "every_s": 2.5, "count": 1, "delta": 10}
+  ],
+  "limits": {
+    "head": {"m_s": 0.55, "deg_s": 205, "m_s2": 2, "deg_s2": 1000},
+    "hand": {"m_s": 1.05, "deg_s": 90, "m_s2": 5, "deg_s2": 500}
+  }
+}

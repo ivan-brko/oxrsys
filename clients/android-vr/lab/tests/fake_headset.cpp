@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: MPL-2.0
+// Runs the real android_main() of the Quest client on the Mac: main.cpp, XrApp, NetworkReceiver, VideoDecoder,
+// TrackingSender and the lab code are the files that go into the package. Faked are Android, OpenXR, EGL, the decoder,
+// and the Mac's runtime at the other end of the three connections. connect() hands out socket pairs: no port is opened.
+//
+//   fake_headset FOLDER [name=value ...]     the options are in struct Options
+// Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
+// calls.csv (when it made the calls that the records have time stamps for).
+
+#include <Protocol.h>
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <android/multinetwork.h>
+#include <android_native_app_glue.h>
+#include <lab/lab_motion.h>
+#include <lab/lab_records.h>
+#include <media/NdkImageReader.h>
+#include <media/NdkMediaCodec.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace oxr;
+
+// Refresh numbers; 0 = never.
+struct Options
+{
+    long refreshes = 500;       // then Android destroys the activity
+    long worn = 0;              // someone wears the headset: it moves by 30 cm and 40 degrees all the time
+    long move_at = 0;           // the real headset moves to the side
+    long move2_at = 0;          // and once more
+    long move3_at = 0;          // and again
+    long move_by = 60;          // mm, each time
+    long turn_at = 0;           // the real headset turns
+    long turn_by = 12;          // degrees
+    long creep = 0;             // the real headset slides by so many micrometres per refresh
+    long lift_at = 0;           // someone puts the headset on within 2 s (50 cm, 70 degrees) and then sits still
+    long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
+    long untracked_at = 0;      // one refresh without position tracking
+    long untracked_for = 1;     // or more
+    long invalid_at = 0;        // one refresh without a valid position
+    long locate_fails_at = 0;   // one refresh in which xrLocateViews fails
+    long drop_at = 0;           // the Mac closes all connections
+    long drop2_at = 0;          // and once more
+    long silent_at = 0;         // the Mac sends no more pictures
+    long silent_until = 0;      // and then again
+    long boot_follows = 0;      // CLOCK_BOOTTIME advances by one period per refresh, as on a headset
+    long rates = 0;             // the display starts at 72 Hz, and a requested rate comes 3 refreshes later
+    long rate_after_ms = 0;     // or that many real milliseconds later, as on a Quest
+    long mac_from_ms = 0;       // the Mac accepts no connection in the first real milliseconds
+    long real_time = 0;         // one refresh per period of real time, for the timers of the client
+    long stop_at = 0;           // the OpenXR session stops
+    long pause_at = 0;          // Android pauses the app
+    long boot_jump_at = 0;      // the headset sleeps for an hour: only CLOCK_BOOTTIME goes on
+    long no_render_at = 0;      // one refresh with shouldRender = false
+    long no_pose_every = 0;     // every n-th picture comes without its RenderPose message
+    long no_id_every = 0;       // every n-th RenderPose message has id 0
+    long keyframe_every = 100;  // frames
+    long lose_every = 0;        // the decoder has no input buffer for every n-th piece
+    long hold_at = 0;           // one picture comes a refresh late, so that the one before is repeated
+    long point_at = 0;          // the real controllers point at the button "Reset" of the local shell, which stands
+                                // in front of 1 the real head, 2 the resting path
+    long hands = 0;             // real hands and real controllers are active, all buttons pressed
+    long session = 1;           // 0: the session never starts
+    long resume = 1;            // 0: Android never brings the app to the front
+    long timespec = 1;          // 0: the runtime cannot convert times
+    long boot_jump_s = 3600;    // length of these jumps
+    long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
+    long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
+} options;
+
+static std::string folder;
+static FILE* logFile;
+static FILE* packetFile;
+static FILE* endFile;
+static FILE* callFile;
+static std::mutex logMutex;
+
+static void Log(const char* format, ...)
+{
+    std::lock_guard<std::mutex> lock(logMutex);
+    va_list arguments;
+    va_start(arguments, format);
+    vfprintf(logFile, format, arguments);
+    va_end(arguments);
+    fputc('\n', logFile);
+    fflush(logFile);
+}
+
+static void FlushFiles()
+{
+    fflush(packetFile);
+    fflush(endFile);
+    fflush(callFile);
+}
+
+static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+static const int64_t startNs = SteadyNs();
+
+// One call of the client with the times of its start and end. Takes 20 us, so that a stamp on the wrong side is seen.
+class Call
+{
+public:
+    Call(const char* name, int64_t key) : name_(name), key_(key), start_(SteadyNs()) { Spin(); }
+    ~Call()
+    {
+        Spin();
+        std::lock_guard<std::mutex> lock(logMutex);
+        fprintf(callFile, "%s,%" PRId64 ",%" PRId64 ",%" PRId64 "\n", name_, key_, start_, SteadyNs());
+    }
+
+private:
+    static void Spin()
+    {
+        const int64_t until = SteadyNs() + 10000;
+        while (SteadyNs() < until) {}
+    }
+    const char* name_;
+    int64_t key_;
+    int64_t start_;
+};
+
+constexpr int64_t kPeriodNs = 11111111;
+constexpr int64_t kXrBase = 9000000000000;
+constexpr int64_t kXrMinusMonotonic = 777777777;
+static long refresh = 0;
+static int64_t periodNs = kPeriodNs;
+static int64_t displayTime = kXrBase;
+static int64_t DisplayTime() { return displayTime; }
+
+// --- Clocks ---------------------------------------------------------------------------------------------------------
+
+static std::atomic<int64_t> bootJumpNs{0};
+
+extern "C" int clock_gettime(clockid_t clock, struct timespec* time)
+{
+    int64_t ns = 0;
+    switch ((int)clock)
+    {
+    case 7: ns = SteadyNs() + 5000000000 + bootJumpNs.load(); break; // Android's CLOCK_BOOTTIME
+    case CLOCK_MONOTONIC: ns = SteadyNs(); break;                    // as on Android, the clock of steady_clock
+    default: ns = (int64_t)clock_gettime_nsec_np(clock); break;
+    }
+    time->tv_sec = ns / 1000000000;
+    time->tv_nsec = ns % 1000000000;
+    return 0;
+}
+
+// --- Android --------------------------------------------------------------------------------------------------------
+
+extern "C" int __android_log_print(int, const char* tag, const char* format, ...)
+{
+    char text[2048];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(text, sizeof(text), format, arguments);
+    va_end(arguments);
+    Log("%s: %s", tag, text);
+    return 0;
+}
+
+static android_app app;
+static std::deque<int32_t> commands;
+static long pass = 0;
+
+static void ProcessCommand(android_app* target, android_poll_source*)
+{
+    const int32_t command = commands.front();
+    commands.pop_front();
+    if (target->onAppCmd != nullptr)
+    {
+        target->onAppCmd(target, command);
+    }
+    if (command == APP_CMD_DESTROY)
+    {
+        target->destroyRequested = 1;
+    }
+}
+
+extern "C" int ALooper_pollOnce(int timeoutMs, int*, int*, void** data)
+{
+    static android_poll_source source = {LOOPER_ID_MAIN, &app, ProcessCommand};
+    if (!commands.empty())
+    {
+        *data = &source;
+        return LOOPER_ID_MAIN;
+    }
+    if (++pass == options.boot_jump_pass)
+    {
+        bootJumpNs += options.boot_jump_s * 1000000000;
+    }
+    if (timeoutMs < 0)
+    {
+        Log("FAKE the main loop sleeps without limit");
+        FlushFiles();
+        _exit(0);
+    }
+    if (timeoutMs > 0)
+    {
+        usleep(2000); // faster than on the headset
+    }
+    return ALOOPER_POLL_TIMEOUT;
+}
+
+extern "C" void ANativeActivity_finish(ANativeActivity*)
+{
+    Log("FAKE ANativeActivity_finish");
+    commands.push_back(APP_CMD_PAUSE);
+    commands.push_back(APP_CMD_DESTROY);
+}
+
+// eventfd: the client waits for the read end of a pipe and writes to the same number.
+static std::mutex eventMutex;
+static std::map<int, int> eventWriteEnds; // read end -> write end
+
+extern "C" int eventfd(unsigned int, int)
+{
+    int ends[2];
+    if (pipe(ends) != 0)
+    {
+        return -1;
+    }
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    fcntl(ends[1], F_SETFL, O_NONBLOCK);
+    std::lock_guard<std::mutex> lock(eventMutex);
+    eventWriteEnds[ends[0]] = ends[1];
+    return ends[0];
+}
+
+extern "C" ssize_t write(int fd, const void* data, size_t size)
+{
+    static const auto realWrite = (ssize_t (*)(int, const void*, size_t))dlsym(RTLD_NEXT, "write");
+    {
+        std::lock_guard<std::mutex> lock(eventMutex);
+        const auto found = eventWriteEnds.find(fd);
+        if (found != eventWriteEnds.end())
+        {
+            fd = found->second;
+        }
+    }
+    return realWrite(fd, data, size);
+}
+
+extern "C" int close(int fd)
+{
+    static const auto realClose = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    {
+        std::lock_guard<std::mutex> lock(eventMutex);
+        const auto found = eventWriteEnds.find(fd);
+        if (found != eventWriteEnds.end())
+        {
+            realClose(found->second);
+            eventWriteEnds.erase(found);
+        }
+    }
+    return realClose(fd);
+}
+
+extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
+
+// --- The Mac's end of the connections -------------------------------------------------------------------------------
+
+static std::vector<uint8_t> trackingBytes;
+static std::map<int, int> macSockets; // port -> our end
+
+static void SendRecord(int port, protocol::TcpRecordType type, const void* payload, size_t size)
+{
+    std::vector<uint8_t> data(sizeof(protocol::TcpRecordHeader) + size);
+    protocol::TcpRecordHeader header;
+    header.type = type;
+    header.payloadSize = (uint32_t)size;
+    memcpy(data.data(), &header, sizeof(header));
+    memcpy(data.data() + sizeof(header), payload, size);
+    if (write(macSockets[port], data.data(), data.size()) != (ssize_t)data.size())
+    {
+        Log("FAKE the Mac could not send");
+    }
+}
+
+extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
+{
+    const int port = ntohs(((const sockaddr_in*)address)->sin_port);
+    const uint32_t ip = ntohl(((const sockaddr_in*)address)->sin_addr.s_addr);
+    Log("FAKE connect %s port %d at refresh %ld", ip == INADDR_LOOPBACK ? "loopback" : "ELSEWHERE", port, refresh);
+    if (ip != INADDR_LOOPBACK || port == protocol::SPATIAL_PORT ||
+        SteadyNs() - startNs < options.mac_from_ms * 1000000)
+    {
+        errno = ECONNREFUSED;
+        return -1;
+    }
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    const int buffer = 4 << 20;
+    const int on = 1;
+    for (const int end : pair)
+    {
+        setsockopt(end, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
+        setsockopt(end, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+        setsockopt(end, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    }
+    dup2(pair[0], client);
+    close(pair[0]);
+    macSockets[port] = pair[1];
+    if (port == protocol::TRACKING_PORT) trackingBytes.clear();
+    if (port == protocol::CONTROL_PORT)
+    {
+        protocol::ServerAnnounce announce = {};
+        announce.renderWidth = 3360;
+        announce.renderHeight = 1760;
+        announce.encodedWidth = 3360;
+        announce.encodedHeight = 1760;
+        announce.refreshRateHz = 90;
+        strcpy(announce.serverName, "fake Mac");
+        SendRecord(port, protocol::TcpRecordType::ServerAnnounce, &announce, sizeof(announce));
+    }
+    return 0;
+}
+
+extern "C" int bind(int, const struct sockaddr*, socklen_t)
+{
+    Log("FAKE bind refused");
+    errno = EACCES;
+    return -1;
+}
+
+// The tracking samples are the only records of their size that the client sends. A record goes out in two parts.
+extern "C" ssize_t send(int socket, const void* data, size_t size, int flags)
+{
+    static thread_local int64_t headerStart = 0;
+    protocol::TcpRecordHeader header;
+    if (size == sizeof(header))
+    {
+        memcpy(&header, data, sizeof(header));
+        headerStart = header.type == protocol::TcpRecordType::Tracking ? SteadyNs() : 0;
+    }
+    if (size == sizeof(protocol::TrackingPacket) && headerStart != 0)
+    {
+        int64_t id;
+        memcpy(&id, data, sizeof(id));
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            fprintf(callFile, "header,%" PRId64 ",%" PRId64 ",0\n", id, headerStart);
+        }
+        Call call("send", id);
+        return sendto(socket, data, size, flags, nullptr, 0);
+    }
+    return sendto(socket, data, size, flags, nullptr, 0);
+}
+
+static void CloseConnections()
+{
+    for (const auto& [port, socket] : macSockets)
+    {
+        close(socket);
+    }
+    macSockets.clear();
+}
+
+static bool ReadTracking(protocol::TrackingPacket* newest)
+{
+    const auto found = macSockets.find(protocol::TRACKING_PORT);
+    if (found == macSockets.end())
+    {
+        return false;
+    }
+    uint8_t buffer[65536];
+    ssize_t got;
+    while ((got = recv(found->second, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0)
+    {
+        trackingBytes.insert(trackingBytes.end(), buffer, buffer + got);
+    }
+    constexpr size_t record = sizeof(protocol::TcpRecordHeader) + sizeof(protocol::TrackingPacket);
+    bool any = false;
+    while (trackingBytes.size() >= record)
+    {
+        memcpy(newest, trackingBytes.data() + sizeof(protocol::TcpRecordHeader), sizeof(*newest));
+        trackingBytes.erase(trackingBytes.begin(), trackingBytes.begin() + record);
+        any = true;
+
+        const protocol::TrackingPacket& p = *newest;
+        fprintf(packetFile, "%" PRId64 ",%u,%u,%g,%g,%g,%g", p.timestampNs, p.trackingFlags, p.buttonState,
+                p.leftTrigger + p.rightTrigger, p.leftGrip + p.rightGrip, fabs(p.leftThumbstick[0]) + fabs(p.leftThumbstick[1]),
+                fabs(p.rightThumbstick[0]) + fabs(p.rightThumbstick[1]));
+        double joints = 0;
+        for (int i = 0; i < 26 * 4; ++i)
+        {
+            joints += fabs((&p.leftHandJoints[0][0])[i]) + fabs((&p.rightHandJoints[0][0])[i]);
+        }
+        fprintf(packetFile, ",%g,%.9g", joints, p.ipd);
+        const auto put = [](const float* values, int count) {
+            for (int i = 0; i < count; ++i)
+            {
+                fprintf(packetFile, ",%.9g", values[i]);
+            }
+        };
+        put(p.headPosition, 3), put(p.headOrientation, 4), put(p.headLinearVelocity, 3), put(p.headAngularVelocity, 3);
+        put(p.leftControllerPos, 3), put(p.leftControllerRot, 4);
+        put(p.leftControllerLinearVelocity, 3), put(p.leftControllerAngularVelocity, 3);
+        put(p.rightControllerPos, 3), put(p.rightControllerRot, 4);
+        put(p.rightControllerLinearVelocity, 3), put(p.rightControllerAngularVelocity, 3);
+        put(p.rightControllerAimPos, 3), put(p.rightControllerAimRot, 4);
+        put(p.rightControllerAimLinearVelocity, 3), put(p.rightControllerAimAngularVelocity, 3);
+        put(p.leftControllerAimPos, 3), put(p.leftControllerAimRot, 4);
+        put(p.leftControllerAimLinearVelocity, 3), put(p.leftControllerAimAngularVelocity, 3);
+        fputc('\n', packetFile);
+    }
+    return any;
+}
+
+static void SendPiece(uint32_t frame, int64_t timeNs, uint8_t nalHeader, bool last, bool keyframe)
+{
+    uint8_t data[sizeof(protocol::TcpVideoNalHeader) + 64] = {};
+    protocol::TcpVideoNalHeader header;
+    header.presentationTimeNs = timeNs;
+    header.frameIndex = frame;
+    header.payloadSize = 64;
+    header.codec = (uint8_t)protocol::VideoCodec::H265;
+    header.flags = keyframe ? protocol::VIDEO_FLAG_KEYFRAME : 0;
+    memcpy(data, &header, sizeof(header));
+    const uint8_t start[] = {0, 0, 0, 1, nalHeader, last};
+    memcpy(data + sizeof(header), start, sizeof(start));
+    SendRecord(protocol::VIDEO_PORT, protocol::TcpRecordType::VideoNal, data, sizeof(data));
+}
+
+static void WaitForPicture(int64_t presentationTimeUs);
+
+static bool IsSilent()
+{
+    return options.silent_at != 0 && refresh >= options.silent_at &&
+           (options.silent_until == 0 || refresh < options.silent_until);
+}
+
+// One picture, drawn with the newest tracking sample exactly as it was sent.
+static void MacFrame()
+{
+    protocol::TrackingPacket packet;
+    if (!ReadTracking(&packet) || macSockets.count(protocol::VIDEO_PORT) == 0 ||
+        IsSilent())
+    {
+        return;
+    }
+    static uint32_t frame = 0;
+    ++frame;
+    const int64_t timeNs = 5000000000000 + (int64_t)frame * kPeriodNs;
+    if (options.no_pose_every == 0 || frame % options.no_pose_every != 0)
+    {
+        protocol::TcpRenderPose pose;
+        pose.presentationTimeNs = timeNs;
+        pose.frameIndex = frame;
+        memcpy(pose.position, packet.headPosition, sizeof(pose.position));
+        memcpy(pose.orientation, packet.headOrientation, sizeof(pose.orientation));
+        if (options.no_id_every == 0 || frame % options.no_id_every != 0)
+        {
+            const lab::IdHalves id = lab::SplitId(packet.timestampNs);
+            pose.reserved = id.reserved;
+            pose.reserved2 = id.reserved2;
+        }
+        SendRecord(protocol::VIDEO_PORT, protocol::TcpRecordType::RenderPose, &pose, sizeof(pose));
+    }
+    if (frame % options.keyframe_every == 1 % options.keyframe_every)
+    {
+        SendPiece(frame, timeNs, 32 << 1, false, true);
+        SendPiece(frame, timeNs, 33 << 1, false, true);
+        SendPiece(frame, timeNs, 19 << 1, true, true);
+    }
+    else
+    {
+        SendPiece(frame, timeNs, 1 << 1, false, false);
+        SendPiece(frame, timeNs, 1 << 1, true, false);
+    }
+    if (refresh != options.hold_at)
+    {
+        WaitForPicture(timeNs / 1000);
+    }
+}
+
+// --- Decoder --------------------------------------------------------------------------------------------------------
+
+static std::mutex decoderMutex;
+static std::condition_variable decoderWake;
+static std::deque<int64_t> decoded;   // waiting for dequeueOutputBuffer
+static std::deque<int64_t> pictures;  // released to the image reader
+static int64_t outputUs = 0;
+static int64_t acquiredUs = 0;
+static uint8_t inputBuffer[4096];
+
+static void WaitForPicture(int64_t presentationTimeUs)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.lose_every ? 20 : 2000);
+    std::unique_lock<std::mutex> lock(decoderMutex);
+    decoderWake.wait_until(lock, until, [&] { return !pictures.empty() && pictures.back() >= presentationTimeUs; });
+}
+
+extern "C"
+{
+const char* AMEDIAFORMAT_KEY_HEIGHT = "height";
+const char* AMEDIAFORMAT_KEY_MAX_INPUT_SIZE = "max-input-size";
+const char* AMEDIAFORMAT_KEY_MIME = "mime";
+const char* AMEDIAFORMAT_KEY_WIDTH = "width";
+AMediaFormat* AMediaFormat_new() { return (AMediaFormat*)1; }
+media_status_t AMediaFormat_delete(AMediaFormat*) { return AMEDIA_OK; }
+void AMediaFormat_setInt32(AMediaFormat*, const char*, int32_t) {}
+void AMediaFormat_setString(AMediaFormat*, const char*, const char*) {}
+const char* AMediaFormat_toString(AMediaFormat*) { return ""; }
+AMediaCodec* AMediaCodec_createDecoderByType(const char*) { return (AMediaCodec*)1; }
+media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*, ANativeWindow*, AMediaCrypto*, uint32_t) { return AMEDIA_OK; }
+media_status_t AMediaCodec_start(AMediaCodec*) { return AMEDIA_OK; }
+media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
+media_status_t AMediaCodec_delete(AMediaCodec*) { return AMEDIA_OK; }
+AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) { return nullptr; }
+uint8_t* AMediaCodec_getInputBuffer(AMediaCodec*, size_t, size_t* size) { *size = sizeof(inputBuffer); return inputBuffer; }
+ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t)
+{
+    static long piece = 0;
+    return options.lose_every != 0 && ++piece % options.lose_every == 0 ? -1 : 0;
+}
+media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t, size_t size, uint64_t timeUs, uint32_t)
+{
+    std::lock_guard<std::mutex> lock(decoderMutex);
+    if (size > 0 && inputBuffer[5] != 0) // the last piece of a picture
+    {
+        decoded.push_back((int64_t)timeUs);
+        decoderWake.notify_all();
+    }
+    return AMEDIA_OK;
+}
+ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec*, AMediaCodecBufferInfo* info, int64_t timeoutUs)
+{
+    std::unique_lock<std::mutex> lock(decoderMutex);
+    if (!decoderWake.wait_for(lock, std::chrono::microseconds(timeoutUs), [] { return !decoded.empty(); }))
+    {
+        return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+    }
+    lock.unlock();
+    usleep(300); // decoding
+    lock.lock();
+    outputUs = decoded.front();
+    decoded.pop_front();
+    *info = {};
+    info->presentationTimeUs = outputUs;
+    return 0;
+}
+media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool)
+{
+    Call call("release", outputUs);
+    std::lock_guard<std::mutex> lock(decoderMutex);
+    pictures.push_back(outputUs);
+    decoderWake.notify_all();
+    return AMEDIA_OK;
+}
+media_status_t AImageReader_new(int32_t, int32_t, int32_t, int32_t, AImageReader** reader) { *reader = (AImageReader*)1; return AMEDIA_OK; }
+void AImageReader_delete(AImageReader*) {}
+media_status_t AImageReader_getWindow(AImageReader*, ANativeWindow** window) { *window = (ANativeWindow*)1; return AMEDIA_OK; }
+media_status_t AImageReader_acquireLatestImage(AImageReader*, AImage** image)
+{
+    std::lock_guard<std::mutex> lock(decoderMutex);
+    if (pictures.empty())
+    {
+        return AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+    }
+    acquiredUs = pictures.back();
+    pictures.clear();
+    *image = (AImage*)1;
+    return AMEDIA_OK;
+}
+void AImage_delete(AImage*) {}
+media_status_t AImage_getHardwareBuffer(const AImage*, AHardwareBuffer** buffer) { *buffer = (AHardwareBuffer*)1; return AMEDIA_OK; }
+media_status_t AImage_getTimestamp(const AImage*, int64_t* timeNs) { *timeNs = acquiredUs * 1000; return AMEDIA_OK; }
+media_status_t AImage_getWidth(const AImage*, int32_t* width) { *width = 3360; return AMEDIA_OK; }
+media_status_t AImage_getHeight(const AImage*, int32_t* height) { *height = 1760; return AMEDIA_OK; }
+media_status_t AImage_getCropRect(const AImage*, AImageCropRect* rect) { *rect = {0, 0, 3360, 1760}; return AMEDIA_OK; }
+void AHardwareBuffer_acquire(AHardwareBuffer*) {}
+void AHardwareBuffer_release(AHardwareBuffer*) {}
+void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc* description)
+{
+    *description = {};
+    description->width = 3360;
+    description->height = 1760;
+}
+
+// --- EGL and OpenGL: nothing is drawn -------------------------------------------------------------------------------
+
+EGLDisplay eglGetDisplay(EGLNativeDisplayType) { return (EGLDisplay)1; }
+EGLBoolean eglInitialize(EGLDisplay, EGLint* major, EGLint* minor) { *major = 1, *minor = 5; return EGL_TRUE; }
+EGLBoolean eglChooseConfig(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint* count) { *count = 1; return EGL_TRUE; }
+EGLContext eglCreateContext(EGLDisplay, EGLConfig, EGLContext, const EGLint*) { return (EGLContext)1; }
+static thread_local EGLContext currentContext = EGL_NO_CONTEXT;
+EGLBoolean eglMakeCurrent(EGLDisplay, EGLSurface, EGLSurface, EGLContext context)
+{
+    currentContext = context;
+    return EGL_TRUE;
+}
+EGLContext eglGetCurrentContext() { return currentContext; }
+EGLBoolean eglDestroyContext(EGLDisplay, EGLContext) { return EGL_TRUE; }
+EGLBoolean eglTerminate(EGLDisplay) { return EGL_TRUE; }
+EGLint eglGetError() { return 0; }
+static void* AnyHandle() { return (void*)1; }
+__eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*) { return (__eglMustCastToProperFunctionPointerType)AnyHandle; }
+void glActiveTexture(GLenum) {}
+void glAttachShader(GLuint, GLuint) {}
+void glBindBuffer(GLenum, GLuint) {}
+void glBindFramebuffer(GLenum, GLuint) {}
+void glBindTexture(GLenum, GLuint) {}
+void glBindVertexArray(GLuint) {}
+void glBlendFunc(GLenum, GLenum) {}
+void glBufferData(GLenum, GLsizeiptr, const void*, GLenum) {}
+void glClear(GLbitfield) {}
+void glClearColor(GLfloat, GLfloat, GLfloat, GLfloat) {}
+void glCompileShader(GLuint) {}
+GLuint glCreateProgram() { return 1; }
+GLuint glCreateShader(GLenum) { return 1; }
+void glDeleteBuffers(GLsizei, const GLuint*) {}
+void glDeleteFramebuffers(GLsizei, const GLuint*) {}
+void glDeleteProgram(GLuint) {}
+void glDeleteShader(GLuint) {}
+void glDeleteTextures(GLsizei, const GLuint*) {}
+void glDeleteVertexArrays(GLsizei, const GLuint*) {}
+void glDisable(GLenum) {}
+void glDrawArrays(GLenum, GLint, GLsizei) {}
+void glEnable(GLenum) {}
+void glEnableVertexAttribArray(GLuint) {}
+void glFinish() {}
+void glFramebufferTexture2D(GLenum, GLenum, GLenum, GLuint, GLint) {}
+static void Names(GLsizei count, GLuint* names) { for (GLsizei i = 0; i < count; ++i) names[i] = 1; }
+void glGenBuffers(GLsizei n, GLuint* names) { Names(n, names); }
+void glGenFramebuffers(GLsizei n, GLuint* names) { Names(n, names); }
+void glGenTextures(GLsizei n, GLuint* names) { Names(n, names); }
+void glGenVertexArrays(GLsizei n, GLuint* names) { Names(n, names); }
+void glGetProgramInfoLog(GLuint, GLsizei, GLsizei*, GLchar*) {}
+void glGetShaderInfoLog(GLuint, GLsizei, GLsizei*, GLchar*) {}
+void glGetProgramiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
+void glGetShaderiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
+GLint glGetUniformLocation(GLuint, const GLchar*) { return 1; }
+void glLinkProgram(GLuint) {}
+void glShaderSource(GLuint, GLsizei, const GLchar* const*, const GLint*) {}
+void glTexParameteri(GLenum, GLenum, GLint) {}
+void glUniform1f(GLint, GLfloat) {}
+void glUniform1i(GLint, GLint) {}
+void glUniform2f(GLint, GLfloat, GLfloat) {}
+void glUniformMatrix4fv(GLint, GLsizei, GLboolean, const GLfloat*) {}
+void glUseProgram(GLuint) {}
+void glVertexAttribPointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) {}
+void glViewport(GLint, GLint, GLsizei, GLsizei) {}
+}
+
+// --- OpenXR ---------------------------------------------------------------------------------------------------------
+
+static std::deque<XrSessionState> sessionStates;
+static int viewsLocated, spacesLocated, jointsLocated;
+static XrPosef realEyes[2];
+static const char* const kExtensions[] = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+                                          XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME,
+                                          XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
+static bool timespecEnabled = false;
+
+// On its stand, not quite still, and neither level nor in the middle of the room.
+static void RealHead(lab::Pose* head)
+{
+    const double t = (double)refresh * 0.011;
+    double yaw = 25 + 0.2 * std::sin(t), x = 0.3 + 0.001 * std::sin(1.3 * t), z = 0.2;
+    if (options.worn)
+    {
+        yaw += 40 * std::sin(t);
+        x += 0.3 * std::sin(0.7 * t);
+    }
+    if (options.move_at != 0 && refresh >= options.move_at) x += 0.001 * options.move_by;
+    if (options.move2_at != 0 && refresh >= options.move2_at) x += 0.001 * options.move_by;
+    if (options.move3_at != 0 && refresh >= options.move3_at) x += 0.001 * options.move_by;
+    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += options.turn_by;
+    x += 1e-6 * (double)(options.creep * refresh);
+    if (options.lift_at != 0 && refresh >= options.lift_at)
+    {
+        double part = std::min(1.0, (double)(refresh - options.lift_at) / 180);
+        part = part * part * (3 - 2 * part);
+        x += part * (0.5 + 0.01 * std::sin(3.1 * t));
+        yaw += part * (70 + 2 * std::sin(2.3 * t));
+    }
+    if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
+    const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
+    head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
+    head->p = {x, 1.1 + 0.0005 * std::cos(t), z};
+}
+
+static XrPosef ToXr(const lab::Pose& pose)
+{
+    XrPosef out;
+    lab::ToFloats(pose, &out.position.x, &out.orientation.x);
+    return out;
+}
+
+static XrResult ConvertTime(XrInstance, const struct timespec* time, XrTime* xrTime)
+{
+    *xrTime = (int64_t)time->tv_sec * 1000000000 + time->tv_nsec + kXrMinusMonotonic +
+              (options.offset_jump_at != 0 && refresh >= options.offset_jump_at ? 5000000 : 0);
+    return XR_SUCCESS;
+}
+static float displayRate = 72, requestedRate = 72;
+static long rateChangeAt = 0;
+static int64_t rateChangeNs = 0;
+static XrResult ListRates(XrSession, uint32_t capacity, uint32_t* count, float* rates)
+{
+    *count = 3;
+    for (uint32_t i = 0; i < capacity && i < 3; ++i) rates[i] = i == 0 ? 72.0f : i == 1 ? 90.0f : 120.0f;
+    return XR_SUCCESS;
+}
+static XrResult GetRate(XrSession, float* rate) { *rate = displayRate; return XR_SUCCESS; }
+static XrResult RequestRate(XrSession, float rate)
+{
+    Log("FAKE the app asks for %.0f Hz, the display has %.0f Hz", rate, displayRate);
+    requestedRate = rate;
+    rateChangeAt = refresh + 3;
+    rateChangeNs = SteadyNs() + options.rate_after_ms * 1000000;
+    return XR_SUCCESS;
+}
+static XrResult CreateHandTracker(XrSession, const XrHandTrackerCreateInfoEXT*, XrHandTrackerEXT* tracker) { *tracker = (XrHandTrackerEXT)1; return XR_SUCCESS; }
+static XrResult DestroyHandTracker(XrHandTrackerEXT) { return XR_SUCCESS; }
+static XrResult LocateHandJoints(XrHandTrackerEXT, const XrHandJointsLocateInfoEXT*, XrHandJointLocationsEXT* locations)
+{
+    ++jointsLocated;
+    locations->isActive = options.hands ? XR_TRUE : XR_FALSE;
+    for (uint32_t i = 0; options.hands && i < locations->jointCount; ++i)
+    {
+        XrHandJointLocationEXT& joint = locations->jointLocations[i];
+        joint.locationFlags = 15;
+        joint.pose = {{0, 0, 0, 1}, {0.1f + 0.01f * (float)i, 0.9f, -0.3f}};
+        joint.radius = 0.01f;
+    }
+    return XR_SUCCESS;
+}
+
+extern "C"
+{
+XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction* function)
+{
+    const std::string wanted = name;
+    *function = nullptr;
+    if (wanted == "xrConvertTimespecTimeToTimeKHR" && timespecEnabled) *function = (PFN_xrVoidFunction)ConvertTime;
+    if (wanted == "xrEnumerateDisplayRefreshRatesFB") *function = (PFN_xrVoidFunction)ListRates;
+    if (wanted == "xrGetDisplayRefreshRateFB") *function = (PFN_xrVoidFunction)GetRate;
+    if (wanted == "xrRequestDisplayRefreshRateFB") *function = (PFN_xrVoidFunction)RequestRate;
+    if (wanted == "xrCreateHandTrackerEXT") *function = (PFN_xrVoidFunction)CreateHandTracker;
+    if (wanted == "xrDestroyHandTrackerEXT") *function = (PFN_xrVoidFunction)DestroyHandTracker;
+    if (wanted == "xrLocateHandJointsEXT") *function = (PFN_xrVoidFunction)LocateHandJoints;
+    return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
+{
+    *count = options.rates ? 4 : options.timespec ? 3 : 2;
+    for (uint32_t i = 0; i < capacity && i < *count; ++i)
+    {
+        strcpy(properties[i].extensionName, kExtensions[i]);
+    }
+    return XR_SUCCESS;
+}
+XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance)
+{
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+    {
+        timespecEnabled |= strcmp(info->enabledExtensionNames[i], kExtensions[2]) == 0;
+    }
+    *instance = (XrInstance)1;
+    return XR_SUCCESS;
+}
+XrResult xrDestroyInstance(XrInstance) { Log("FAKE xrDestroyInstance"); FlushFiles(); return XR_SUCCESS; }
+XrResult xrGetSystem(XrInstance, const XrSystemGetInfo*, XrSystemId* system) { *system = 1; return XR_SUCCESS; }
+XrResult xrGetSystemProperties(XrInstance, XrSystemId, XrSystemProperties* properties)
+{
+    strcpy(properties->systemName, "fake headset");
+    for (auto* next = (XrBaseOutStructure*)properties->next; next != nullptr; next = next->next)
+    {
+        if (next->type == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT)
+        {
+            ((XrSystemHandTrackingPropertiesEXT*)next)->supportsHandTracking = XR_TRUE;
+        }
+    }
+    return XR_SUCCESS;
+}
+XrResult xrEnumerateViewConfigurationViews(XrInstance, XrSystemId, XrViewConfigurationType, uint32_t capacity, uint32_t* count, XrViewConfigurationView* views)
+{
+    *count = 2;
+    for (uint32_t i = 0; i < capacity && i < 2; ++i)
+    {
+        views[i].recommendedImageRectWidth = 1680, views[i].maxImageRectWidth = 4128;
+        views[i].recommendedImageRectHeight = 1760, views[i].maxImageRectHeight = 4416;
+    }
+    return XR_SUCCESS;
+}
+XrResult xrCreateSession(XrInstance, const XrSessionCreateInfo*, XrSession* session)
+{
+    *session = (XrSession)1;
+    if (options.session) sessionStates.push_back(XR_SESSION_STATE_READY);
+    return XR_SUCCESS;
+}
+XrResult xrDestroySession(XrSession) { return XR_SUCCESS; }
+XrResult xrBeginSession(XrSession, const XrSessionBeginInfo*) { return XR_SUCCESS; }
+XrResult xrEndSession(XrSession) { return XR_SUCCESS; }
+XrResult xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* info, XrSpace* space) { *space = (XrSpace)(uintptr_t)(info->referenceSpaceType + 10); return XR_SUCCESS; }
+XrResult xrDestroySpace(XrSpace) { return XR_SUCCESS; }
+XrResult xrGetReferenceSpaceBoundsRect(XrSession, XrReferenceSpaceType, XrExtent2Df*) { return XR_SPACE_BOUNDS_UNAVAILABLE; }
+XrResult xrStringToPath(XrInstance, const char* text, XrPath* path) { *path = std::hash<std::string>{}(text) | 1; return XR_SUCCESS; }
+XrResult xrPathToString(XrInstance, XrPath, uint32_t, uint32_t* count, char*) { *count = 0; return XR_ERROR_PATH_INVALID; }
+XrResult xrCreateActionSet(XrInstance, const XrActionSetCreateInfo*, XrActionSet* set) { *set = (XrActionSet)1; return XR_SUCCESS; }
+XrResult xrCreateAction(XrActionSet, const XrActionCreateInfo*, XrAction* action) { *action = (XrAction)1; return XR_SUCCESS; }
+XrResult xrCreateActionSpace(XrSession, const XrActionSpaceCreateInfo*, XrSpace* space) { *space = (XrSpace)2; return XR_SUCCESS; }
+XrResult xrSuggestInteractionProfileBindings(XrInstance, const XrInteractionProfileSuggestedBinding*) { return XR_SUCCESS; }
+XrResult xrAttachSessionActionSets(XrSession, const XrSessionActionSetsAttachInfo*) { return XR_SUCCESS; }
+XrResult xrSyncActions(XrSession, const XrActionsSyncInfo*) { return XR_SUCCESS; }
+XrResult xrGetCurrentInteractionProfile(XrSession, XrPath, XrInteractionProfileState* state) { state->interactionProfile = 0; return XR_SUCCESS; }
+XrResult xrApplyHapticFeedback(XrSession, const XrHapticActionInfo*, const XrHapticBaseHeader*) { return XR_SUCCESS; }
+XrResult xrStopHapticFeedback(XrSession, const XrHapticActionInfo*) { return XR_SUCCESS; }
+XrResult xrGetActionStatePose(XrSession, const XrActionStateGetInfo*, XrActionStatePose* state) { state->isActive = options.hands; return XR_SUCCESS; }
+XrResult xrGetActionStateFloat(XrSession, const XrActionStateGetInfo*, XrActionStateFloat* state) { state->isActive = options.hands; state->currentState = 1; return XR_SUCCESS; }
+XrResult xrGetActionStateBoolean(XrSession, const XrActionStateGetInfo*, XrActionStateBoolean* state) { state->isActive = options.hands; state->currentState = XR_TRUE; return XR_SUCCESS; }
+XrResult xrGetActionStateVector2f(XrSession, const XrActionStateGetInfo*, XrActionStateVector2f* state) { state->isActive = options.hands; state->currentState = {1, 1}; return XR_SUCCESS; }
+XrResult xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo*, XrSwapchain* chain) { *chain = (XrSwapchain)1; return XR_SUCCESS; }
+XrResult xrDestroySwapchain(XrSwapchain) { return XR_SUCCESS; }
+XrResult xrEnumerateSwapchainImages(XrSwapchain, uint32_t, uint32_t* count, XrSwapchainImageBaseHeader*) { *count = 3; return XR_SUCCESS; }
+XrResult xrAcquireSwapchainImage(XrSwapchain, const XrSwapchainImageAcquireInfo*, uint32_t* index) { *index = 0; return XR_SUCCESS; }
+XrResult xrWaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo*) { return XR_SUCCESS; }
+XrResult xrReleaseSwapchainImage(XrSwapchain, const XrSwapchainImageReleaseInfo*) { return XR_SUCCESS; }
+
+XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
+{
+    if (sessionStates.empty())
+    {
+        return XR_EVENT_UNAVAILABLE;
+    }
+    auto* changed = (XrEventDataSessionStateChanged*)event;
+    *changed = {XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED};
+    changed->state = sessionStates.front();
+    sessionStates.pop_front();
+    return XR_SUCCESS;
+}
+
+XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
+{
+    MacFrame();
+    ++refresh;
+    if (options.real_time) usleep(kPeriodNs / 1000);
+    if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
+    if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
+    if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
+    if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
+    if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
+    if (refresh == options.boot_jump_at) bootJumpNs += options.boot_jump_s * 1000000000;
+    if (IsSilent()) usleep(1000);
+    if (options.rates)
+    {
+        if (options.rate_after_ms == 0 ? refresh == rateChangeAt : rateChangeNs != 0 && SteadyNs() >= rateChangeNs)
+        {
+            displayRate = requestedRate;
+            rateChangeNs = 0;
+        }
+        periodNs = (int64_t)std::llround(1e9 / displayRate);
+    }
+    displayTime += periodNs;
+    if (options.boot_follows) bootJumpNs += periodNs;
+    state->predictedDisplayTime = DisplayTime();
+    state->predictedDisplayPeriod = periodNs;
+    state->shouldRender = refresh == options.no_render_at ? XR_FALSE : XR_TRUE;
+    viewsLocated = spacesLocated = jointsLocated = 0;
+    return XR_SUCCESS;
+}
+XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
+
+static bool IsUntracked()
+{
+    return options.untracked_at != 0 && refresh >= options.untracked_at &&
+           refresh < options.untracked_at + options.untracked_for;
+}
+
+XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
+{
+    ++viewsLocated;
+    Call call("locate", info->displayTime);
+    if (info->displayTime != DisplayTime() || (uintptr_t)info->space != XR_REFERENCE_SPACE_TYPE_STAGE + 10)
+    {
+        Log("FAKE xrLocateViews for another time or space");
+    }
+    if (refresh == options.locate_fails_at)
+    {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+    lab::Pose head;
+    RealHead(&head);
+    for (int eye = 0; eye < 2; ++eye)
+    {
+        realEyes[eye] = ToXr(lab::Compose(head, {{eye == 0 ? -0.032 : 0.032, 0, 0}, {}}));
+        views[eye].pose = realEyes[eye];
+        views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
+    }
+    state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+    *count = 2;
+    return XR_SUCCESS;
+}
+
+XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* location)
+{
+    ++spacesLocated;
+    if (time != DisplayTime())
+    {
+        Log("FAKE xrLocateSpace for another time");
+    }
+    const bool view = (uintptr_t)space == XR_REFERENCE_SPACE_TYPE_VIEW + 10;
+    location->locationFlags = view || options.hands ? 15 : 0;
+    location->pose = {{0, 0, 0, 1}, {9, 9, 9}};
+    if (options.point_at != 0 && !view)
+    {
+        // The panel stands 1 m in front of the head, the button is 19 cm to the left and 15.5 cm down.
+        lab::Pose head = {{0, 1.6, 0}, {}};
+        if (options.point_at == 1)
+        {
+            RealHead(&head);
+            head.q = lab::Normalize({0, head.q.y, 0, head.q.w});
+        }
+        location->pose = ToXr(lab::Compose(head, {{-0.19, -0.155, -0.5}, {}}));
+    }
+    if (auto* velocity = (XrSpaceVelocity*)location->next)
+    {
+        velocity->velocityFlags = 3;
+        velocity->linearVelocity = {7, 7, 7};
+        velocity->angularVelocity = {7, 7, 7};
+    }
+    return XR_SUCCESS;
+}
+
+XrResult xrEndFrame(XrSession, const XrFrameEndInfo* info)
+{
+    Call call("end", info->displayTime);
+    fprintf(endFile, "%ld,%" PRId64 ",%u,%d,%d,%d", refresh, (int64_t)info->displayTime, info->layerCount, viewsLocated,
+            spacesLocated, jointsLocated);
+    const auto put = [](const XrPosef& pose) {
+        fprintf(endFile, ",%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g", pose.position.x, pose.position.y, pose.position.z,
+                pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
+    };
+    const XrPosef none = {};
+    for (int eye = 0; eye < 2; ++eye)
+    {
+        put(realEyes[eye]);
+        put(info->layerCount > 0 ? ((const XrCompositionLayerProjection*)info->layers[info->layerCount - 1])->views[eye].pose
+                                 : none);
+    }
+    fputc('\n', endFile);
+    return XR_SUCCESS;
+}
+}
+
+void android_main(struct android_app* app);
+
+int main(int count, char** arguments)
+{
+    folder = arguments[1];
+    std::map<std::string, long*> names = {
+#define OPTION(name) {#name, &options.name}
+        OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
+        OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
+        OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
+        OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
+        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
+        OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass)};
+    for (int i = 2; i < count; ++i)
+    {
+        const std::string text = arguments[i];
+        const size_t equals = text.find('=');
+        *names.at(text.substr(0, equals)) = std::stol(text.substr(equals + 1));
+    }
+    logFile = fopen((folder + "/log.txt").c_str(), "w");
+    packetFile = fopen((folder + "/packets.csv").c_str(), "w");
+    callFile = fopen((folder + "/calls.csv").c_str(), "w");
+    endFile = fopen((folder + "/ends.csv").c_str(), "w");
+
+    const std::string files = folder + "/files";
+    ANativeActivity activity = {};
+    activity.externalDataPath = files.c_str();
+    app.activity = &activity;
+    if (options.resume) commands.push_back(APP_CMD_RESUME);
+    android_main(&app);
+    Log("FAKE android_main returned");
+    FlushFiles();
+    _exit(0);
+}

@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Shows that the tests can fail: puts one fault at a time into a copy of the client and expects a red test.
+
+Usage: OPENXR_SRC=<checkout of OpenXR-SDK release-1.1.57> lab/tests/mutations.py [text in the fault's name]
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+CPP = TESTS.parents[1] / "app/src/main/cpp"
+
+# (name, test, file, right, wrong). Test: "parts" or the names of unittest cases in test_<file>.py.
+FAULTS = [
+    ("order not deleted", "parts", "LabOrder.cpp", "unlink(file) != 0", "false"),
+    ("order may be old", "parts", "LabOrder.cpp", "kMaxAgeS = 120", "kMaxAgeS = 1200"),
+    ("runs may be long", "parts", "LabOrder.cpp", "kMaxLengthS = 1500", "kMaxLengthS = 15000"),
+    ("lost records not numbered", "parts", "LabRecorder.h", "record.seq = nextSeq_++;", "record.seq = end_.load();"),
+    ("no wait for the decoder", "parts", "LabRecorder.cpp", "kWaitForDecoderNs = 1000000000", "kWaitForDecoderNs = 0"),
+    ("older files overwritten", "parts", "LabRecorder.cpp", "O_CREAT | O_EXCL", "O_CREAT | O_TRUNC"),
+    ("8 s count as steady", "parts", "LabRun.cpp", "kSteadyNs = 10000000000", "kSteadyNs = 8000000000"),
+    ("movement in metres not seen", "parts", "LabRun.cpp", "IsMoreThan(kMovedMetres", "IsMoreThan(2 * kMovedMetres"),
+    ("id cut to 32 bits", "records.Records.test_one_run", "NetworkReceiver.cpp",
+     "lab::JoinId(pose.reserved, pose.reserved2)", "(int64_t)(uint32_t)lab::JoinId(pose.reserved, pose.reserved2)"),
+    ("id of the picture before", "records.Records.test_unknown_ids_and_fallback_poses", "LabRecorder.cpp",
+     "sample.presentationTimeUs == presentationTimeUs", "sample.presentationTimeUs >= presentationTimeUs - 12000"),
+    ("decoder output after release", "records.Records.test_one_run", "VideoDecoder.cpp",
+     "DecoderOutput(info.presentationTimeUs, SteadyClockNowNs())",
+     "DecoderOutput(info.presentationTimeUs, SteadyClockNowNs() + 20000000)"),
+    ("fallback not recorded", "records.Records.test_unknown_ids_and_fallback_poses", "XrApp.cpp",
+     "labRenderPoseFallback_ ? lab::PoseSource::Fallback", "false ? lab::PoseSource::Fallback"),
+    ("repeated picture counts as new", "records.Records.test_repeated_picture", "XrApp.cpp",
+     "labInterval.presentation_time_us != labShownPresentationTimeUs_", "true"),
+    ("sample time after sending", "records.Records.test_one_run", "XrApp.cpp",
+     "labSample_.id = packet.timestampNs;", "labSample_.id = packet.timestampNs; labSample_.sample_ns = SteadyClockNowNs();"),
+    ("sample time after xrLocateViews", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "        labSample_.view_state_flags =\n",
+     "        labSample_.sample_ns = SteadyClockNowNs();\n        labSample_.view_state_flags =\n"),
+    ("sent time after Send", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;", "labSample_.sent_ns = labSent ? SteadyClockNowNs() : 0;"),
+    ("decoder output after the real release", "records.Records.test_stamps_are_on_the_right_side_of_the_calls",
+     "VideoDecoder.cpp", "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());\n#endif\n"
+     "        // Release to surface (render = true) so AImageReader receives the frame\n"
+     "        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);",
+     "#endif\n        AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);\n"
+     "        lab::Records().DecoderOutput(info.presentationTimeUs, SteadyClockNowNs());"),
+    ("end of frame before xrEndFrame", "records.Records.test_stamps_are_on_the_right_side_of_the_calls", "XrApp.cpp",
+     "    XrResult endResult = xrEndFrame(session_, &endInfo);\n#if OXRSYS_LAB\n"
+     "    labInterval.end_ns = SteadyClockNowNs();\n",
+     "    labInterval.end_ns = SteadyClockNowNs();\n    XrResult endResult = xrEndFrame(session_, &endInfo);\n"
+     "#if OXRSYS_LAB\n"),
+    ("a worn headset never starts measuring", "records.Records.test_measuring_starts_while_the_headset_is_worn",
+     "LabRun.cpp", "(mustLieStill_ && HasMoved", "(HasMoved"),
+    ("full tracking needed without the path", "records.Records.test_measuring_starts_while_the_headset_is_worn",
+     "LabRun.cpp", "mustLieStill_ ? kFullyTracked : kValid", "kFullyTracked"),
+    ("missing input buffer not recorded", "records.Records.test_lost_pieces", "VideoDecoder.cpp",
+     "lab::Records().PieceFailed(lab::SubmitFailure::NoInputBuffer);", ""),
+    ("pieces thrown away before a keyframe not recorded", "records.Records.test_lost_pieces", "XrApp.cpp",
+     "lab::Records().PieceFailed(lab::SubmitFailure::AwaitingKeyframe);", ""),
+    ("reconnect reads its flag a second time", "records.Records.test_reconnect_is_recorded", "XrApp.cpp",
+     "    if (labReconnect)\n", "    if (needsReconnect_.exchange(false))\n"),
+    ("shell reset reads its flag a second time",
+     "motion.Motion.test_real_controllers_do_not_press_the_buttons_of_the_local_shell", "XrApp.cpp",
+     "    if (labShellReset)\n", "    if (shellPendingNetworkReset_.exchange(false))\n"),
+    ("a rate already asked for is asked for again", "rates.Rates.test_lab_builds_start_at_90_hz",
+     "QuestDisplayRefresh.h", "return !sameSession || alreadyRequestedHz != wantedHz;", "return true;"),
+    ("lab builds wait only as long as the app for the rate", "rates.Rates.test_slow_switch_with_the_mac_at_once",
+     "QuestDisplayRefresh.h", "constexpr int64_t SettleTimeoutMs = LabSettleTimeoutMs;",
+     "constexpr int64_t SettleTimeoutMs = AppSettleTimeoutMs;"),
+    ("the app waits as long as the lab builds for the rate", "rates.Rates.test_slow_switch_with_the_mac_at_once",
+     "QuestDisplayRefresh.h", "constexpr int64_t SettleTimeoutMs = AppSettleTimeoutMs;",
+     "constexpr int64_t SettleTimeoutMs = LabSettleTimeoutMs;"),
+    ("the time the rate took is not written", "rates.Rates.test_slow_switch_with_the_mac_at_once", "XrApp.cpp",
+     "    refreshReachLogged_ = false;\n", ""),
+    ("pause does not end the run", "records.Records.test_ends", "main.cpp",
+     "lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);", ""),
+    ("main loop sleeps before the end time", "records.Records.test_end_time_without_any_picture", "main.cpp",
+     "(lab::TheRun().IsActive() ? 100 : -1)", "-1"),
+    ("end time with a clock that sleeps", "records.Records.test_ends", "LabRun.cpp",
+     "        const int64_t bootNowNs = ClockNs(static_cast<clockid_t>(kEndClockId));",
+     "        const int64_t bootNowNs = ClockNs(CLOCK_MONOTONIC);"),
+    ("clocks compared only at start and end", "records.Records.test_a_jump_of_the_clocks_can_be_seen", "XrApp.cpp",
+     "labMeasuringStarts || labInterval.display_ns >= labClockOffsetDueNs_", "false"),
+    ("no clock comparison at the end", "records.Records.test_ends", "XrApp.cpp",
+     "if (!RecordClockOffset() || !labClockOffsetRecorded_)", "if (!labClockOffsetRecorded_)"),
+    ("wrong order P x inverse(H) x R", "motion.Motion.test_whole_path", "LabMotion.h",
+     "SubmittedPose(realHead_, path_.head.pose, drawn)", "SubmittedPose(drawn, path_.head.pose, realHead_)"),
+    ("correction the wrong way", "motion.Motion.test_whole_path", "LabMotion.h",
+     "SubmittedPose(realHead_, path_.head.pose, drawn)", "SubmittedPose(realHead_, drawn, path_.head.pose)"),
+    ("constant path: factors swapped", "parts", "LabMotion.h",
+     "SubmittedPose(realHead_, path_.head.pose, drawn)", "SubmittedPose(drawn, path_.head.pose, realHead_)"),
+    ("path one refresh late", "motion.Motion.test_whole_path", "XrApp.cpp",
+     "PathTimeNs(frameState.predictedDisplayTime)", "PathTimeNs(frameState.predictedDisplayTime - 11111111)"),
+    ("compositor gets the drawn pose", "motion.Motion.test_whole_path", "XrApp.cpp",
+     "view.pose = ToXrPose(labInjector_.Submitted(ToLabPose(view.pose)));", ""),
+    ("real head speed sent", "motion.Motion.test_whole_path", "LabMotion.cpp",
+     "ToFloats(path_.head.linear, packet->headLinearVelocity);", ""),
+    ("hand flags stay", "motion.Motion.test_whole_path", "LabMotion.cpp",
+     "packet->trackingFlags & protocol::TRACKING_FLAG_STAGE_BOUNDS_VALID", "packet->trackingFlags & 0x43"),
+    ("buttons stay", "motion.Motion.test_whole_path", "LabMotion.cpp", "packet->buttonState = 0;", ""),
+    ("reconnects while the path moves", "motion.Motion.test_safety_stops", "XrApp.cpp",
+     "if (lab::TheRun().PathMoves())", "if (false)"),
+    ("a drop before the start ends the run", "motion.Motion.test_two_drops_before_the_start_and_then_a_good_run",
+     "XrApp.cpp", "if (lab::TheRun().PathMoves())", "if (lab::TheRun().PathOn())"),
+    ("steady time goes on after a drop", "motion.Motion.test_two_drops_before_the_start_and_then_a_good_run",
+     "LabRun.cpp", "        connectionLost_ = true;\n", ""),
+    ("picture of an older connection counts", "motion.Motion.test_start_needs_a_picture_of_the_present_connection",
+     "LabRun.cpp", "        pictureShown_ = false;\n", ""),
+    ("time of the drop not recorded", "motion.Motion.test_two_drops_before_the_start_and_then_a_good_run",
+     "LabRun.cpp", "connectionLostNs_.store(timeNs);", ""),
+    ("lifting before the start not noticed", "motion.Motion.test_lifted_before_the_start", "LabRun.cpp",
+     "else if (pathOn_ && tracked && HasMoved", "else if (pathOn_ && moving && HasMoved"),
+    ("a correction after the start ends the run", "motion.Motion.test_before_the_start_lost_tracking_only_delays",
+     "LabRun.cpp", "stopOnMovement_ = startClock_.WasSteady();", "stopOnMovement_ = tracked;"),
+    ("armed only with a connection", "motion.Motion.test_lifted_before_the_start", "LabRun.cpp",
+     "if (steadyNow && !wasSteady_)", "if (pathStartNs_ != 0 && !wasSteady_)"),
+    ("one refresh without tracking ends the run", "motion.Motion.test_short_loss_of_tracking_does_not_end_the_run",
+     "LabRun.cpp", "kTrackingLostNs = 500000000", "kTrackingLostNs = 480000000"),
+    ("losses of tracking add up", "motion.Motion.test_short_loss_of_tracking_does_not_end_the_run", "LabRun.cpp",
+     "if (tracked || !moving)", "if (!moving)"),
+    ("left aim pose missing", "motion.Motion.test_whole_path", "LabMotion.cpp",
+     "    ToFloats(leftAim.pose, packet->leftControllerAimPos, packet->leftControllerAimRot);\n", ""),
+    ("left aim speed missing", "motion.Motion.test_whole_path", "LabMotion.cpp",
+     "    ToFloats(leftAim.linear, packet->leftControllerAimLinearVelocity);\n", ""),
+    ("only the left eye corrected", "motion.Motion.test_whole_path", "XrApp.cpp",
+     "                view.pose = ToXrPose", "                if (&view == projectionViews) view.pose = ToXrPose"),
+    ("local shell keeps the real controllers",
+     "motion.Motion.test_real_controllers_do_not_press_the_buttons_of_the_local_shell", "XrApp.cpp",
+     "                shellControllers_[hand].active = false;\n                shellControllers_[hand].triggerValue = 0.0f;\n",
+     ""),
+    ("waits for the start without limit", "motion.Motion.test_path_that_does_not_start_in_90_s", "LabRun.cpp",
+     "bootNowNs >= pathStartLimitNs_", "false"),
+    ("no picture for 10 s not noticed", "motion.Motion.test_no_picture_while_the_path_moves", "LabRun.cpp",
+     "bootNowNs - lastPictureBootNs_ >= kNoPictureNs", "false"),
+    ("new pictures do not count", "motion.Motion.test_two_drops_before_the_start_and_then_a_good_run", "LabRun.cpp",
+     "    if (PathMoves())\n    {\n        lastPictureBootNs_", "    if (false)\n    {\n        lastPictureBootNs_"),
+    ("end time not checked with a silent stream", "motion.Motion.test_silent_stream_ends_at_the_end_time",
+     "LabRun.cpp", "bootNowNs >= endDeadlineNs_", "false"),
+    ("movement does not stop", "motion.Motion.test_safety_stops", "LabRun.cpp",
+     "RequestEnd(ExitReason::HeadsetMoved);", ""),
+    ("lift before arming: no rule at all", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "        CheckMovementBeforeArmed(movementsBefore, tracked, realHead);\n",
+     ""),
+    ("lift before arming: movements not counted", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "startClock_.Movements() >= kMovementsLimit",
+     "false"),
+    ("lift before arming: distance not checked", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "sinceFirst.IsMoreThan(kFarMetres, kFarDegrees)",
+     "false"),
+    ("25 cm allowed before arming", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "kFarMetres = 0.20",
+     "kFarMetres = 0.25"),
+    ("35 degrees allowed before arming", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "kFarDegrees = 30.0",
+     "kFarDegrees = 35.0"),
+    ("only 18 cm allowed before arming", "motion.Motion.test_small_corrections_before_the_stop_is_armed", "LabRun.cpp",
+     "kFarMetres = 0.20",
+     "kFarMetres = 0.18"),
+    ("only 28 degrees allowed before arming", "motion.Motion.test_small_corrections_before_the_stop_is_armed", "LabRun.cpp",
+     "kFarDegrees = 30.0",
+     "kFarDegrees = 28.0"),
+    ("four movements before arming", "motion.Motion.test_lifted_before_the_stop_is_armed", "LabRun.cpp",
+     "kMovementsLimit = 3",
+     "kMovementsLimit = 4"),
+    ("two movements are too many", "motion.Motion.test_small_corrections_before_the_stop_is_armed", "LabRun.cpp",
+     "kMovementsLimit = 3",
+     "kMovementsLimit = 2"),
+    ("lost tracking counts as movement", "motion.Motion.test_small_corrections_before_the_stop_is_armed", "LabRun.cpp",
+     "        if (steady_)\n        {\n            ++movements_",
+     "        {\n            ++movements_"),
+    ("first pose taken without full tracking", "motion.Motion.test_small_corrections_before_the_stop_is_armed", "LabRun.cpp",
+     "    if (!tracked)\n    {\n        return;\n    }\n    if (!firstHeadKnown_)",
+     "    if (!firstHeadKnown_)"),
+    ("the 10 s keep their own reference pose", "motion.Motion.test_slow_creep_across_a_reconnect", "LabRun.cpp",
+     "        steadyHead_ = realHead; // from now", "        // from now"),
+    ("reference pose taken again at PathStart", "motion.Motion.test_slow_creep_across_a_reconnect", "LabRun.cpp",
+     "        LOGI(\"LAB path starts\");\n",
+     "        startHead_ = realHead;\n"),
+    ("lost tracking does not stop", "motion.Motion.test_safety_stops", "LabRun.cpp",
+     "RequestEnd(ExitReason::TrackingLost);", ""),
+    ("stop shows one more picture", "motion.Motion.test_safety_stops", "XrApp.cpp",
+     "        layerCount = 0;\n        labInterval", "        labInterval"),
+    ("stops without the path too", "motion.Motion.test_no_path_without_a_good_order", "LabRun.cpp",
+     "else if (pathOn_ && tracked && HasMoved", "else if (tracked && HasMoved"),
+]
+
+
+def run(fault):
+    name, test, file, right, wrong = fault
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        sources = folder / "cpp"
+        shutil.copytree(CPP, sources)
+        text = (sources / file).read_text()
+        if text.count(right) != 1:
+            return f"BAD  {name}: the text to change is there {text.count(right)} times"
+        (sources / file).write_text(text.replace(right, wrong))
+        environment = dict(os.environ, SOURCES=str(sources), PYTHONDONTWRITEBYTECODE="1")
+        if test == "parts":
+            build = [str(TESTS / "build-parts.sh"), str(folder / "lab_test")]
+            check = [str(folder / "lab_test")]
+        else:
+            suite, case = test.split(".", 1)
+            variants = {"records": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1"]},
+                        "motion": {"FAKE_HEADSET": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]},
+                        "rates": {"FAKE_NORMAL": [], "FAKE_PLAIN": ["-DOXRSYS_LAB=1"],
+                                  "FAKE_MOTION": ["-DOXRSYS_LAB=1", "-DOXRSYS_LAB_MOTION=1"]}}[suite]
+            environment["FAKE_HEADSET"] = "-"
+            builds = []
+            for variable, options in variants.items():
+                builds.append([str(TESTS / "build-host.sh"), str(folder / variable)] + options)
+                environment[variable] = str(folder / variable / "fake_headset")
+            check = [sys.executable, str(TESTS / f"test_{suite}.py")] + case.split()
+        for build in builds if test != "parts" else [build]:
+            built = subprocess.run(build, env=environment, capture_output=True, text=True)
+            if built.returncode != 0:
+                return f"BAD  {name}: does not compile\n{built.stderr[-2000:]}"
+        done = subprocess.run(check, env=environment, capture_output=True, text=True)
+        return f"{'BAD  not found: ' if done.returncode == 0 else 'ok   found: '}{name}"
+
+
+def main():
+    wanted = sys.argv[1] if len(sys.argv) > 1 else ""
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(run, [f for f in FAULTS if wanted in f[0]]))
+    print("\n".join(results))
+    return 1 if any(r.startswith("BAD") for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,6 +14,22 @@ set(OXRSYS_ANDROID_STABLE_RELEASE OFF CACHE BOOL
     "Build the Android client release variant with Quest-stable native flags")
 set(OXRSYS_ANDROID_BUILD_PROFILE "Custom" CACHE STRING
     "Android client build profile label logged at startup")
+option(OXRSYS_LAB "Lab build for measuring, with its own application id" OFF)
+option(OXRSYS_LAB_MOTION "Lab build that can replace the headset's poses by a path" OFF)
+set(OXRSYS_ANDROID_APP_ID "" CACHE STRING
+    "Application id of the package that this library goes into")
+if(OXRSYS_LAB_MOTION AND NOT OXRSYS_LAB)
+    message(FATAL_ERROR "OXRSYS_LAB_MOTION needs OXRSYS_LAB: the normal app must not contain the path")
+endif()
+if(OXRSYS_LAB)
+    if(NOT OXRSYS_ANDROID_APP_ID MATCHES "^net\\.demonixis\\.oxrsys\\.android\\.lab[a-z0-9]+$")
+        message(FATAL_ERROR "OXRSYS_LAB needs a lab application id, not '${OXRSYS_ANDROID_APP_ID}'")
+    endif()
+    if(NOT OXRSYS_ANDROID_BUILD_PROFILE STREQUAL "OptimizedRelease")
+        message(FATAL_ERROR "OXRSYS_LAB needs the build type optimizedRelease: "
+                            "'${OXRSYS_ANDROID_BUILD_PROFILE}' does not optimise the code that is measured")
+    endif()
+endif()
 if(NOT "${OXRSYS_BUILD}" MATCHES "^[0-9]+$")
     message(FATAL_ERROR "OXRSYS_BUILD must be an integer")
 endif()
@@ -108,3 +124,25 @@ target_compile_definitions(oxrsys_android PRIVATE
     OXRSYS_ANDROID_STABLE_RELEASE=$<IF:$<BOOL:${OXRSYS_ANDROID_STABLE_RELEASE}>,1,0>
     OXRSYS_ANDROID_BUILD_PROFILE_LABEL="${OXRSYS_ANDROID_BUILD_PROFILE_LABEL}"
 )
+
+# ─── Lab build: time stamps and records for measuring ───────────────────────
+if(OXRSYS_LAB)
+    set(OXRSYS_LAB_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/lab")
+    add_custom_target(oxrsys_lab_commit
+        COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUTPUT=${OXRSYS_LAB_GENERATED_DIR}/LabCommit.h -P ${CMAKE_CURRENT_SOURCE_DIR}/LabCommit.cmake
+        BYPRODUCTS ${OXRSYS_LAB_GENERATED_DIR}/LabCommit.h
+    )
+    add_dependencies(oxrsys_android oxrsys_lab_commit)
+    target_sources(oxrsys_android PRIVATE LabOrder.cpp LabRecorder.cpp LabRun.cpp)
+    target_include_directories(oxrsys_android PRIVATE ${OXRSYS_LAB_GENERATED_DIR})
+    target_compile_definitions(oxrsys_android PRIVATE
+        OXRSYS_LAB=1
+        OXRSYS_ANDROID_APP_ID="${OXRSYS_ANDROID_APP_ID}"
+        XR_USE_TIMESPEC
+    )
+    if(OXRSYS_LAB_MOTION)
+        target_sources(oxrsys_android PRIVATE LabMotion.cpp)
+        target_compile_definitions(oxrsys_android PRIVATE OXRSYS_LAB_MOTION=1)
+    endif()
+endif()
