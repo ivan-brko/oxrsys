@@ -53,10 +53,11 @@
 // explained move is shifted by whole periods to the grid's own move (see AlignExplained: when that leaves at most half
 // a period + leadChange explained, or, v3f, when the grid's move matches the explained move to within alignMatch), and
 // no_lock and slide judge the smaller of the grid's plain and adjusted moves (the explained move runs a few frames ahead
-// of the lock). A change
-// of the lead by more than leadChange also starts a hold like the start-up hold (the budget stays checked in it, and its
-// end renews neither the anchor nor the no_lock reference), at most once per leadHoldGap. Reports without a lead
-// (version 1) explain nothing: the guard is the one above.
+// of the lock). A change of the lead by more than leadChange also starts a hold like the start-up hold (the budget
+// stays checked in it, and its end renews neither the anchor nor the no_lock reference), at most once per leadHoldGap.
+// In it one whole period is no move (v3f): the lock may go round by a period that the clamped leads cannot explain, so
+// the hold's phase rule leaves it out, and a hold that ends locked moves the no_lock reference by it (at most one).
+// Reports without a lead (version 1) explain nothing: the guard is the one above.
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.

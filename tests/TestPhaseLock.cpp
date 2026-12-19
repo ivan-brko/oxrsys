@@ -1962,3 +1962,51 @@ TEST_CASE("Phase lock aligns the leads to a grid that went the other way round",
         CHECK(std::fabs(o.explainedMs * 1e6 - static_cast<double>(gridMoveNs)) < 1.5e6);
     }
 }
+
+// v3f: runs 5308 and 1b14 of 18-19 December at 120 Hz: about every minute the headset woke 2-3 ms earlier for a few
+// seconds, and the lock went the other way round, a period later each time (the leads, aligned, explain that). The
+// explained move is clamped to a period around the anchor, so after one such event it is at the clamp, and at the next
+// the grid's period is no longer explained: the adjusted offset was a period from the no_lock reference when the lead
+// hold ended, and no_lock gave up. The end of a lead hold that is locked now moves the reference by that period (at
+// most one), and the hold's phase rule allows it too; the budget's anchor stays. Two such events, 30 s apart.
+TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        const auto ramp = [](double s, double from, double length) { return std::clamp((s - from) / length, 0.0, 1.0); };
+        const double p = static_cast<double>(periodNs);
+        // An event at 30 and 60 s: the wake 0.3 of a period earlier at once (the lock goes 0.7 later, the other way
+        // round, within 1 s), then back to where it was within 3 s (the lock follows, 0.3 later).
+        const auto phase = [=](double s) {
+            double moved = 0.0;
+            for (double at : {30.0, 60.0})
+            {
+                moved += 0.7 * p * ramp(s, at, 1.0) + 0.3 * p * ramp(s, at + 1.5, 3.0);
+            }
+            return 5'000'000 + static_cast<int64_t>(moved);
+        };
+        const auto lead = [=](double s) {
+            double earlier = 0.0;
+            for (double at : {30.0, 60.0})
+            {
+                earlier += s >= at ? 0.3 * p * (1.0 - ramp(s, at + 1.5, 3.0)) : 0.0;
+            }
+            return 18'400'000 + static_cast<int64_t>(earlier);
+        };
+        Controller controller;
+        double explainedAt59 = 0.0;
+        const StreamOutcome o = RunStream(controller, periodNs, 90.0, phase, lead, [&](double s, const Controller& c) {
+            if (s < 59.0)
+            {
+                explainedAt59 = static_cast<double>(c.ExplainedNs());
+            }
+        });
+        INFO("period " << periodNs << ": explained " << explainedAt59 / 1e6 << " ms before the second event, "
+                       << o.explainedMs << " ms at the end, gave up " << o.giveUps << " ("
+                       << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds << " s");
+        // After the first event the leads explain the period the grid went: the clamp is reached.
+        CHECK(std::fabs(explainedAt59 - p) < 1e6);
+        CHECK(o.giveUps == 0);
+        CHECK(o.lastState == State::Locked);
+    }
+}

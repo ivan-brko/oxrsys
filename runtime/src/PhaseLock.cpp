@@ -256,8 +256,15 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
         // The headset's wake moved further than any start-up ramp: or the reports move with the grid (a stamp near the
         // target that looks locked while it slides). Reaching the target needs no move of this phase at all. What the
         // wake lead explains does not count.
-        if (std::llabs(holdPhaseNs_ - holdFirstPhaseNs_ - (explainedNs_ - holdFirstExplainedNs_)) >
-            settings_.holdAllowanceNs)
+        int64_t movedNs = holdPhaseNs_ - holdFirstPhaseNs_ - (explainedNs_ - holdFirstExplainedNs_);
+        if (holdKind_ == HoldKind::Lead)
+        {
+            // v3f: in a hold for a lead change, one whole period of it is no move (see the end of the hold below).
+            movedNs -= std::clamp<int64_t>(std::llround(static_cast<double>(movedNs) / static_cast<double>(periodNs)),
+                                           -1, 1) *
+                       periodNs;
+        }
+        if (std::llabs(movedNs) > settings_.holdAllowanceNs)
         {
             GiveUp(GiveUpReason::NoLock, frameNs);
             return true;
@@ -280,6 +287,19 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
             unlockedSinceRawNs_ = offsetNs_;
             noLockLockedNs_ = 0;
+        }
+        else if (unlockedSinceValid_ && locked_)
+        {
+            // v3f: a lead hold renews no reference, but the lock may have gone round by a whole period in it that the
+            // leads do not explain: the explained move is clamped to a period around the anchor, and after one event
+            // that the lock followed the other way round it is there (runs 5308 and 1b14 of 18-19 December: the
+            // headset woke 2-3 ms earlier for a few seconds about every minute, and the grid went a period later each
+            // time). The no_lock reference then moves by that period, at most one per lead hold (at most one per
+            // leadHoldGap), and only when the hold ends locked; what is left over is judged as before, and so is the
+            // hold's phase rule (above). The budget's anchor does not move, so the bound is unchanged.
+            const int64_t periods = std::llround(static_cast<double>(offsetNs_ - explainedNs_ - unlockedSinceOffsetNs_) /
+                                                 static_cast<double>(periodNs));
+            unlockedSinceOffsetNs_ += std::clamp<int64_t>(periods, -1, 1) * periodNs;
         }
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
