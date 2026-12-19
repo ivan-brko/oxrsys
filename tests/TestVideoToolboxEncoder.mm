@@ -15,6 +15,7 @@
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -959,6 +960,380 @@ TEST_CASE("Packed alpha appends each eye's alpha below the eyes",
 
     CHECK(leftAlpha < 16);
     CHECK(rightAlpha > 239);
+
+    [queue release];
+    [device release];
+}
+
+namespace
+{
+
+double TestSrgbToLinear(double v)
+{
+    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+double TestLinearToSrgb(double v)
+{
+    v = std::clamp(v, 0.0, 1.0);
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
+}
+
+// An eye of straight colour (r, g, b codes) whose alpha ramps across x (4 codes per column) in rows
+// 0-39 and is 255 in rows 40-63, placed at x = 16 of a wider image, as an application with both eyes
+// in one swapchain submits it.
+constexpr uint32_t kOpaqueFromRow = 40;
+
+FrameImageSource MakeStraightEdgeSource(id<MTLDevice> device, MTLPixelFormat format, uint8_t r, uint8_t g, uint8_t b)
+{
+    const uint32_t width = 96, height = 64, eyeX = 16;
+    // Little-endian words: 0xAARRGGBB is B,G,R,A in memory, which RGBA formats read with red and blue swapped.
+    const bool rgbaOrder = format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatRGBA8Unorm_sRGB;
+    if (rgbaOrder)
+        std::swap(r, b);
+    std::vector<uint32_t> pixels(width * height, 0xffff00ffu);
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t x = 0; x < 64; ++x)
+        {
+            const uint32_t alpha = y < kOpaqueFromRow ? x * 4 : 255;
+            pixels[y * width + eyeX + x] = (alpha << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | b;
+        }
+    }
+    MTLTextureDescriptor* descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+    REQUIRE(texture != nil);
+    [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.data()
+               bytesPerRow:width * sizeof(uint32_t)];
+    FrameImageSource source = {};
+    source.image = AdoptTexture(texture);
+    source.sourceX = eyeX;
+    source.sourceWidth = 64;
+    source.sourceHeight = height;
+    source.imageWidth = width;
+    source.imageHeight = height;
+    return source;
+}
+
+struct DecodedFrame
+{
+    std::vector<uint8_t> bgra;
+    size_t bytesPerRow = 0;
+    size_t height = 0;
+    uint8_t At(size_t x, size_t y, int channel) const { return bgra[y * bytesPerRow + x * 4 + channel]; }
+};
+
+DecodedFrame EncodeAndDecode(VideoEncoder& encoder, FrameSource frame)
+{
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> nals;
+    encoder.ForceKeyframe();
+    REQUIRE(encoder.EncodeStereo(
+        std::move(frame), 1'000'000,
+        [&](const uint8_t* data, size_t size, bool, int64_t) {
+            std::lock_guard<std::mutex> lock(mutex);
+            nals.emplace_back(data, data + size);
+        },
+        [](const VideoEncoder::FrameMetrics&) {}));
+    encoder.FlushPendingFrames();
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+    std::lock_guard<std::mutex> lock(mutex);
+    CVPixelBufferRef decoded = DecodeH264Keyframe(nals);
+    REQUIRE(decoded != nullptr);
+    CVPixelBufferLockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    DecodedFrame out;
+    out.bytesPerRow = CVPixelBufferGetBytesPerRow(decoded);
+    out.height = CVPixelBufferGetHeight(decoded);
+    const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(decoded));
+    out.bgra.assign(base, base + out.bytesPerRow * out.height);
+    CVPixelBufferUnlockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(decoded);
+    return out;
+}
+
+// Encodes the frames one after another on one encoder, each as a keyframe, and decodes the last one.
+DecodedFrame EncodeFramesAndDecodeLast(VideoEncoder& encoder, std::vector<FrameSource> frames, uint32_t& dropped)
+{
+    std::mutex mutex;
+    std::vector<std::vector<std::vector<uint8_t>>> perFrame;
+    dropped = 0;
+    for (FrameSource& frame : frames)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            perFrame.emplace_back();
+        }
+        encoder.ForceKeyframe();
+        REQUIRE(encoder.EncodeStereo(
+            std::move(frame), 1'000'000,
+            [&](const uint8_t* data, size_t size, bool, int64_t) {
+                std::lock_guard<std::mutex> lock(mutex);
+                perFrame.back().emplace_back(data, data + size);
+            },
+            [&](const VideoEncoder::FrameMetrics& metrics) {
+                if (metrics.frameDropped)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++dropped;
+                }
+            }));
+        encoder.FlushPendingFrames();
+    }
+    dropped += encoder.GetDroppedFrameCount();
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+    std::lock_guard<std::mutex> lock(mutex);
+    REQUIRE(!perFrame.back().empty());
+    std::vector<std::vector<uint8_t>> nals;
+    const bool hasParameterSets = std::any_of(perFrame.back().begin(), perFrame.back().end(), [](const auto& nal) {
+        return (nal[4] & 0x1f) == 7;
+    });
+    if (!hasParameterSets)
+    {
+        for (const auto& nal : perFrame.front())
+        {
+            if ((nal[4] & 0x1f) == 7 || (nal[4] & 0x1f) == 8)
+                nals.push_back(nal);
+        }
+    }
+    nals.insert(nals.end(), perFrame.back().begin(), perFrame.back().end());
+    CVPixelBufferRef decoded = DecodeH264Keyframe(nals);
+    REQUIRE(decoded != nullptr);
+    CVPixelBufferLockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    DecodedFrame out;
+    out.bytesPerRow = CVPixelBufferGetBytesPerRow(decoded);
+    out.height = CVPixelBufferGetHeight(decoded);
+    const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(decoded));
+    out.bgra.assign(base, base + out.bytesPerRow * out.height);
+    CVPixelBufferUnlockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(decoded);
+    return out;
+}
+
+// The foveation kernel's compress_axis with no centre shift: the source position (0-1) an output
+// position (0-1) of a foveated eye samples.
+double TestFoveatedSource(double u, double centerSize, double edgeRatio)
+{
+    const double c0 = (1.0 - centerSize) * 0.5;
+    const double c1 = (edgeRatio - 1.0) * c0 / edgeRatio;
+    const double c2 = (edgeRatio - 1.0) * centerSize + 1.0;
+    const double loBound = c0 / c2;
+    const double hiBound = 1.0 - c0 / c2;
+    const double center = u * c2 / edgeRatio + c1;
+    if (u < loBound)
+    {
+        const double g = u / loBound;
+        return g * center + (1.0 - g) * u * c2;
+    }
+    if (u > hiBound)
+    {
+        const double g = (1.0 - u) / (1.0 - hiBound);
+        return g * center + (1.0 - g) * ((u - 1.0) * c2 + 1.0);
+    }
+    return center;
+}
+
+void SetTestFoveation(VideoEncoder& encoder)
+{
+    VideoEncoder::FoveationSettings settings = {};
+    settings.enabled = true;
+    settings.targetEyeWidth = 64;
+    settings.targetEyeHeight = 64;
+    settings.eyeWidthRatio = 1.0f;
+    settings.eyeHeightRatio = 1.0f;
+    settings.centerSizeX = 0.5f;
+    settings.centerSizeY = 0.5f;
+    settings.edgeRatioX = 2.0f;
+    settings.edgeRatioY = 2.0f;
+    encoder.SetFoveationSettings(settings);
+}
+
+} // namespace
+
+TEST_CASE("Packed alpha premultiplies the straight colour of an unpremultiplied layer",
+          "[video][encoder][videotoolbox][passthrough]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+    const bool packedAlpha = GENERATE(true, false);
+    const bool foveated = GENERATE(false, true);
+    const bool unpremultiplied = GENERATE(true, false);
+    const MTLPixelFormat format = GENERATE(MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB,
+                                           MTLPixelFormatRGBA8Unorm);
+    CAPTURE(packedAlpha, foveated, unpremultiplied, static_cast<int>(format));
+    VideoEncoder encoder;
+    if (foveated)
+    {
+        SetTestFoveation(encoder);
+    }
+    encoder.SetPackedAlpha(packedAlpha);
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+
+    // Straight orange (255, 128, 32) with alpha 0 -> 252 across each eye, opaque below row 40.
+    const uint8_t code[3] = {255, 128, 32};
+    FrameSource frame = {};
+    frame.left = MakeStraightEdgeSource(device, format, code[0], code[1], code[2]);
+    frame.right = MakeStraightEdgeSource(device, format, code[0], code[1], code[2]);
+    frame.SetStreamedAlpha(true, unpremultiplied);
+    const DecodedFrame decoded = EncodeAndDecode(encoder, std::move(frame));
+
+    // The source column (in texels of the 64-wide eye) that encoded eye position u (0-1) shows.
+    const auto sourceColumn = [&](double u) {
+        return (foveated ? TestFoveatedSource(u, 0.5, 2.0) : u) * 64.0 - 0.5;
+    };
+    // Foveation compresses the edges, so only the centre columns are compared there.
+    const std::vector<size_t> columns = foveated ? std::vector<size_t>{24, 32, 40} : std::vector<size_t>{8, 24, 40, 56};
+    const bool premultiplied = packedAlpha && unpremultiplied;
+    for (size_t eye = 0; eye < 2; ++eye)
+    {
+        for (size_t x : columns)
+        {
+            // The ramp is 4 codes per source column, sampled bilinearly.
+            const double alpha = 4.0 * sourceColumn((x + 0.5) / 64.0) / 255.0;
+            CAPTURE(eye, x);
+            // Decoded BGRA: channel 2 is red, 1 green, 0 blue.
+            for (int c = 0; c < 3; ++c)
+            {
+                const double straightCode = code[c] / 255.0;
+                const double expect = premultiplied ? TestLinearToSrgb(TestSrgbToLinear(straightCode) * alpha) : straightCode;
+                const int got = decoded.At(eye * 64 + x, 16, 2 - c);
+                CAPTURE(c, expect * 255.0, got);
+                CHECK(std::abs(got - expect * 255.0) <= 10.0);
+            }
+            // Opaque texels keep their colour: premultiplying by 1 changes nothing.
+            for (int c = 0; c < 3; ++c)
+            {
+                const int got = decoded.At(eye * 64 + x, 56, 2 - c);
+                CAPTURE(c, got);
+                CHECK(std::abs(got - static_cast<int>(code[c])) <= 10);
+            }
+            if (packedAlpha)
+            {
+                // Alpha rows: half-size tiles, the upper and lower half of each eye side by side. Eye
+                // row 16 is alpha row 64 + 8 of the upper tile (column x / 2), eye row 56 is alpha row
+                // 64 + 12 of the lower tile (column 32 + x / 2). Alpha column x / 2 averages encoded
+                // columns x and x + 1 (x is even).
+                const double tileAlpha = 4.0 * sourceColumn((x + 1.0) / 64.0);
+                const int gotAlpha = decoded.At(eye * 64 + x / 2, 64 + 8, 1);
+                const int gotOpaqueAlpha = decoded.At(eye * 64 + 32 + x / 2, 64 + 12, 1);
+                CAPTURE(tileAlpha, gotAlpha, gotOpaqueAlpha);
+                CHECK(std::abs(gotAlpha - tileAlpha) <= 10.0);
+                CHECK(gotOpaqueAlpha >= 245);
+            }
+        }
+    }
+
+    [queue release];
+    [device release];
+}
+
+TEST_CASE("Premultiplied frames after a frame without premultiplication are encoded, not dropped",
+          "[video][encoder][videotoolbox][passthrough]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+    const MTLPixelFormat format = GENERATE(MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB);
+    CAPTURE(static_cast<int>(format));
+    VideoEncoder encoder;
+    encoder.SetPackedAlpha(true);
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+
+    // The first frame's layer is premultiplied already, so its eyes are cropped by a plain copy and
+    // cached; the layer then switches to straight colour for three frames.
+    const uint8_t code[3] = {255, 128, 32};
+    std::vector<FrameSource> frames(4);
+    for (size_t i = 0; i < frames.size(); ++i)
+    {
+        frames[i].left = MakeStraightEdgeSource(device, format, code[0], code[1], code[2]);
+        frames[i].right = MakeStraightEdgeSource(device, format, code[0], code[1], code[2]);
+        frames[i].SetStreamedAlpha(true, i > 0);
+    }
+    uint32_t dropped = 0;
+    const DecodedFrame decoded = EncodeFramesAndDecodeLast(encoder, std::move(frames), dropped);
+    CHECK(dropped == 0);
+    for (size_t x : {8, 40})
+    {
+        const double alpha = (x * 4) / 255.0;
+        for (int c = 0; c < 3; ++c)
+        {
+            const double expect = TestLinearToSrgb(TestSrgbToLinear(code[c] / 255.0) * alpha);
+            const int got = decoded.At(x, 16, 2 - c);
+            CAPTURE(x, c, expect * 255.0, got);
+            CHECK(std::abs(got - expect * 255.0) <= 10.0);
+        }
+    }
+
+    [queue release];
+    [device release];
+}
+
+TEST_CASE("A quad over an unpremultiplied projection is composited over premultiplied colour",
+          "[video][encoder][videotoolbox][passthrough][overlay]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+    VideoEncoder encoder;
+    encoder.SetPackedAlpha(true);
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+
+    // A 1 m quad 1 m ahead under a 45 degree half-fov covers the middle half of the left eye.
+    const float halfFov = static_cast<float>(M_PI_4);
+    XrPosef eyePose = {};
+    eyePose.orientation.w = 1.0f;
+    XrPosef quadPose = eyePose;
+    quadPose.position.z = -1.0f;
+    const glm::mat4 clip = oxrsys::runtime::OverlayClipFromLayer(
+        eyePose, XrFovf{-halfFov, halfFov, halfFov, -halfFov}, eyePose, quadPose);
+    FrameOverlayLayer quad = {};
+    quad.shape = FrameOverlayLayer::Shape::Quad;
+    quad.image = MakeSource(device, 16, 16, MTLPixelFormatBGRA8Unorm, 0x80ff0000u); // straight red, alpha 128
+    quad.eyeMask = 1u;
+    quad.width = 1.0f;
+    quad.height = 1.0f;
+    quad.sourceAlpha = true;
+    quad.unpremultipliedAlpha = true;
+    std::memcpy(quad.clipFromLayer[0], &clip[0][0], sizeof(quad.clipFromLayer[0]));
+
+    // Straight white at alpha 64 behind it.
+    FrameSource frame = {};
+    frame.left = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, 0x40ffffffu);
+    frame.right = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, 0x40ffffffu);
+    frame.overlays.push_back(std::move(quad));
+    frame.SetStreamedAlpha(true, true);
+    const DecodedFrame decoded = EncodeAndDecode(encoder, std::move(frame));
+
+    // The projection premultiplied first: white at 64 is code 137 (linear 0.25). The quad is blended
+    // over it in the eye's code space: green 0.5 x 137 = 69, red 128 + 69 = 197. Premultiplying after
+    // the quad (the quad twice) would give green 102.
+    const int middleG = decoded.At(32, 32, 1);
+    const int middleR = decoded.At(32, 32, 2);
+    const int cornerG = decoded.At(4, 4, 1);
+    const int rightG = decoded.At(96, 32, 1);
+    CAPTURE(middleG, middleR, cornerG, rightG);
+    CHECK(std::abs(middleG - 69) <= 10);
+    CHECK(std::abs(middleR - 197) <= 10);
+    CHECK(std::abs(cornerG - 137) <= 10);
+    CHECK(std::abs(rightG - 137) <= 10);
+    // The alpha rows carry the composite's alpha: 0.5 + 0.5 x 0.25 = 0.63 under the quad. Alpha row
+    // 3/4 of the upper tile is eye row 24, alpha column 16 eye column 32.
+    const size_t alphaRow = 64 + oxr::protocol::PackedAlphaRows(64) * 3 / 4;
+    const int middleAlpha = decoded.At(16, alphaRow, 1);
+    CAPTURE(middleAlpha);
+    CHECK(std::abs(middleAlpha - 160) <= 12);
 
     [queue release];
     [device release];

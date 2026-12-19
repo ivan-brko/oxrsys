@@ -808,12 +808,11 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
     const bool hasUnderlayLayers = std::any_of(
         frameSource.overlays.begin(), frameSource.overlays.end(),
         [](const FrameOverlayLayer& layer) { return layer.underlay; });
-    const bool sourceAlphaProjectionLayer =
-        hasProjectionLayer &&
-        oxrsys::runtime::IsSourceAlphaProjectionLayerForStreaming(
-            projectionLayerFlags, passthroughEnabled, hasUnderlayLayers);
-    frameSource.alphaBlend = oxrsys::runtime::IsAlphaFrameForStreaming(
-        frameEndInfo->environmentBlendMode, sourceAlphaProjectionLayer);
+    const oxrsys::runtime::StreamedAlpha streamedAlpha = oxrsys::runtime::ResolveStreamedAlpha(
+        frameEndInfo->environmentBlendMode, hasProjectionLayer, projectionLayerFlags,
+        passthroughEnabled, hasUnderlayLayers);
+    const bool sourceAlphaProjectionLayer = streamedAlpha.sourceAlphaProjectionLayer;
+    frameSource.SetStreamedAlpha(streamedAlpha.alphaBlend, streamedAlpha.unpremultipliedAlpha);
 
     if (!environmentAlphaBlend && sourceAlphaProjectionLayer)
     {

@@ -245,6 +245,7 @@ private:
         void* foveationPipeline = nullptr; // id<MTLComputePipelineState>
         void* foveationSampler = nullptr;  // id<MTLSamplerState>
         void* alphaPackPipeline = nullptr; // id<MTLComputePipelineState>
+        void* premultiplyPipeline = nullptr; // id<MTLComputePipelineState>
         // Software sessions only: BGRA -> video-range 4:2:0 before encode.
         void* videoRangeTransfer = nullptr; // VTPixelTransferSessionRef
         void* videoRangePool = nullptr;     // CVPixelBufferPoolRef
@@ -284,6 +285,7 @@ private:
     // the GPU cost of the encoder's command buffer with and without it.
     std::shared_ptr<oxrsys::video::OverlayCompositor> overlayCompositor_;
     std::atomic_bool overlayFailureLogged_{false};
+    std::atomic_bool straightColorLogged_{false};
     void RecordOverlayGpuTime(uint32_t overlaysDrawn, double gpuMs);
     std::mutex overlayStatsMutex_;
     std::vector<double> overlayGpuMsWith_;
