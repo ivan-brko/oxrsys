@@ -36,6 +36,7 @@
 
 // Shared protocol definitions
 #include <Protocol.h>
+#include <SamplePhase.h>
 
 class VideoEncoder;
 class TrackingReceiver;
@@ -397,6 +398,7 @@ public:
     State GetState() const { return state_.load(); }
     uint32_t GetTargetRefreshRateHz() const override { return targetRefreshRateHz_.load(); }
     oxrsys::phase_lock::Controller* GetPhaseLock() override { return phaseLock_.get(); }
+    void NotePoseRead(int64_t displayTime) override;
 
     // Get the connected client info
     std::string GetClientName() const override;
@@ -512,6 +514,11 @@ private:
     void ResetKeyframeRequests();
     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
     void HandleFrameTiming(const oxr::protocol::FrameTiming& timing);
+    // sample_phase: sends a SamplePhase report for each frame's first pose read that NotePoseRead hands over, to a
+    // client that asked for it, with the setting on. Its own thread, so that the application's thread never sends.
+    void SamplePhaseThread();
+    // The client that just connected: whether it asked for sample_phase (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE).
+    void SetSamplePhaseClient(const oxr::protocol::ClientConnect& clientConnect);
     void HandleNackRequest(const oxr::protocol::NackRequest& request);
     void HandleControlPayload(const uint8_t* data, size_t size);
     void UpdatePredictionHorizon();
@@ -570,6 +577,13 @@ private:
     std::atomic_bool clientSupportsMixedRealityAlpha_{false};
     std::atomic_bool clientSupportsSpatialEntity_{false};
     std::atomic_bool clientSupportsControlReplies_{false};
+    // sample_phase: the connected client asked for it; each such connection counts up (its reports start again).
+    std::atomic_bool clientWantsSamplePhase_{false};
+    std::atomic<uint32_t> samplePhaseConnection_{0};
+    std::mutex samplePhaseMutex_;
+    std::condition_variable samplePhaseWake_;
+    oxr::sample_phase::PoseRead samplePhasePending_ = {}; // guarded by samplePhaseMutex_
+    bool samplePhaseHasPending_ = false;                  // guarded by samplePhaseMutex_
     std::atomic<int64_t> lastVideoSentNs_{0};
     int64_t lastStreamIdleSentNs_ = 0; // control thread only
     std::atomic_bool appSubmittedAlphaBlendFrame_{false};
@@ -653,6 +667,7 @@ private:
     std::thread tcpVideoThread_;
     std::thread tcpTrackingThread_;
     std::thread tcpSpatialThread_;
+    std::thread samplePhaseThread_;
     std::atomic<bool> running_{false};
     StreamingFrameQueue frameQueue_;
     std::shared_ptr<PacketDispatchState> packetDispatchState_;

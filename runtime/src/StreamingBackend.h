@@ -35,6 +35,9 @@ public:
     // The phase lock of the frame grid to the headset's refresh (phase_sync), or null if this backend has none. Lives
     // as long as the backend.
     virtual oxrsys::phase_lock::Controller* GetPhaseLock() { return nullptr; }
+    // The application read its pose for displayTime (xrLocateViews, after the input update): sample_phase reports it
+    // to a client that asks. Must not block; a backend without sample_phase ignores it.
+    virtual void NotePoseRead(int64_t displayTime) { (void)displayTime; }
     // labFrame: what the session knows about this frame for the lab records. Null when nothing is
     // recorded.
     virtual void SendFrame(FrameSource frameSource, const float* renderHeadOrientation = nullptr,

@@ -57,6 +57,13 @@ struct ConfigValues
     // the start (0.5-5). The lock then adapts it between 1 and 5 ms by the misses (repeats, skipped wakes).
     // Read when streaming starts.
     float phaseSyncTargetMs = 1.5f;
+    // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
+    // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
+    // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.
+    bool samplePhase = false;
+    // sample_phase_margin_us: how long before the pose read that sample should arrive, for the cable's jitter (0-2000).
+    // Read per frame.
+    int samplePhaseMarginUs = 300;
 
     // Out-of-process native-arm64 hardware encoder helper. When the runtime
     // dylib is loaded by an x86_64/Rosetta host it cannot reach VideoToolbox's
