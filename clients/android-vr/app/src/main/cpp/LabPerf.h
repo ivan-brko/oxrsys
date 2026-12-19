@@ -14,6 +14,10 @@
 //   surface                  the decoder writes into a surface swapchain that the compositor reads at composition
 //                            (LabSurface.h); refused without its extensions
 //   metrics                  XR_META_performance_metrics: the runtime's counters with every stats line
+//   allow3dof                with the path: tracked orientation is enough (Quest after a sleep, 3DOF). Steady,
+//                            TrackingLost and the movement stop then judge the position only while it is tracked
+//                            and the orientation always (10 and 30 degrees stay). Logs "LAB tracking 3DOF|6DOF:
+//                            view_state_flags <n>" whenever it changes
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
 //                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
@@ -42,6 +46,7 @@ struct PerfOptions
     bool surface = false;
     bool metrics = false;
     bool samplePhase = false;
+    bool allow3dof = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }

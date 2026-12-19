@@ -9,6 +9,7 @@
 #include "LabRun.h"
 #include "LabSurface.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -419,6 +420,75 @@ static void TestMoved()
     CHECK(HasMoved(At(0, 0), At(std::nan(""), 0)));
 }
 
+// A headset on its stand with a little noise, as the fake headset has it, plus what `change` adds in refresh n.
+template <typename Change>
+static std::vector<int> Corrections(int count, Change change, int gapAt = 0, Pose* lastFrom = nullptr,
+                                    Pose* lastTo = nullptr)
+{
+    JumpDetector jumps;
+    std::vector<int> found;
+    int64_t displayNs = 0;
+    for (int n = 1; n <= count; ++n)
+    {
+        displayNs += n == gapAt ? 3 * kFrame : kFrame;
+        double x = 0.0005 * std::sin(n * 0.014), yaw = 0.2 * std::sin(n * 0.011);
+        change(n, &x, &yaw);
+        Pose from, to;
+        if (jumps.OnTracked(displayNs, At(x, yaw), &from, &to))
+        {
+            found.push_back(n);
+            if (lastFrom != nullptr) *lastFrom = from, *lastTo = to;
+        }
+    }
+    return found;
+}
+
+static void TestJumpDetector()
+{
+    // 19 Dec, 120 Hz: 3.55 and 4.14 cm in two refreshes, 0.07 and 0.08 degrees. Known in the second still refresh.
+    const auto incident = [](int n, double* x, double* yaw) {
+        *x += n >= 100 ? 0.0355 + (n >= 101 ? 0.0414 : 0) : 0;
+        *yaw += n >= 100 ? 0.065 + (n >= 101 ? 0.081 : 0) : 0;
+    };
+    Pose from, to;
+    CHECK(Corrections(200, incident, 0, &from, &to) == std::vector<int>{103});
+    CHECK(std::fabs(to.p.x - from.p.x - 0.0769) < 0.001);
+    const auto step = [](int at, double metres, double degrees, int frames) {
+        return [=](int n, double* x, double* yaw) {
+            const double part = std::min(1.0, std::max(0.0, double(n - at + 1) / frames));
+            *x += part * metres;
+            *yaw += part * degrees;
+        };
+    };
+    CHECK(Corrections(200, step(100, 0.06, 0, 1)) == std::vector<int>{102});       // one refresh
+    CHECK(Corrections(200, step(100, 0.0201, 1.9, 1)) == std::vector<int>{102});   // just enough
+    CHECK(Corrections(200, step(100, 0.077, 0, 3)).empty());                      // three refreshes
+    CHECK(Corrections(200, step(100, 0.077, 2.1, 2)).empty());                    // turned
+    CHECK(Corrections(200, step(100, 0.039, 0, 2)).empty());                      // 2 cm per refresh is not more
+    CHECK(Corrections(200, step(100, 0.077, 0, 2), 101).empty());                 // a gap within it
+    CHECK(Corrections(200, step(100, 0.077, 0, 2), 103).empty());                 // or just after it
+    CHECK(Corrections(200, step(2, 0.06, 0, 1)).empty());                         // nothing still before
+    CHECK(Corrections(600, [](int n, double* x, double*) { *x += n >= 100 ? 0.06 : 0; *x += n >= 300 ? 0.06 : 0; }) ==
+          (std::vector<int>{102, 302}));
+    // Moving before or after it, or not a number: a person, or nothing known.
+    CHECK(Corrections(200, [](int n, double* x, double*) { *x += n >= 100 ? 0.06 + 0.004 * (n - 100) : 0; }).empty());
+    CHECK(Corrections(200, [](int n, double* x, double*) {
+              *x += n >= 90 ? 0.004 * std::min(n - 90, 10) : 0;
+              *x += n >= 100 ? 0.06 : 0;
+          }).empty());
+    CHECK(Corrections(200, [](int n, double* x, double*) { *x = n >= 100 && n < 103 ? std::nan("") : *x; }).empty());
+    // Picked up: 10 cm and 30 degrees within 300 ms, then held. Never a correction, at any speed of the lift.
+    for (const int frames : {3, 9, 27, 54})
+    {
+        CHECK(Corrections(400, [=](int n, double* x, double* yaw) {
+                  double part = std::min(1.0, std::max(0.0, double(n - 100) / frames));
+                  part = part * part * (3 - 2 * part);
+                  *x += part * 0.10 + part * 0.005 * std::sin(n * 0.066);
+                  *yaw += part * 30;
+              }).empty());
+    }
+}
+
 static void TestStartClock()
 {
     const auto run = [](int64_t warmupS, int64_t pictureAt, int64_t lostAt, int64_t movedAt, bool still = true,
@@ -447,6 +517,42 @@ static void TestStartClock()
     CHECK(run(0, 1, 500, 0, false, 3) == std::pair(1 + steps(10), 1 + steps(10) + steps(120))); // valid is enough
     for (const uint32_t flags : {0, 1, 2, 13, 14}) CHECK(run(0, 1, 500, 0, false, flags) == std::pair(501 + steps(10), 501 + steps(10) + steps(120)));
     CHECK(run(0, 100000, 0, 0) == std::pair<int64_t, int64_t>(0, 0));
+}
+
+// Lab word allow3dof: orientation valid and tracked is enough, and the position counts only while it is tracked.
+static void TestAllow3dof()
+{
+    CHECK(!HasMoved(At(0, 0), At(0.5, 9.9), false) && HasMoved(At(0, 0), At(0, 10.1), false));
+    CHECK(HasMoved(At(0, 0), At(0.06, 0), true) && HasMoved(At(0, 0), At(std::nan(""), std::nan("")), false));
+    const auto start = [](bool allow3dof, uint32_t flags, double wander, double turnAt) {
+        StartClock clock;
+        clock.SetMustLieStill(true);
+        clock.SetAllow3dof(allow3dof);
+        for (int64_t n = 1; n < 3000; ++n)
+        {
+            // In 3DOF the runtime's position wanders off; then from refresh 2000 it is tracked again.
+            const bool tracked = n >= 2000;
+            clock.OnRefresh(n * kFrame, tracked ? 15 : flags, At(tracked ? 0.3 : wander * n, n >= turnAt ? 12 : 0));
+            clock.OnPictureShown();
+        }
+        return clock.PathStartNs() / kFrame;
+    };
+    const int64_t ten = (10000000000 + kFrame - 1) / kFrame;
+    CHECK(start(false, 5, 0, 1e9) == 2000 + ten);         // without the word 3DOF is not steady
+    CHECK(start(true, 5, 0.0001, 1e9) == 1 + ten);        // with it the wandering position does not count
+    CHECK(start(true, 7, 0.0001, 1e9) == 1 + ten);
+    CHECK(start(true, 1, 0, 1e9) == 2000 + ten);          // the orientation is not tracked
+    CHECK(start(true, 5, 0, 500) == 500 + ten);           // a turn counts
+    // 6DOF comes back before the 10 s are over: they start again there, and 3DOF never counts again after it.
+    StartClock clock;
+    clock.SetMustLieStill(true);
+    clock.SetAllow3dof(true);
+    for (int64_t n = 1; n < 3000; ++n)
+    {
+        clock.OnRefresh(n * kFrame, n >= 500 && n != 700 ? 15 : 5, At(n >= 500 ? 0.3 : 0, 0));
+        clock.OnPictureShown();
+    }
+    CHECK(clock.PathStartNs() / kFrame == 701 + ten);
 }
 
 // --- The injector with a path that stands still somewhere else ------------------------------------------------------
@@ -523,6 +629,8 @@ static void TestPerf()
     CHECK(Described("p1boost") == "cpu=boost gpu=boost");
     CHECK(Described("p2") == "fence cache");
     CHECK(Described("p3") == "thread");
+    CHECK(Described("lead=8 allow3dof metrics surface") == "surface metrics allow3dof lead=8");
+    CHECK(Described("allow3dof lead=8 samplephase metrics surface") == "surface metrics samplephase allow3dof lead=8");
     CHECK(Described("p1,p2 p3\n") == "cpu=high gpu=high fence cache thread");
     CHECK(Described("cpu=save gpu=low") == "cpu=save gpu=low");
     CHECK(Described("p1 cpu=boost") == "cpu=boost gpu=high"); // the later word counts
@@ -823,7 +931,9 @@ int main()
     TestFrames();
     TestRecorder();
     TestMoved();
+    TestJumpDetector();
     TestStartClock();
+    TestAllow3dof();
     TestConstantPath();
     TestPerf();
     TestSurface();

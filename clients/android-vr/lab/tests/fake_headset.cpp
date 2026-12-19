@@ -65,8 +65,30 @@ struct Options
     long turn_at = 0;           // the real headset turns
     long turn_by = 12;          // degrees
     long creep = 0;             // the real headset slides by so many micrometres per refresh
+    long creep_at = 0;          // from this refresh on
     long lift_at = 0;           // someone puts the headset on within 2 s (50 cm, 70 degrees) and then sits still
     long shift_at = 0;          // the real headset moves 3 cm and 5 degrees: allowed
+    long jump_at = 0;           // the tracking of the headset on its stand jumps to the side within jump_frames refreshes
+    long jump_by = 77;          // mm, as on 19 Dec: 7.7 cm in two refreshes, 0.15 degrees
+    long jump_frames = 2;
+    long jump_count = 1;        // so many jumps in all,
+    long jump_every = 300;      // so many refreshes apart
+    long pickup_at = 0;         // someone picks the headset up, pickup_mm upwards and pickup_deg turned within
+    long pickup_mm = 100;       // pickup_ms, and then holds it, not quite still
+    long pickup_deg = 30;
+    long pickup_ms = 300;
+    long recenter_at = 0;       // the runtime moves the origin of STAGE: the event comes before this refresh, the poses
+                                // are in the new space from the refresh after it
+    long recenter_pose = 1;     // 0: the event has no valid pose
+    long recenter_mm = 100;     // the new origin in the old space: so far along x and z
+    long recenter_deg = 20;     // and turned about y
+    long three_dof_at = 0;      // the position is not tracked (view state flags 5, as a Quest after a sleep), and the
+    long three_dof_for = 1000000; // position the runtime gives wanders off by 15 cm
+    long orientation_lost_at = 0; // flags 1: not even the orientation is tracked
+    long orientation_lost_for = 1;
+    long flap_at = 0;           // the position is tracked in every other refresh only (flags 7 and 15)
+    long flap_for = 0;
+    long recenter_event = 1;    // 0: the poses change, but the runtime says nothing
     long untracked_at = 0;      // one refresh without position tracking
     long untracked_for = 1;     // or more
     long invalid_at = 0;        // one refresh without a valid position
@@ -1768,6 +1790,14 @@ static XrResult SetApplicationThread(XrSession, XrAndroidThreadTypeKHR type, uin
     return XR_SUCCESS;
 }
 
+static long recenterFrom = 0; // the first refresh in the new space
+static bool recenterSent = false;
+static lab::Pose RecenterOrigin()
+{
+    const double half = (double)options.recenter_deg * M_PI / 360, metres = 0.001 * (double)options.recenter_mm;
+    return {{metres, 0, metres}, {0, std::sin(half), 0, std::cos(half)}};
+}
+
 // On its stand, not quite still, and neither level nor in the middle of the room.
 static void RealHead(lab::Pose* head)
 {
@@ -1782,7 +1812,7 @@ static void RealHead(lab::Pose* head)
     if (options.move2_at != 0 && refresh >= options.move2_at) x += 0.001 * options.move_by;
     if (options.move3_at != 0 && refresh >= options.move3_at) x += 0.001 * options.move_by;
     if (options.turn_at != 0 && refresh >= options.turn_at) yaw += options.turn_by;
-    x += 1e-6 * (double)(options.creep * refresh);
+    x += 1e-6 * (double)(options.creep * std::max(0L, refresh - options.creep_at));
     if (options.lift_at != 0 && refresh >= options.lift_at)
     {
         double part = std::min(1.0, (double)(refresh - options.lift_at) / 180);
@@ -1791,9 +1821,39 @@ static void RealHead(lab::Pose* head)
         yaw += part * (70 + 2 * std::sin(2.3 * t));
     }
     if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
+    for (long k = 0; options.jump_at != 0 && k < options.jump_count; ++k)
+    {
+        const long start = options.jump_at + k * options.jump_every;
+        if (refresh >= start)
+        {
+            const double part = std::min(1.0, (double)(refresh - start + 1) / (double)options.jump_frames);
+            x += part * 0.001 * (double)options.jump_by;
+            yaw += part * 0.15;
+        }
+    }
+    double height = 1.1 + 0.0005 * std::cos(t);
+    if (options.pickup_at != 0 && refresh >= options.pickup_at)
+    {
+        const double refreshes = std::max(1.0, (double)options.pickup_ms * (double)options.hz / 1000);
+        double part = std::min(1.0, (double)(refresh - options.pickup_at) / refreshes);
+        part = part * part * (3 - 2 * part);
+        height += part * 0.001 * (double)options.pickup_mm;
+        yaw += part * (double)options.pickup_deg;
+        x += part * 0.005 * std::sin(6 * t); // held in the hands
+        yaw += part * 2 * std::sin(5 * t);
+    }
     const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
     head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
-    head->p = {x, 1.1 + 0.0005 * std::cos(t), z};
+    head->p = {x, height, z};
+    if (options.three_dof_at != 0 && refresh >= options.three_dof_at &&
+        refresh < options.three_dof_at + options.three_dof_for)
+    {
+        head->p.x += 0.15 * std::min(1.0, (double)(refresh - options.three_dof_at) / 200);
+    }
+    if (recenterFrom != 0 && refresh >= recenterFrom)
+    {
+        *head = lab::Compose(lab::Inverse(RecenterOrigin()), *head);
+    }
 }
 
 static XrPosef ToXr(const lab::Pose& pose)
@@ -2013,6 +2073,21 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
         notice->toLevel = first ? XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT : XR_PERF_SETTINGS_NOTIF_LEVEL_IMPAIRED_EXT;
         return XR_SUCCESS;
     }
+    if (options.recenter_at != 0 && recenterFrom == 0 && refresh + 1 >= options.recenter_at)
+    {
+        recenterFrom = refresh + 2;
+    }
+    if (options.recenter_event && recenterFrom != 0 && !recenterSent)
+    {
+        recenterSent = true;
+        auto* change = (XrEventDataReferenceSpaceChangePending*)event;
+        *change = {XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING};
+        change->referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+        change->changeTime = DisplayTime() + 2 * periodNs;
+        change->poseValid = options.recenter_pose ? XR_TRUE : XR_FALSE;
+        change->poseInPreviousSpace = ToXr(RecenterOrigin());
+        return XR_SUCCESS;
+    }
     if (sessionStates.empty())
     {
         return XR_EVENT_UNAVAILABLE;
@@ -2077,6 +2152,20 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
 
+static bool IsUntracked();
+static bool IsThreeDof()
+{
+    return options.three_dof_at != 0 && refresh >= options.three_dof_at &&
+           refresh < options.three_dof_at + options.three_dof_for;
+}
+static uint32_t ViewStateFlags()
+{
+    if (options.orientation_lost_at != 0 && refresh >= options.orientation_lost_at &&
+        refresh < options.orientation_lost_at + options.orientation_lost_for)
+        return 1;
+    if (refresh >= options.flap_at && refresh < options.flap_at + options.flap_for && refresh % 2 == 1) return 7;
+    return refresh == options.invalid_at || IsThreeDof() ? 5 : IsUntracked() ? 7 : 15;
+}
 static bool IsUntracked()
 {
     return options.untracked_at != 0 && refresh >= options.untracked_at &&
@@ -2098,7 +2187,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
             views[eye].pose = ToXr(lab::Compose(head, {{eye == 0 ? -0.032 : 0.032, 0, 0}, {}}));
             views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
         }
-        state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+        state->viewStateFlags = ViewStateFlags();
         *count = 2;
         return XR_SUCCESS;
     }
@@ -2120,7 +2209,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
         views[eye].pose = realEyes[eye];
         views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
     }
-    state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+    state->viewStateFlags = ViewStateFlags();
     *count = 2;
     return XR_SUCCESS;
 }
@@ -2272,6 +2361,8 @@ int main(int count, char** arguments)
 #define OPTION(name) {#name, &options.name}
         OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
         OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
+        OPTION(jump_at), OPTION(jump_by), OPTION(jump_frames), OPTION(jump_count), OPTION(jump_every), OPTION(pickup_at),
+        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
