@@ -11,6 +11,7 @@
 #include "TimespecConversion.h"
 #include "Space.h"
 #include "InputManager.h"
+#include "LabCommit.h"
 #include "RuntimePlatform.h"
 #include "StreamingServer.h"
 #include "LinkServer.h"
@@ -131,6 +132,7 @@ Session::Session(Instance* instance, void* metalDevice, void* metalCommandQueue)
     {
         sendHapticsDelayUs_ = std::atoi(delay);
     }
+    StartLabRecords();
     monoStartNs_ = MonotonicNowNs();
     lastFrameTime_ = startTime_;
 
@@ -160,6 +162,7 @@ Session::Session(Instance* instance, const GraphicsContext& graphicsContext)
     {
         sendHapticsDelayUs_ = std::atoi(delay);
     }
+    StartLabRecords();
     monoStartNs_ = MonotonicNowNs();
     lastFrameTime_ = startTime_;
 
@@ -190,6 +193,11 @@ Session::~Session()
         // Freeing it here would invalidate callbacks and app-device resources.
         std::terminate();
     }
+    if (labCounts_.frames > 0)
+    {
+        LogLabCounts(); // not already logged by xrEndSession
+    }
+    oxrsys::lab_records::Recorder::Get().Stop();
     instance_->RemoveEventsForSession(reinterpret_cast<XrSession>(handle_));
     instance_->SetSession(nullptr);
     Runtime::Get().RemoveHandle(handle_);
@@ -311,6 +319,8 @@ XrResult Session::EndSession()
         frameBegun_ = false;
         waitedFrameCount_ = 0;
     }
+
+    LogLabCounts();
 
     TransitionState(XR_SESSION_STATE_IDLE);
     TransitionState(XR_SESSION_STATE_EXITING);
@@ -839,6 +849,16 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
     CheckStreamingConnection();
     if (streamingServer_ && streamingServer_->IsClientConnected())
     {
+        lab::MacFrame labFrame;
+        // Also not after a write error, so that the frames that nobody records carry no id.
+        const bool recordFrame = poseHistory_ != nullptr && hasProjectionLayer &&
+                                 oxrsys::lab_records::Recorder::Get().Recording();
+        if (recordFrame)
+        {
+            FillLabFrame(*reinterpret_cast<const XrCompositionLayerProjection*>(
+                             frameEndInfo->layers[projectionLayerIndex]),
+                         frameEndInfo->displayTime, labFrame);
+        }
         auto sendStart = Clock::now();
         if (renderHeadPose.has_value())
         {
@@ -849,11 +869,12 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                 renderHeadPose->position.x, renderHeadPose->position.y,
                 renderHeadPose->position.z};
             streamingServer_->SendFrame(std::move(frameSource), renderHeadOrientation,
-                                        renderHeadPosition);
+                                        renderHeadPosition, recordFrame ? &labFrame : nullptr);
         }
         else
         {
-            streamingServer_->SendFrame(std::move(frameSource));
+            streamingServer_->SendFrame(std::move(frameSource), nullptr, nullptr,
+                                        recordFrame ? &labFrame : nullptr);
         }
         double enqueueMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
             Clock::now() - sendStart).count();
@@ -879,6 +900,84 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
 
     AdvanceSessionStateAfterFrameSubmission();
     return XR_SUCCESS;
+}
+
+void Session::StartLabRecords()
+{
+    auto& recorder = oxrsys::lab_records::Recorder::Get();
+    recorder.Start(OXRSYS_LAB_COMMIT);
+    if (recorder.Recording())
+    {
+        poseHistory_ = std::make_unique<oxrsys::lab_records::PoseHistory>();
+    }
+}
+
+void Session::FillLabFrame(const XrCompositionLayerProjection& layer, XrTime displayTime, lab::MacFrame& frame)
+{
+    using namespace oxrsys::lab_records;
+
+    const XrPosef eyes[2] = {layer.views[0].pose, layer.views[1].pose};
+    const DrawnSample drawn =
+        FindDrawnSample(*poseHistory_, eyes, reinterpret_cast<uint64_t>(layer.space), displayTime);
+    frame.match = drawn.match;
+    frame.sample_id = drawn.sample.id;
+    frame.packet_received_ns = drawn.sample.packetReceivedNs;
+    frame.pose_read_ns = drawn.sample.poseReadNs;
+    frame.horizon_ms = drawn.sample.horizonMs;
+
+    // From the submitted layer itself. A space that moves has no fixed place in the room: then as it was located.
+    const auto* space = Runtime::Get().FromHandle<Space>(reinterpret_cast<uint64_t>(layer.space));
+    XrPosef head = {};
+    if (space != nullptr && space->ToWorldPose(HeadCentre(eyes), head))
+    {
+        frame.drawn_head = ToRecord(head);
+    }
+    else if (drawn.hasHead)
+    {
+        frame.drawn_head = ToRecord(drawn.head);
+    }
+
+    LocatedHand hand;
+    if (FindHand(*poseHistory_, displayTime, hand))
+    {
+        frame.hand = ToRecord(hand.pose);
+        frame.hand_sample_id = hand.sampleId;
+    }
+    else
+    {
+        ++labCounts_.handUnknown;
+    }
+    ++labCounts_.frames;
+    labCounts_.locatedAgain += drawn.timesLocated > 1 ? 1 : 0;
+    labCounts_.tieBroken += drawn.match == lab::SampleMatch::TieBroken ? 1 : 0;
+    labCounts_.ambiguous += drawn.match == lab::SampleMatch::Ambiguous ? 1 : 0;
+    labCounts_.unmatched += drawn.match == lab::SampleMatch::Unmatched ? 1 : 0;
+    labCounts_.unknown += drawn.match == lab::SampleMatch::Unknown ? 1 : 0;
+}
+
+void Session::LogLabCounts()
+{
+    const LabCounts counts = std::exchange(labCounts_, {});
+    const uint32_t handsGiven = labHandsGiven_.exchange(0);
+    if (poseHistory_ == nullptr)
+    {
+        return;
+    }
+    spdlog::info("LabRecorder: session end: {} frames submitted to a client, {} without a right hand for their "
+                 "displayTime (the app asked for the hand {} times in all), {} with more than one xrLocateViews, "
+                 "samples: {} tie_broken {} ambiguous {} unmatched {} unknown",
+                 counts.frames, counts.handUnknown, handsGiven, counts.locatedAgain, counts.tieBroken,
+                 counts.ambiguous, counts.unmatched, counts.unknown);
+}
+
+void Session::RecordHand(XrTime displayTime, const XrPosef& pose, uint32_t poseVersion)
+{
+    oxrsys::lab_records::LocatedHand hand;
+    hand.displayTime = displayTime;
+    hand.pose = pose;
+    hand.sampleId = inputManager_->GetLabSamples(poseVersion).rightHandId;
+    poseHistory_->hands.Push(hand);
+    labHandsGiven_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Session::OwnsSwapchain(const Swapchain* swapchain) const
@@ -1121,7 +1220,7 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         }
         XrSpaceLocation location = {};
         location.type = XR_TYPE_SPACE_LOCATION;
-        if (layerSpace->LocateSpace(projectionSpace, frameEndInfo.displayTime, &location) != XR_SUCCESS ||
+        if (layerSpace->LocateSpace(projectionSpace, frameEndInfo.displayTime, &location, false) != XR_SUCCESS ||
             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0 ||
             (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0)
         {
@@ -1245,10 +1344,22 @@ XrResult Session::LocateViews(const XrViewLocateInfo* viewLocateInfo, XrViewStat
     // the game asked for LOCAL/LOCAL_FLOOR/STAGE, and the STAGE floor-calibration
     // offset never reached the rendered image. For a STAGE base with the default
     // zero offset the transform is identity, so STAGE behaviour is unchanged.
+    const uint32_t poseVersion = inputManager_->GetPoseVersion();
     inputManager_->GetEyeViews(views, 2);
     for (uint32_t i = 0; i < 2; ++i)
     {
         views[i].pose = baseSpace->LocateWorldPose(views[i].pose).pose;
+    }
+    if (poseHistory_ != nullptr)
+    {
+        oxrsys::lab_records::LocatedViews located;
+        located.displayTime = viewLocateInfo->displayTime;
+        located.space = reinterpret_cast<uint64_t>(viewLocateInfo->space);
+        located.eyes[0] = views[0].pose;
+        located.eyes[1] = views[1].pose;
+        located.head = inputManager_->GetHeadPose();
+        located.sample = inputManager_->GetLabSamples(poseVersion).head; // last: it checks the poses read above
+        poseHistory_->views.Push(located);
     }
 
     // Keep a synchronized fallback head pose in case EndFrame cannot derive one

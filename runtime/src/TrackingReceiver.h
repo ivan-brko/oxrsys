@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 
+#include "LabRecorder.h"
 #include "RuntimeSockets.h"
 
 #include <Protocol.h>
@@ -37,7 +38,9 @@ public:
     // Get the latest tracking data (thread-safe)
     bool GetLatestPose(oxr::protocol::TrackingPacket& outPacket) const;
     bool GetFreshPose(oxr::protocol::TrackingPacket& outPacket) const;
-    bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket) const;
+    // sample, when given, gets the newest packet's id and times and the horizon used here.
+    bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
+                          oxrsys::lab_records::SampleInfo* sample = nullptr) const;
 
     // Inject a tracking packet from TCP (USB mode) — same effect as receiving via UDP
     void InjectPacket(const uint8_t* data, size_t size);

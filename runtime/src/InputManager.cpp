@@ -9,6 +9,7 @@
 #include <HandOrientationPacking.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cctype>
 #include <cmath>
@@ -340,6 +341,11 @@ InputManager::InputManager()
 {
 }
 
+InputManager::~InputManager()
+{
+    oxrsys::lab_records::Recorder::Get().SetLocalOrigin(std::nullopt, 0); // the origin ends with its session
+}
+
 void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
 {
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
@@ -356,7 +362,36 @@ void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
         streamingControllerProfile_.clear();
         controllerProfile_ = 0;
         touchState_ = 0;
+        StoreLabSamples({});
+        oxrsys::lab_records::Recorder::Get().SetLocalOrigin(std::nullopt, 0); // set again by the next streamed pose
     }
+    else if (localReferenceCaptured_)
+    {
+        RecordLocalOrigin(); // a new receiver without a disconnect keeps the origin
+    }
+}
+
+InputManager::LabSamples InputManager::GetLabSamples(uint32_t poseVersion) const
+{
+    LabSamples samples;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const bool unchanged = (poseVersion & 1) == 0 && labSamples_.Load(0, samples) && GetPoseVersion() == poseVersion;
+    return unchanged ? samples : LabSamples{};
+}
+
+void InputManager::StoreLabSamples(const LabSamples& samples)
+{
+    latestLabSamples_ = samples;
+    labSamples_.Store(0, samples);
+}
+
+void InputManager::RecordLocalOrigin() const
+{
+    // Kept by the recorder also while nothing is recorded: a later Connected event repeats it.
+    oxrsys::lab_records::Recorder::Get().SetLocalOrigin(
+        oxrsys::lab_records::ToRecord(GetReferenceSpacePose(XR_REFERENCE_SPACE_TYPE_LOCAL)),
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void InputManager::SetStreamingClientName(const std::string& clientName)
@@ -388,10 +423,20 @@ void InputManager::UpdateFromStreaming()
 {
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     oxr::protocol::TrackingPacket packet;
-    if (!trackingReceiver_->GetPredictedPose(packet) &&
+    const bool recording = oxrsys::lab_records::Recorder::Get().Recording();
+    LabSamples labSamples;
+    if (!trackingReceiver_->GetPredictedPose(packet, recording ? &labSamples.head : nullptr) &&
         !trackingReceiver_->GetLatestPose(packet))
     {
         return;
+    }
+    // When recording has ended, the poses go on but their samples are not known any more: 0 once, not the last ids.
+    const bool changeSamples =
+        recording || latestLabSamples_.head.id != 0 || latestLabSamples_.rightHandId != 0;
+    if (changeSamples)
+    {
+        poseVersion_.fetch_add(1);
+        std::atomic_thread_fence(std::memory_order_release);
     }
 
     // Apply head pose from headset tracking — store quaternion directly
@@ -417,6 +462,7 @@ void InputManager::UpdateFromStreaming()
                      "(STAGE-relative eye height={:.3f}m)",
                      localReferencePosition_.x, localReferencePosition_.y,
                      localReferencePosition_.z, localReferencePosition_.y);
+        RecordLocalOrigin();
     }
 
     const bool leftControllerActive =
@@ -473,6 +519,14 @@ void InputManager::UpdateFromStreaming()
                                            packet.rightControllerAimRot[0],
                                            packet.rightControllerAimRot[1],
                                            packet.rightControllerAimRot[2]);
+    }
+    if (changeSamples)
+    {
+        // An inactive controller keeps its last pose, so it keeps that pose's sample too.
+        labSamples.rightHandId =
+            rightControllerActive || !recording ? labSamples.head.id : latestLabSamples_.rightHandId;
+        StoreLabSamples(labSamples);
+        poseVersion_.fetch_add(1, std::memory_order_release);
     }
 
     // Apply button/trigger states

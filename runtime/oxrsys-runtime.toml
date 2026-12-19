@@ -117,6 +117,12 @@ encoder_helper_path = ""
 #   usb_ncm = USB network (CDC-NCM) UDP with both USB ADB and Wi-Fi fallback active
 transport = "wifi"
 
+# Keep the runtime off the network: with transport = "usb_adb", only the USB ADB TCP listeners
+# run, on 127.0.0.1. No Wi-Fi fallback, discovery beacon or UDP socket. With another transport,
+# streaming refuses to start instead of falling back to the network. Applies on the next session.
+# Off when this line is missing; on when no settings file can be read at all.
+usb_only = false
+
 # Advertise a direct Wi-Fi peer-to-peer (AWDL) Bonjour service (_oxrsys-p2p._udp)
 # alongside Wi-Fi discovery when transport = "wifi". Relays a compatible headset's
 # direct peer-to-peer link over loopback without routing through the Wi-Fi access point.

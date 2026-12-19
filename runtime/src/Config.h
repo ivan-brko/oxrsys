@@ -54,6 +54,10 @@ struct ConfigValues
     std::string encoderHelperPath; // empty = sibling of the runtime dylib
     bool linkEmulation = false; // Wired Quest Link uses its own USB interface.
     std::string streamingTransport = "wifi"; // "wifi", "usb_adb", "usb_ncm"
+    // usb_only: with transport "usb_adb", stream over the USB ADB listeners on 127.0.0.1 alone, with
+    // no Wi-Fi failover, discovery or UDP socket. Any other transport then refuses to start.
+    // Off by default, but on when no settings file can be read (ReadConfigFile).
+    bool usbOnly = false;
     // wifi_peer_to_peer: with transport "wifi", advertise a Bonjour
     // _oxrsys-p2p._udp service that accepts a direct Wi-Fi peer-to-peer (AWDL) link and relays it
     // to the Wi-Fi server over loopback (see PeerToPeerBridge.h).
@@ -86,6 +90,9 @@ struct ConfigValues
 };
 
 ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults = {});
+// The settings in the file at path. Without a readable file the defaults apply, but with usb_only on: the
+// default transport "wifi" would otherwise open the network although no settings file asked for it.
+ConfigValues ReadConfigFile(const std::string& path, bool fileExists);
 
 // Per-eye render resolution for the configured `render_device`, advertised to the app.
 void RenderBaseEyeResolution(const ConfigValues& values, uint32_t& width, uint32_t& height);

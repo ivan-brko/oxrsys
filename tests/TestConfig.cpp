@@ -5,7 +5,11 @@
 #include "Config.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <unistd.h>
 
 TEST_CASE("Wired Link is opt-in and preserves the OXRSys transport", "[config][link]")
 {
@@ -555,6 +559,57 @@ TEST_CASE("Config parser accepts the 3 streaming transport modes and falls back 
     usbDefaults.streamingTransport = "usb_adb";
     std::istringstream malformedInput("[streaming]\ntransport = \"auto\"\n");
     CHECK(ParseConfigToml(malformedInput, usbDefaults).streamingTransport == "usb_adb");
+}
+
+TEST_CASE("Config parser leaves usb_only off only for a clear false", "[config]")
+{
+    const auto parse = [](const std::string& text) {
+        std::istringstream input("[streaming]\n" + text + "\n");
+        return ParseConfigToml(input).usbOnly;
+    };
+    CHECK_FALSE(ConfigValues{}.usbOnly);
+    CHECK_FALSE(parse("transport = \"usb_adb\""));
+    for (const char* off : {"false", "False", "0", "no", "false # Wi-Fi failover"})
+    {
+        CAPTURE(off);
+        CHECK_FALSE(parse(std::string("usb_only = ") + off));
+    }
+    for (const char* on : {"true", "TRUE", "1", "yes", "true # no network", "\"true\"", "ture", ""})
+    {
+        CAPTURE(on);
+        CHECK(parse(std::string("usb_only = ") + on));
+    }
+}
+
+TEST_CASE("Without a readable settings file usb_only is on", "[config]")
+{
+    std::string folder = (std::filesystem::temp_directory_path() / "oxrsys-config-XXXXXX").string();
+    REQUIRE(mkdtemp(folder.data()) != nullptr);
+    const std::string path = folder + "/oxrsys-runtime.toml";
+
+    ConfigValues values = ReadConfigFile(path, false);
+    CHECK(values.usbOnly);
+    CHECK(values.streamingTransport == "wifi");
+
+    {
+        std::ofstream file(path);
+        file << "[streaming]\ntransport = \"wifi\"\n";
+    }
+    values = ReadConfigFile(path, true);
+    CHECK_FALSE(values.usbOnly); // upstream's Wi-Fi stays available when the file asks for it
+    CHECK(values.streamingTransport == "wifi");
+
+    std::filesystem::permissions(path, std::filesystem::perms::none);
+    if (std::ifstream(path).is_open())
+    {
+        WARN("The file stays readable without permissions (root?); the unreadable case is not checked");
+    }
+    else
+    {
+        CHECK(ReadConfigFile(path, true).usbOnly);
+    }
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    std::filesystem::remove_all(folder);
 }
 
 TEST_CASE("Config parser enables Quest logcat capture from TOML", "[config]")

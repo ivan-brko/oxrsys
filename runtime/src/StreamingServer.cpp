@@ -52,6 +52,9 @@ constexpr int kBestEffortSendFlags = MSG_DONTWAIT;
 constexpr int kBestEffortSendFlags = 0;
 #endif
 
+using oxrsys::lab_records::Recorder;
+using LabStamp = oxrsys::lab_records::Stamp;
+
 constexpr auto kTcpSendDeadline = std::chrono::milliseconds(100);
 constexpr auto kTcpSendRetrySleep = std::chrono::milliseconds(1);
 constexpr int64_t kStreamConfigAckTimeoutNs =
@@ -640,9 +643,18 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     refreshRateHz_ = config.refreshRateHz;
     targetRefreshRateHz_.store(refreshRateHz_);
     const oxrsys::streaming_transport::TransportListenerPolicy listenerPolicy =
-        oxrsys::streaming_transport::ResolveTransportListeners(config.streamingTransport);
+        oxrsys::streaming_transport::ResolveTransportListeners(config.streamingTransport, config.usbOnly);
     wifiEnabled_ = listenerPolicy.wifiEnabled;
     usbAdbEnabled_ = listenerPolicy.usbAdbEnabled;
+    if (!wifiEnabled_ && !usbAdbEnabled_)
+    {
+        const std::string error = "usb_only needs transport = \"usb_adb\", but transport is \"" +
+                                  config.streamingTransport + "\"; streaming did not start";
+        spdlog::error("StreamingServer: {}", error);
+        RuntimeStatus::SetLastError(error);
+        return false;
+    }
+    RuntimeStatus::SetLastError("");
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&
@@ -727,6 +739,94 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
                   streamLayout.encodedHeight,
                   streamLayout.foveatedEncodingActive ? " with foveated encoding" : "");
 
+    // Without Wi-Fi no UDP socket is opened at all; the USB ADB listeners carry every channel.
+    if (wifiEnabled_ && !OpenUdpSockets())
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->videoSocket = videoSocket_;
+        packetDispatchState_->acceptingPackets = true;
+    }
+
+    trackingReceiver_ = std::make_unique<TrackingReceiver>();
+    // USB ADB tracking is injected from its TCP listener and needs no UDP socket.
+    if (wifiEnabled_ && !trackingReceiver_->Start())
+    {
+        spdlog::error("StreamingServer: Failed to start tracking receiver");
+        oxrsys::runtime_socket::Close(broadcastSocket_);
+        oxrsys::runtime_socket::Close(controlSocket_);
+        oxrsys::runtime_socket::Close(videoSocket_);
+        trackingReceiver_.reset();
+        return false;
+    }
+
+    frameQueue_.Start();
+    running_.store(true);
+    state_.store(State::Broadcasting);
+    RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(true);
+
+    if (usbAdbEnabled_ && !StartUsbTcpListeners())
+    {
+        if (!wifiEnabled_)
+        {
+            spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
+            RuntimeStatus::SetWaitingForClient(false);
+            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
+            running_.store(false);
+            frameQueue_.Stop();
+            oxrsys::runtime_socket::Close(broadcastSocket_);
+            oxrsys::runtime_socket::Close(controlSocket_);
+            oxrsys::runtime_socket::Close(videoSocket_);
+            trackingReceiver_->Stop();
+            trackingReceiver_.reset();
+            return false;
+        }
+        spdlog::warn("StreamingServer: USB ADB TCP listeners unavailable; continuing with WiFi");
+        usbAdbEnabled_ = false;
+    }
+
+    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
+    peerToPeerLinkReady_.store(false);
+    wifiDiscoveryHoldUntilNs_.store(0);
+    if (wifiEnabled_ && config.wifiPeerToPeer &&
+        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
+    {
+        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
+        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
+        {
+            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
+        }
+        else
+        {
+            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
+            peerToPeerBridge_.reset();
+        }
+    }
+
+    if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
+    {
+        std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
+        if (!broadcastThread_.joinable() && state_.load() == State::Broadcasting)
+        {
+            broadcastThread_ = std::thread(&StreamingServer::BroadcastThread, this);
+        }
+    }
+    controlThread_ = std::thread(&StreamingServer::ControlThread, this);
+    videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
+    encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
+
+    const std::string ip = wifiEnabled_ ? GetLocalIpAddress() : "127.0.0.1";
+    spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
+                  config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
+                  ip, renderWidth_, renderHeight_, refreshRateHz_);
+    return true;
+}
+
+bool StreamingServer::OpenUdpSockets()
+{
     broadcastSocket_ = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
     if (!oxrsys::runtime_socket::IsValid(broadcastSocket_))
     {
@@ -776,83 +876,6 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     // Video sends are best effort and carry MSG_DONTWAIT; the timeout bounds any send that still
     // blocks in the kernel, so Stop's join of the video send thread cannot wait on one forever.
     oxrsys::runtime_socket::SetSendTimeout(videoSocket_, 0, 100 * 1000);
-    {
-        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
-        packetDispatchState_->videoSocket = videoSocket_;
-        packetDispatchState_->acceptingPackets = true;
-    }
-
-    trackingReceiver_ = std::make_unique<TrackingReceiver>();
-    if (!trackingReceiver_->Start())
-    {
-        spdlog::error("StreamingServer: Failed to start tracking receiver");
-        oxrsys::runtime_socket::Close(broadcastSocket_);
-        oxrsys::runtime_socket::Close(controlSocket_);
-        oxrsys::runtime_socket::Close(videoSocket_);
-        trackingReceiver_.reset();
-        return false;
-    }
-
-    frameQueue_.Start();
-    running_.store(true);
-    state_.store(State::Broadcasting);
-    RuntimeStatus::SetIdle();
-    RuntimeStatus::SetWaitingForClient(true);
-
-    if (usbAdbEnabled_ && !StartUsbTcpListeners())
-    {
-        if (!wifiEnabled_)
-        {
-            spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
-            RuntimeStatus::SetWaitingForClient(false);
-            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
-            running_.store(false);
-            frameQueue_.Stop();
-            oxrsys::runtime_socket::Close(broadcastSocket_);
-            oxrsys::runtime_socket::Close(controlSocket_);
-            oxrsys::runtime_socket::Close(videoSocket_);
-            trackingReceiver_->Stop();
-            trackingReceiver_.reset();
-            return false;
-        }
-        spdlog::warn("StreamingServer: USB ADB TCP listeners unavailable; continuing with WiFi");
-        usbAdbEnabled_ = false;
-    }
-
-    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
-    peerToPeerLinkReady_.store(false);
-    wifiDiscoveryHoldUntilNs_.store(0);
-    if (config.wifiPeerToPeer &&
-        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
-    {
-        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
-        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
-        {
-            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
-        }
-        else
-        {
-            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
-            peerToPeerBridge_.reset();
-        }
-    }
-
-    if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
-    {
-        std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
-        if (!broadcastThread_.joinable() && state_.load() == State::Broadcasting)
-        {
-            broadcastThread_ = std::thread(&StreamingServer::BroadcastThread, this);
-        }
-    }
-    controlThread_ = std::thread(&StreamingServer::ControlThread, this);
-    videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
-    encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
-
-    std::string ip = GetLocalIpAddress();
-    spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
-                  config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
-                  ip, renderWidth_, renderHeight_, refreshRateHz_);
     return true;
 }
 
@@ -1203,6 +1226,12 @@ void StreamingServer::ControlThread()
         const int64_t nowNs = SteadyClockNowNs();
         CheckClientLiveness(nowNs);
         SendStreamIdleIfDue(nowNs);
+        if (!wifiEnabled_)
+        {
+            // TcpControlThread reads USB control records; this thread only keeps time.
+            std::this_thread::sleep_for(std::chrono::microseconds(kControlReceiveTimeoutUs));
+            continue;
+        }
         oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 0, kControlReceiveTimeoutUs);
 
         sockaddr_in clientAddr = {};
@@ -1731,13 +1760,16 @@ void StreamingServer::EncodeThread()
             callbackAccess = GetCallbackAccess();
         }
 
+        const uint64_t labToken = frame.labToken;
         if (!encoder || !encoder->IsInitialized())
         {
+            Recorder::Get().Finish(labToken, lab::FrameOutcome::EncodeFailed);
             ReleaseStreamingFrame(frame);
             continue;
         }
         if (callbackAccess == nullptr)
         {
+            Recorder::Get().Finish(labToken, lab::FrameOutcome::EncodeFailed);
             ReleaseStreamingFrame(frame);
             continue;
         }
@@ -1754,6 +1786,8 @@ void StreamingServer::EncodeThread()
         encodedFrame->alphaBlend = frame.alphaBlend;
         encodedFrame->packedAlpha = encoder->UsesPackedAlpha();
         encodedFrame->hasPose = frame.hasPose;
+        encodedFrame->sampleId = frame.sampleId;
+        encodedFrame->labToken = labToken;
         if (frame.hasPose)
         {
             memcpy(encodedFrame->headPosition, frame.headPosition, sizeof(float) * 3);
@@ -1802,12 +1836,18 @@ void StreamingServer::EncodeThread()
             [callbackAccess, telemetry, queueWaitMs, encoder, config, encodedFrame](
                 const VideoEncoder::FrameMetrics& metrics)
             {
+                const uint64_t labToken = encodedFrame->labToken;
+                if (labToken != 0)
+                {
+                    RecordEncodedFrame(*encodedFrame, metrics);
+                }
                 std::lock_guard<std::mutex> callbackLock(callbackAccess->mutex);
                 StreamingServer* server = callbackAccess->accepting
                     ? callbackAccess->server
                     : nullptr;
                 if (server == nullptr)
                 {
+                    Recorder::Get().Finish(labToken, lab::FrameOutcome::SendDropped);
                     return;
                 }
 
@@ -2003,7 +2043,7 @@ void StreamingServer::EncodeThread()
                     telemetry->lastLogTime = now;
                 }
             },
-            [this]
+            [this, labToken]
             {
                 // A newer frame finished while this one was waited for: encode that one instead.
                 if (!frameQueue_.HasFinishedPendingFrame())
@@ -2011,6 +2051,7 @@ void StreamingServer::EncodeThread()
                     return false;
                 }
                 replacedFrameCount_.fetch_add(1);
+                Recorder::Get().Finish(labToken, lab::FrameOutcome::Replaced);
                 return true;
             });
 
@@ -2018,6 +2059,7 @@ void StreamingServer::EncodeThread()
 
         if (!encoded)
         {
+            Recorder::Get().Finish(labToken, lab::FrameOutcome::EncodeFailed); // unless it has an outcome already
             pendingFrameDepthMax_.store(std::max(
                 pendingFrameDepthMax_.load(), encoder->GetInFlightFrameCount()));
         }
@@ -2181,6 +2223,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
             return;
         }
     }
+    Recorder::Get().AddEvent(lab::EventType::Connected, SteadyClockNowNs());
     ResetClientLiveness();
 
     {
@@ -2544,6 +2587,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
             return;
         }
     }
+    Recorder::Get().AddEvent(lab::EventType::Connected, SteadyClockNowNs());
     ResetClientLiveness();
 
     {
@@ -3731,9 +3775,30 @@ void StreamingServer::SendConnectResult(const oxr::protocol::ClientConnect& clie
                                    reinterpret_cast<const sockaddr*>(wifiAddr), sizeof(*wifiAddr));
 }
 
+void StreamingServer::RecordEncodedFrame(const EncodedVideoFrame& frame, const VideoEncoder::FrameMetrics& metrics)
+{
+    Recorder& recorder = Recorder::Get();
+    recorder.SetStamp(frame.labToken, LabStamp::EncodeStart, metrics.encodeStartNs);
+    recorder.SetStamp(frame.labToken, LabStamp::CopyDone, metrics.copyDoneNs);
+    recorder.SetStamp(frame.labToken, LabStamp::EncodeDone, metrics.encodeDoneNs);
+    size_t bytes = 0;
+    bool keyframe = false;
+    for (const EncodedNalUnit& nal : frame.nals)
+    {
+        bytes += nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader);
+        keyframe = keyframe || nal.isKeyframe;
+    }
+    recorder.SetEncoded(frame.labToken, static_cast<uint32_t>(bytes), keyframe);
+    if (metrics.frameDropped || frame.nals.empty())
+    {
+        recorder.Finish(frame.labToken, lab::FrameOutcome::EncodeFailed);
+    }
+}
+
 void StreamingServer::SendFrame(FrameSource frameSource,
                                 const float* renderHeadOrientation,
-                                const float* renderHeadPosition)
+                                const float* renderHeadPosition,
+                                const lab::MacFrame* labFrame)
 {
     if (!frameSource.IsStereoValid() || state_.load() != State::Connected)
     {
@@ -3779,6 +3844,21 @@ void StreamingServer::SendFrame(FrameSource frameSource,
         }
     }
 
+    if (labFrame != nullptr)
+    {
+        lab::MacFrame record = *labFrame;
+        record.submitted_ns = frame.timestampNs;
+        record.presentation_time_us = frame.timestampNs / 1000;
+        record.frame_index = frame.frameIndex;
+        if (frame.hasPose)
+        {
+            memcpy(record.sent_head.position, frame.headPosition, sizeof(frame.headPosition));
+            memcpy(record.sent_head.orientation, frame.headOrientation, sizeof(frame.headOrientation));
+        }
+        frame.sampleId = record.sample_id;
+        frame.labToken = Recorder::Get().BeginFrame(record);
+    }
+
     if (frameQueue_.PushLatest(std::move(frame)))
     {
         replacedFrameCount_.fetch_add(1);
@@ -3817,12 +3897,13 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
                     HasKeyframeNal(frame) ||
                     std::any_of(std::next(droppable), videoSendQueue_.end(), HasKeyframeNal);
                 referenceChainBroken = referenceChainBroken || !laterKeyframeQueued;
-                videoSendQueue_.erase(droppable);
             }
             else
             {
-                videoSendQueue_.pop_front();
+                droppable = videoSendQueue_.begin();
             }
+            Recorder::Get().Finish(droppable->labToken, lab::FrameOutcome::SendDropped);
+            videoSendQueue_.erase(droppable);
             videoSendDroppedFrames_.fetch_add(1);
             videoSendDroppedFramesTotalForAbr_.fetch_add(1);
         }
@@ -3855,6 +3936,10 @@ void StreamingServer::ForceKeyframeAfterDrop()
 void StreamingServer::ClearVideoSendQueue()
 {
     std::lock_guard<std::mutex> lock(videoSendMutex_);
+    for (const EncodedVideoFrame& frame : videoSendQueue_)
+    {
+        Recorder::Get().Finish(frame.labToken, lab::FrameOutcome::SendDropped);
+    }
     videoSendQueue_.clear();
     videoSendNewerFrameQueued_.store(false);
 }
@@ -3899,6 +3984,7 @@ void StreamingServer::VideoSendThread()
         {
             videoSendDroppedFrames_.fetch_add(1);
             videoSendDroppedFramesTotalForAbr_.fetch_add(1);
+            Recorder::Get().Finish(frame.labToken, lab::FrameOutcome::SendDropped);
             if (!newerKeyframeQueued)
             {
                 ForceKeyframeAfterDrop();
@@ -3959,6 +4045,8 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
             videoPacingConfig_, frameHasKeyframe, targetRefreshRateHz_.load()),
         frameDatagrams);
 
+    int64_t firstWriteNs = 0;
+    bool sent = true;
     for (const EncodedNalUnit& nal : frame.nals)
     {
         if (nal.tcpPayload.size() <= sizeof(oxr::protocol::TcpVideoNalHeader))
@@ -3973,8 +4061,24 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         const size_t nalSize = std::min<size_t>(
             nalHeader->payloadSize,
             nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader));
-        SendNalUnit(packetDispatchState_, frame.frameIndex, nalData, nalSize,
-                    nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec, &pacer);
+        if (frame.labToken != 0 && firstWriteNs == 0)
+        {
+            firstWriteNs = SteadyClockNowNs();
+        }
+        sent = SendNalUnit(packetDispatchState_, frame.frameIndex, nalData, nalSize,
+                           nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec,
+                           &pacer) && sent;
+    }
+    if (frame.labToken != 0)
+    {
+        sent = sent && firstWriteNs != 0;
+        Recorder& recorder = Recorder::Get();
+        recorder.SetStamp(frame.labToken, LabStamp::FirstWrite, firstWriteNs);
+        if (sent)
+        {
+            recorder.SetStamp(frame.labToken, LabStamp::LastWrite, SteadyClockNowNs());
+        }
+        recorder.Finish(frame.labToken, sent ? lab::FrameOutcome::Sent : lab::FrameOutcome::SendFailed);
     }
 
     if (pacer.Flushed())
@@ -4039,6 +4143,9 @@ void StreamingServer::SendRenderPosePacket(const EncodedVideoFrame& frame)
         pose.presentationTimeNs = frame.timestampNs;
         memcpy(pose.position, frame.headPosition, sizeof(float) * 3);
         memcpy(pose.orientation, frame.headOrientation, sizeof(float) * 4);
+        const lab::IdHalves id = lab::SplitId(frame.sampleId);
+        pose.reserved = id.reserved;
+        pose.reserved2 = id.reserved2;
 
         std::lock_guard<std::mutex> sendLock(packetDispatchState_->sendMutex);
         if (!SendTcpRecord(videoSocket, oxr::protocol::TcpRecordType::RenderPose,
@@ -4079,7 +4186,7 @@ void StreamingServer::SendRenderPosePacket(const EncodedVideoFrame& frame)
                                    sizeof(destAddr));
 }
 
-void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
+bool StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
                                   uint32_t frameIndex, const uint8_t* data, size_t size,
                                   bool isKeyframe, bool alphaBlend, bool packedAlpha, int64_t timestampNs,
                                   oxr::protocol::VideoCodec codec,
@@ -4091,12 +4198,12 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
     {
         if (!dispatchState)
         {
-            return;
+            return false;
         }
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
         if (!dispatchState->acceptingPackets)
         {
-            return;
+            return false;
         }
         clientIp = dispatchState->clientIp;
         videoSocket = dispatchState->videoSocket;
@@ -4105,7 +4212,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
 
     if (!oxrsys::runtime_socket::IsValid(videoSocket) || (!videoUsesTcp && clientIp.empty()))
     {
-        return;
+        return false;
     }
 
     if (videoUsesTcp)
@@ -4113,7 +4220,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         if (size > oxr::protocol::TCP_MAX_RECORD_PAYLOAD - sizeof(oxr::protocol::TcpVideoNalHeader))
         {
             spdlog::warn("StreamingServer: USB TCP NAL too large ({} bytes), dropping", size);
-            return;
+            return false;
         }
 
         oxr::protocol::TcpVideoNalHeader nalHeader = {};
@@ -4145,8 +4252,9 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         {
             videoTcpSendFailures_.fetch_add(1);
             MarkTcpVideoSendFailed(dispatchState, videoSocket);
+            return false;
         }
-        return;
+        return true;
     }
 
     sockaddr_in destAddr = {};
@@ -4269,6 +4377,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
         dispatchState->nackCache.CompleteNal(cacheIndex, frameIndex);
     }
+    return true;
 }
 
 bool StreamingServer::SendTcpRecord(SocketHandle socket, oxr::protocol::TcpRecordType type,
