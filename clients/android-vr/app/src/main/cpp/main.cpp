@@ -106,6 +106,7 @@ void android_main(struct android_app* app)
     if (lab::TheRun().IsActive()) // without an accepted order a lab build is the normal app
     {
         lab::TakePerfOptions(app->activity->externalDataPath);
+        lab::TheRun().SetAllow3dof(lab::Perf().allow3dof);
     }
 #endif
 

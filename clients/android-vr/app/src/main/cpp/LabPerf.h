@@ -14,6 +14,10 @@
 //   surface                  the decoder writes into a surface swapchain that the compositor reads at composition
 //                            (LabSurface.h); refused without its extensions
 //   metrics                  XR_META_performance_metrics: the runtime's counters with every stats line
+//   allow3dof                with the path: tracked orientation is enough (Quest after a sleep, 3DOF). Steady,
+//                            TrackingLost and the movement stop then judge the position only while it is tracked
+//                            and the orientation always (10 and 30 degrees stay). Logs "LAB tracking 3DOF|6DOF:
+//                            view_state_flags <n>" whenever it changes
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   p1 = cpu=high gpu=high   p1boost = cpu=boost gpu=boost   p2 = fence cache   p3 = thread
 // A word that is not in this list refuses the whole file: then nothing is changed.
@@ -38,6 +42,7 @@ struct PerfOptions
     bool thread = false;
     bool surface = false;
     bool metrics = false;
+    bool allow3dof = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }

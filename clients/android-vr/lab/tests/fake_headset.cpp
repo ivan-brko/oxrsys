@@ -82,6 +82,12 @@ struct Options
     long recenter_pose = 1;     // 0: the event has no valid pose
     long recenter_mm = 100;     // the new origin in the old space: so far along x and z
     long recenter_deg = 20;     // and turned about y
+    long three_dof_at = 0;      // the position is not tracked (view state flags 5, as a Quest after a sleep), and the
+    long three_dof_for = 1000000; // position the runtime gives wanders off by 15 cm
+    long orientation_lost_at = 0; // flags 1: not even the orientation is tracked
+    long orientation_lost_for = 1;
+    long flap_at = 0;           // the position is tracked in every other refresh only (flags 7 and 15)
+    long flap_for = 0;
     long recenter_event = 1;    // 0: the poses change, but the runtime says nothing
     long untracked_at = 0;      // one refresh without position tracking
     long untracked_for = 1;     // or more
@@ -1818,6 +1824,11 @@ static void RealHead(lab::Pose* head)
     const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
     head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
     head->p = {x, height, z};
+    if (options.three_dof_at != 0 && refresh >= options.three_dof_at &&
+        refresh < options.three_dof_at + options.three_dof_for)
+    {
+        head->p.x += 0.15 * std::min(1.0, (double)(refresh - options.three_dof_at) / 200);
+    }
     if (recenterFrom != 0 && refresh >= recenterFrom)
     {
         *head = lab::Compose(lab::Inverse(RecenterOrigin()), *head);
@@ -2120,6 +2131,20 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
 
+static bool IsUntracked();
+static bool IsThreeDof()
+{
+    return options.three_dof_at != 0 && refresh >= options.three_dof_at &&
+           refresh < options.three_dof_at + options.three_dof_for;
+}
+static uint32_t ViewStateFlags()
+{
+    if (options.orientation_lost_at != 0 && refresh >= options.orientation_lost_at &&
+        refresh < options.orientation_lost_at + options.orientation_lost_for)
+        return 1;
+    if (refresh >= options.flap_at && refresh < options.flap_at + options.flap_for && refresh % 2 == 1) return 7;
+    return refresh == options.invalid_at || IsThreeDof() ? 5 : IsUntracked() ? 7 : 15;
+}
 static bool IsUntracked()
 {
     return options.untracked_at != 0 && refresh >= options.untracked_at &&
@@ -2141,7 +2166,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
             views[eye].pose = ToXr(lab::Compose(head, {{eye == 0 ? -0.032 : 0.032, 0, 0}, {}}));
             views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
         }
-        state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+        state->viewStateFlags = ViewStateFlags();
         *count = 2;
         return XR_SUCCESS;
     }
@@ -2163,7 +2188,7 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
         views[eye].pose = realEyes[eye];
         views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
     }
-    state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+    state->viewStateFlags = ViewStateFlags();
     *count = 2;
     return XR_SUCCESS;
 }
@@ -2316,7 +2341,7 @@ int main(int count, char** arguments)
         OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
         OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
         OPTION(jump_at), OPTION(jump_by), OPTION(jump_frames), OPTION(jump_count), OPTION(jump_every), OPTION(pickup_at),
-        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(creep_at),
+        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),

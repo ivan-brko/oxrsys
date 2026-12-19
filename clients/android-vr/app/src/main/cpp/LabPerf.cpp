@@ -71,6 +71,7 @@ bool TakeWord(const std::string& word, PerfOptions* options)
                  : word == "thread" ? &options->thread
                  : word == "surface" ? &options->surface
                  : word == "metrics" ? &options->metrics
+                 : word == "allow3dof" ? &options->allow3dof
                  : word == "p3"     ? &options->thread
                                     : nullptr;
     if (flag == nullptr)
@@ -107,6 +108,7 @@ std::string PerfOptions::Describe() const
     if (thread) add("thread");
     if (surface) add("surface");
     if (metrics) add("metrics");
+    if (allow3dof) add("allow3dof");
     if (latchLeadMs >= 0) add("lead=" + std::to_string(latchLeadMs));
     return text.empty() ? "none" : text;
 }
