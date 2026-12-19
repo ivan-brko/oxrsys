@@ -20,8 +20,8 @@
 // Reports that do not follow the grid (a stuck stamp, a buggy or hostile peer, a pipeline not paced by the Mac's frame
 // start) would otherwise move it without end. So the lock gives up, holds the grid where it is (the plain grid from
 // then on) and logs why, when:
-//   no_lock  it moved more than 3/4 of a period, plus 200 ppm of the time locked since (the clocks' drift), since it
-//            was last locked for 2 s: reaching any phase needs at most half;
+//   no_lock  it moved more than 3/4 of a period since it was last locked for 2 s, less the drift its display period
+//            says, plus 200 ppm of the time locked since (at most 1/8 period): reaching any phase needs at most half;
 //   slide    locked, it still moved more than 3 ms in 2 s or 5 ms in 10 s. Simulated real headsets (150 ppm, a long
 //            decoder tail, 20 % of the reports lost) moved at most 1.7 and 2.9 ms; a stuck stamp near the target 5.5 and 25;
 //   budget   the move since the anchor (the grid was seeded) would exceed one period + 200 ppm of the time since.
@@ -134,7 +134,8 @@ struct Settings
     int64_t keepMarginNs = 250'000;
     // Giving up (see above).
     double noLockPeriods = 0.75;             // moved this many periods since last locked
-    double noLockPpm = 200.0;                // + this much of the time locked since (the drift the budget allows, v3f)
+    double noLockPpm = 200.0;                // + this much of the time locked since (v3f: what DriftNs leaves out),
+    double noLockCap = 0.125;                // at most this many periods (v3f)
     int64_t slideWindowNs = 10'000'000'000;  // locked this long, but moved more than slideLimitNs in that time
     int64_t slideLimitNs = 5'000'000;
     int64_t fastSlideWindowNs = 2'000'000'000; // the same over a shorter time
@@ -325,6 +326,7 @@ private:
     bool AdaptTarget(int64_t nowNs, int64_t periodNs);
     // Returns true when the step must not be made (and the lock gave up).
     bool Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked);
+    int64_t DriftNs(int64_t frameNs, int64_t periodNs) const;
     void GiveUp(GiveUpReason reason, int64_t frameNs);
     void ResetGuard();
     // Start-up hold: follows the reports' median phase, ends the hold when it has been flat (or after holdMax).
@@ -382,6 +384,8 @@ private:
     int64_t unlockedSinceOffsetNs_ = 0; // offset when the lock last held for fastSlideWindowNs
     int64_t unlockedSinceRawNs_ = 0;
     int64_t noLockLockedNs_ = 0;     // time locked since that reference (no_lock allows the drift in it)
+    int64_t noLockRefNs_ = 0;        // when it was taken (the reported drift moves it from then on)
+    double displayPeriodNs_ = 0.0;   // the headset's display period, smoothed
     int64_t lockedSinceNs_ = 0;      // 0: not locked
     int64_t slowCheckNs_ = 0;        // steady slide: start of the current second (0: none)
     int64_t slowCheckOffsetNs_ = 0;  // adjusted offset then

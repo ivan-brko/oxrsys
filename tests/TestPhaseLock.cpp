@@ -1842,10 +1842,10 @@ struct StreamOutcome
     double explainedMs = 0.0;
 };
 
-// probe(t, controller) runs after every frame.
+// probe(t, controller) runs after every frame. The reports carry displayPeriodNs (0: the grid's period).
 template <typename Phase, typename Lead, typename Probe>
 StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds, Phase phaseNs, Lead leadNs,
-                        Probe probe)
+                        Probe probe, int64_t displayPeriodNs = 0)
 {
     StreamOutcome out;
     int64_t t = 1'000'000'000;
@@ -1858,7 +1858,8 @@ StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds
         {
             const auto [frameNs, offsetNs] = frames[frames.size() - 4];
             const int64_t value = phaseNs(now) - offsetNs;
-            Report report{frameNs + 2'000'000, ((value % periodNs) + periodNs) % periodNs, periodNs};
+            Report report{frameNs + 2'000'000, ((value % periodNs) + periodNs) % periodNs,
+                          displayPeriodNs > 0 ? displayPeriodNs : periodNs};
             report.wakeLeadNs = leadNs(now);
             controller.Push(report);
         }
@@ -1893,34 +1894,61 @@ StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds
 // v3f: at 120 Hz the reports of the runs of 18-19 December were noisy enough that the lock rarely held 2 s without a
 // break (17 % of the seconds had a median error within +-1 ms), so the no_lock reference was not renewed, and the clocks'
 // drift (85-130 ppm) alone added up to 3/4 of a period: no_lock after 60-80 s (one give-up was 7 ms in 82 s of drift).
-// Here the phase drifts at 150 ppm and jumps by 1.6 ms every 1.5 s, so the lock never holds 2 s: no_lock allows the
-// drift since its reference (200 ppm, as the budget). A phase that moves at 400 ppm, faster than any clock, still gives up.
+// Here the phase drifts at 150 ppm and jumps by 1.6 ms every 1.5 s, so the lock never holds 2 s, and the reports' display
+// period says the drift (as the headset's does): the reference moves with it. Beyond what the budget allows (200 ppm)
+// the period explains nothing, and a drift it does not show is allowed only up to 1/8 of a period: a phase that moves
+// at 400 ppm gives up, whatever period it reports, and so does one that moves a whole period in four steps on a
+// reference that stayed for minutes (review of 049bd39: the allowance had grown to 3.6 periods in run 5308).
 TEST_CASE("Phase lock follows the drift through a lock that keeps breaking", "[phase-lock]")
 {
+    const auto square = [](double s) { return static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000; };
+    const auto none = [](double, const Controller&) {};
+    const auto noLead = [](double) { return 0; };
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
+        const auto reported = [periodNs](double ppm) {
+            return periodNs + static_cast<int64_t>(std::llround(static_cast<double>(periodNs) * ppm * 1e-6));
+        };
         for (double ppm : {150.0, -150.0})
         {
             Controller controller;
-            const auto phase = [ppm](double s) {
-                const int64_t square = static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000;
-                return 5'000'000 + static_cast<int64_t>(ppm * 1e-6 * s * 1e9) + square;
+            const auto phase = [=](double s) {
+                return 5'000'000 + static_cast<int64_t>(ppm * 1e-6 * s * 1e9) + square(s);
             };
-            const StreamOutcome o = RunStream(controller, periodNs, 300.0, phase, [](double) { return 0; });
+            const StreamOutcome o = RunStream(controller, periodNs, 300.0, phase, noLead, none, reported(ppm));
             INFO("period " << periodNs << " drift " << ppm << ": gave up " << o.giveUps << " ("
                            << GiveUpReasonName(o.lastGiveUp) << ") first at " << o.firstGiveUpSeconds << " s");
             CHECK(o.giveUps == 0);
         }
-        Controller runaway;
-        const auto fast = [](double s) {
-            const int64_t square = static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000;
-            return 5'000'000 + static_cast<int64_t>(400e-6 * s * 1e9) + square;
+        for (double said : {0.0, 400.0})
+        {
+            Controller runaway;
+            const auto fast = [=](double s) {
+                return 5'000'000 + static_cast<int64_t>(400e-6 * s * 1e9) + square(s);
+            };
+            const StreamOutcome o = RunStream(runaway, periodNs, 120.0, fast, noLead, none, reported(said));
+            INFO("period " << periodNs << " at 400 ppm, reporting " << said << " ppm: gave up " << o.giveUps << " ("
+                           << GiveUpReasonName(o.lastGiveUp) << ") first at " << o.firstGiveUpSeconds << " s");
+            CHECK(o.giveUps >= 1);
+            // Said or not, the period explains at most 200 ppm, and the allowance at most 1/8 of a period: no_lock
+            // (or the budget) gives up in 30-40 s, or in 50-70 s when the period says 400 ppm.
+            CHECK(o.firstGiveUpSeconds < (said > 0 ? 90.0 : 60.0));
+        }
+        // 130 ppm, as said, then a quarter of a period later at 200.7, 205.7, 210.7 and 215.7 s (between the 1.5 s
+        // jumps, which would otherwise cancel a step now and then and let the lock hold 2 s: a renewed reference).
+        Controller wander;
+        const double p = static_cast<double>(periodNs);
+        const auto steps = [=](double s) {
+            const double quarters = std::clamp(std::floor((s - 195.7) / 5.0), 0.0, 4.0);
+            return 5'000'000 + static_cast<int64_t>(130e-6 * s * 1e9) + square(s) +
+                   static_cast<int64_t>(quarters * p / 4);
         };
-        const StreamOutcome o = RunStream(runaway, periodNs, 120.0, fast, [](double) { return 0; });
-        INFO("period " << periodNs << " at 400 ppm: gave up " << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp)
-                       << ") first at " << o.firstGiveUpSeconds << " s");
+        const StreamOutcome o = RunStream(wander, periodNs, 240.0, steps, noLead, none, reported(130.0));
+        INFO("period " << periodNs << ", a period in four steps: gave up " << o.giveUps << " ("
+                       << GiveUpReasonName(o.lastGiveUp) << ") first at " << o.firstGiveUpSeconds << " s");
         CHECK(o.giveUps >= 1);
-        CHECK(o.firstGiveUpSeconds < 60.0);
+        CHECK(o.firstGiveUpSeconds > 200.0);
+        CHECK(o.lastGiveUp == GiveUpReason::NoLock);
     }
 }
 
@@ -2010,3 +2038,4 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
         CHECK(o.lastState == State::Locked);
     }
 }
+

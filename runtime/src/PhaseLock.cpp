@@ -287,6 +287,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
             unlockedSinceRawNs_ = offsetNs_;
             noLockLockedNs_ = 0;
+            noLockRefNs_ = frameNs;
         }
         else if (unlockedSinceValid_ && locked_)
         {
@@ -297,8 +298,9 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             // time). The no_lock reference then moves by that period, at most one per lead hold (at most one per
             // leadHoldGap), and only when the hold ends locked; what is left over is judged as before, and so is the
             // hold's phase rule (above). The budget's anchor does not move, so the bound is unchanged.
-            const int64_t periods = std::llround(static_cast<double>(offsetNs_ - explainedNs_ - unlockedSinceOffsetNs_) /
-                                                 static_cast<double>(periodNs));
+            const int64_t periods = std::llround(
+                static_cast<double>(offsetNs_ - explainedNs_ - unlockedSinceOffsetNs_ - DriftNs(frameNs, periodNs)) /
+                static_cast<double>(periodNs));
             unlockedSinceOffsetNs_ += std::clamp<int64_t>(periods, -1, 1) * periodNs;
         }
         lockedSinceNs_ = 0;
@@ -327,6 +329,21 @@ void Controller::GiveUp(GiveUpReason reason, int64_t frameNs)
     raiseBlockedUntilNs_ = 0;
     raiseRetried_ = false;
     state_ = State::GaveUp;
+}
+
+int64_t Controller::DriftNs(int64_t frameNs, int64_t periodNs) const
+{
+    // How far the headset's refresh moved against the Mac's grid since the no_lock reference, by the display period
+    // the headset reports (its own clock; the clocks' rates differ by a few ppm). A longer period wakes it later each
+    // refresh, and the lock moves the grid later with it. At most budgetPpm, so a peer gains nothing over the budget.
+    if (displayPeriodNs_ <= 0.0 || periodNs <= 0 || noLockRefNs_ == 0)
+    {
+        return 0;
+    }
+    const double limit = settings_.budgetPpm * 1e-6;
+    const double rate = std::clamp((displayPeriodNs_ - static_cast<double>(periodNs)) / static_cast<double>(periodNs),
+                                   -limit, limit);
+    return std::llround(rate * static_cast<double>(frameNs - noLockRefNs_));
 }
 
 bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, bool locked)
@@ -397,6 +414,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         unlockedSinceRawNs_ = offsetNs_;
         noLockLockedNs_ = 0;
+        noLockRefNs_ = frameNs;
     }
     // The plain move counts only for alignTransient after a lead change: that is how long the explained move runs ahead.
     const bool transient =
@@ -462,6 +480,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
             unlockedSinceOffsetNs_ = nextAdjustedNs; // an established lock
             unlockedSinceRawNs_ = nextOffsetNs;
             noLockLockedNs_ = 0;
+            noLockRefNs_ = frameNs;
         }
     }
     else
@@ -469,22 +488,26 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
     }
-    // The headset's clock drifts against the Mac's (130 ppm in the runs of 19 December), and the lock follows it. A lock
-    // whose reports are noisy rarely holds for fastSlideWindow without a break, so the reference stays old, and the
-    // drift alone added up to 3/4 of a period in a minute (120 Hz: 6.25 ms in 50-80 s; review of the runs of 18 and 19
-    // December). So the drift that the budget allows (noLockPpm) is allowed here too, of the time the lock was locked
-    // since the reference: a drift followed by a lock that keeps breaking never trips it, and reports that do not follow
-    // the grid rarely look locked (a stamp far from the target never does) and trip it as before. Counting all the time
-    // instead let a stuck stamp near the target move the grid farther at each retry (80.04 ppm over 600 s in "gives up
-    // on reports that do not follow the grid", bound 80; 78.8 this way, 77.1 before).
+    // The headset's clock drifts against the Mac's (130 ppm in the runs of 18-19 December), and the lock follows it. A
+    // lock whose reports are noisy rarely holds for fastSlideWindow without a break, so the reference stays old, and the
+    // drift alone added up to 3/4 of a period in a minute (120 Hz: 6.25 ms in 50-80 s). So the reference moves with the
+    // drift that the headset's display period says (DriftNs), and what that leaves out (the clocks' own rates, a few
+    // ppm, and the pipeline's wander) is allowed: noLockPpm of the time locked since the reference, at most noLockCap
+    // periods. A stamp far from the target never looks locked, so it gets none of that. The allowance is capped (review
+    // of 049bd39, where it was not): one reference stayed from 156 to 328 s in run 5308, the allowance grew to 3.6
+    // periods, and no_lock no longer saw the lock go round by whole periods. 1/8 keeps the limit an eighth of a period
+    // short of a whole one (with 1/4 it would be the whole period, and noise would decide).
     if (locked)
     {
         noLockLockedNs_ += periodNs;
     }
-    const double noLockLimit = settings_.noLockPeriods * static_cast<double>(periodNs) +
-                               settings_.noLockPpm * 1e-6 * static_cast<double>(noLockLockedNs_);
-    if (static_cast<double>(judged(nextAdjustedNs - unlockedSinceOffsetNs_, nextOffsetNs - unlockedSinceRawNs_)) >
-        noLockLimit)
+    const double period = static_cast<double>(periodNs);
+    const double noLockLimit =
+        settings_.noLockPeriods * period +
+        std::min(settings_.noLockPpm * 1e-6 * static_cast<double>(noLockLockedNs_), settings_.noLockCap * period);
+    const int64_t driftNs = DriftNs(frameNs, periodNs);
+    if (static_cast<double>(judged(nextAdjustedNs - unlockedSinceOffsetNs_ - driftNs,
+                                   nextOffsetNs - unlockedSinceRawNs_ - driftNs)) > noLockLimit)
     {
         GiveUp(GiveUpReason::NoLock, frameNs);
         return true;
@@ -591,6 +614,12 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         lastMismatchNs_ = nowNs;
         return;
     }
+    // The display period, smoothed (it jitters by about 0.1 us): what the headset's refresh drifts by (DriftNs).
+    // A new rate (or headset) starts it anew.
+    displayPeriodNs_ = std::fabs(static_cast<double>(report.displayPeriodNs) - displayPeriodNs_) >
+                               settings_.periodTolerance * static_cast<double>(periodNs)
+                           ? static_cast<double>(report.displayPeriodNs)
+                           : displayPeriodNs_ + (static_cast<double>(report.displayPeriodNs) - displayPeriodNs_) / 64.0;
     int64_t offsetNs = 0;
     if (report.presentationTimeNs > nowNs || !OffsetAt(report.presentationTimeNs, &offsetNs))
     {
