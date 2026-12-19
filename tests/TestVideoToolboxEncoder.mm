@@ -984,6 +984,10 @@ double TestLinearToSrgb(double v)
 FrameImageSource MakeStraightEdgeSource(id<MTLDevice> device, MTLPixelFormat format, uint8_t r, uint8_t g, uint8_t b)
 {
     const uint32_t width = 96, height = 64, eyeX = 16;
+    // Little-endian words: 0xAARRGGBB is B,G,R,A in memory, which RGBA formats read with red and blue swapped.
+    const bool rgbaOrder = format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatRGBA8Unorm_sRGB;
+    if (rgbaOrder)
+        std::swap(r, b);
     std::vector<uint32_t> pixels(width * height, 0xffff00ffu);
     for (uint32_t y = 0; y < height; ++y)
     {
