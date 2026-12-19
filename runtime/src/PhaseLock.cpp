@@ -271,6 +271,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
             unlockedSinceValid_ = true;
             unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
             unlockedSinceRawNs_ = offsetNs_;
+            noLockLockedNs_ = 0;
         }
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
@@ -367,6 +368,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         unlockedSinceValid_ = true;
         unlockedSinceOffsetNs_ = offsetNs_ - explainedNs_;
         unlockedSinceRawNs_ = offsetNs_;
+        noLockLockedNs_ = 0;
     }
     // The plain move counts only for alignTransient after a lead change: that is how long the explained move runs ahead.
     const bool transient =
@@ -431,6 +433,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         {
             unlockedSinceOffsetNs_ = nextAdjustedNs; // an established lock
             unlockedSinceRawNs_ = nextOffsetNs;
+            noLockLockedNs_ = 0;
         }
     }
     else
@@ -438,8 +441,22 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
         lockedSinceNs_ = 0;
         slowCheckNs_ = 0;
     }
+    // The headset's clock drifts against the Mac's (130 ppm in the runs of 19 December), and the lock follows it. A lock
+    // whose reports are noisy rarely holds for fastSlideWindow without a break, so the reference stays old, and the
+    // drift alone added up to 3/4 of a period in a minute (120 Hz: 6.25 ms in 50-80 s; review of the runs of 18 and 19
+    // December). So the drift that the budget allows (noLockPpm) is allowed here too, of the time the lock was locked
+    // since the reference: a drift followed by a lock that keeps breaking never trips it, and reports that do not follow
+    // the grid rarely look locked (a stamp far from the target never does) and trip it as before. Counting all the time
+    // instead let a stuck stamp near the target move the grid farther at each retry (80.04 ppm over 600 s in "gives up
+    // on reports that do not follow the grid", bound 80; 78.8 this way, 77.1 before).
+    if (locked)
+    {
+        noLockLockedNs_ += periodNs;
+    }
+    const double noLockLimit = settings_.noLockPeriods * static_cast<double>(periodNs) +
+                               settings_.noLockPpm * 1e-6 * static_cast<double>(noLockLockedNs_);
     if (static_cast<double>(judged(nextAdjustedNs - unlockedSinceOffsetNs_, nextOffsetNs - unlockedSinceRawNs_)) >
-        settings_.noLockPeriods * static_cast<double>(periodNs))
+        noLockLimit)
     {
         GiveUp(GiveUpReason::NoLock, frameNs);
         return true;

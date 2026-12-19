@@ -1825,3 +1825,101 @@ TEST_CASE("Phase lock v3 figures", "[.][phase-lock-v3-report]")
                GiveUpReasonName(stats.lastGiveUp), LockFlips(r, 30'000'000'000));
     }
 }
+
+namespace
+{
+
+// A headset whose phase (where the grid would have to be for decodedBeforeWake = phase) is phaseNs(t), with its wake
+// lead leadNs(t) (0: version 1): each frame's picture is reported 4 frames later, decodedBeforeWake folded into one
+// period as a headset reports it. The grid's moves come back in the reports without any lag or noise of a pipeline, so
+// what the controller does is the stream's doing.
+struct StreamOutcome
+{
+    uint32_t giveUps = 0;
+    GiveUpReason lastGiveUp = GiveUpReason::None;
+    double firstGiveUpSeconds = -1.0;
+    State lastState = State::NoData;
+    double explainedMs = 0.0;
+};
+
+// probe(t, controller) runs after every frame.
+template <typename Phase, typename Lead, typename Probe>
+StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds, Phase phaseNs, Lead leadNs,
+                        Probe probe)
+{
+    StreamOutcome out;
+    int64_t t = 1'000'000'000;
+    std::deque<std::pair<int64_t, int64_t>> frames;
+    const int count = static_cast<int>(seconds * 1e9 / static_cast<double>(periodNs));
+    for (int i = 0; i < count; ++i)
+    {
+        const double now = static_cast<double>(t - 1'000'000'000) / 1e9;
+        if (frames.size() >= 4)
+        {
+            const auto [frameNs, offsetNs] = frames[frames.size() - 4];
+            const int64_t value = phaseNs(now) - offsetNs;
+            Report report{frameNs + 2'000'000, ((value % periodNs) + periodNs) % periodNs, periodNs};
+            report.wakeLeadNs = leadNs(now);
+            controller.Push(report);
+        }
+        frames.push_back({t, controller.OffsetNs()});
+        if (frames.size() > 8)
+        {
+            frames.pop_front();
+        }
+        t += periodNs + controller.OnFrame(t, periodNs);
+        if (controller.GiveUps() > 0 && out.firstGiveUpSeconds < 0)
+        {
+            out.firstGiveUpSeconds = now;
+        }
+        probe(now, controller);
+    }
+    const auto stats = controller.TakeStats();
+    out.giveUps = controller.GiveUps();
+    out.lastGiveUp = stats.lastGiveUp;
+    out.lastState = controller.CurrentState();
+    out.explainedMs = stats.explainedMs;
+    return out;
+}
+
+template <typename Phase, typename Lead>
+StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds, Phase phaseNs, Lead leadNs)
+{
+    return RunStream(controller, periodNs, seconds, phaseNs, leadNs, [](double, const Controller&) {});
+}
+
+} // namespace
+
+// v3f: at 120 Hz the reports of the runs of 18-19 December were noisy enough that the lock rarely held 2 s without a
+// break (17 % of the seconds had a median error within +-1 ms), so the no_lock reference was not renewed, and the clocks'
+// drift (85-130 ppm) alone added up to 3/4 of a period: no_lock after 60-80 s (one give-up was 7 ms in 82 s of drift).
+// Here the phase drifts at 150 ppm and jumps by 1.6 ms every 1.5 s, so the lock never holds 2 s: no_lock allows the
+// drift since its reference (200 ppm, as the budget). A phase that moves at 400 ppm, faster than any clock, still gives up.
+TEST_CASE("Phase lock follows the drift through a lock that keeps breaking", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double ppm : {150.0, -150.0})
+        {
+            Controller controller;
+            const auto phase = [ppm](double s) {
+                const int64_t square = static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000;
+                return 5'000'000 + static_cast<int64_t>(ppm * 1e-6 * s * 1e9) + square;
+            };
+            const StreamOutcome o = RunStream(controller, periodNs, 300.0, phase, [](double) { return 0; });
+            INFO("period " << periodNs << " drift " << ppm << ": gave up " << o.giveUps << " ("
+                           << GiveUpReasonName(o.lastGiveUp) << ") first at " << o.firstGiveUpSeconds << " s");
+            CHECK(o.giveUps == 0);
+        }
+        Controller runaway;
+        const auto fast = [](double s) {
+            const int64_t square = static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000;
+            return 5'000'000 + static_cast<int64_t>(400e-6 * s * 1e9) + square;
+        };
+        const StreamOutcome o = RunStream(runaway, periodNs, 120.0, fast, [](double) { return 0; });
+        INFO("period " << periodNs << " at 400 ppm: gave up " << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp)
+                       << ") first at " << o.firstGiveUpSeconds << " s");
+        CHECK(o.giveUps >= 1);
+        CHECK(o.firstGiveUpSeconds < 60.0);
+    }
+}
