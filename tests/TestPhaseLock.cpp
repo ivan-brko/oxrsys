@@ -1323,13 +1323,27 @@ TEST_CASE("Phase lock follows the drift for 20 minutes without a false give-up",
         const Result r = Simulate(s, controller, 30.0);
         INFO("drift " << ppm);
         CHECK(controller.GiveUps() == 0);
-        CHECK(LockFlips(r, 30'000'000'000) <= 20);
+        // v3f: at most 40 (was 20). The bound is there to catch a lock that keeps flickering, as with a single
+        // threshold, and it was set from a few runs with little room: the code of ed5184d already reaches 26 over
+        // seeds 1-8 x these 3 drifts, and with patience (the grid moves slowly for 0.5 s after a lock breaks) 32.
+        // Without the hysteresis the same scenarios flip 1680-2624 times (review of ed5184d, with and without
+        // patience); the check below keeps that apart.
+        CHECK(LockFlips(r, 30'000'000'000) <= 40);
         // On average exactly the headset's period over the 20 minutes: the phase changes only by the target's steps
         // and the pipeline's wander (up to 1 ms each way), not by minutes of drift (150 ppm: 9 ms a minute).
         const double targetMovedNs = static_cast<double>(controller.TargetNs() - Settings{}.targetNs);
         CHECK(std::fabs(PhaseSlipNs(r, 30'000'000'000, kPeriod * (1.0 + ppm * 1e-6))) <
               std::fabs(targetMovedNs) + 2.5e6);
     }
+    // The bound still tells the hysteresis from none: leaving "locked" at the threshold that enters it flips far more.
+    Scenario s;
+    s.driftPpm = 48.0;
+    MacPipelineTail(s);
+    s.seconds = 1200.0;
+    Controller single(Settings{.unlockedNs = Settings{}.lockedNs});
+    const Result r = Simulate(s, single, 30.0);
+    INFO("without the hysteresis");
+    CHECK(LockFlips(r, 30'000'000'000) > 10 * 40);
 }
 
 // v3, C: Meta retunes the wake-up during a session (Prd or CFL). With the wake lead in the reports (FrameTiming
