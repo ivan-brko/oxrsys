@@ -1536,9 +1536,15 @@ TEST_CASE("Phase lock keeps its bound against lying wake leads", "[phase-lock]")
 // tail, at no cost in repeats, and a noisier pipeline no longer looks like a slide.
 TEST_CASE("Phase lock wobbles less when locked", "[phase-lock]")
 {
+    // v3f: the latency is compared on the mean over 16 seeds, no longer seed by seed (+0.15 ms each). The difference
+    // has a standard deviation of 0.09 ms from seed to seed, so the per-seed check failed now and then without any
+    // change: 2 of 48 seeds at the code of ed5184d, and 3 of 24 at 049bd39 (review of 049bd39 and ed5184d). The mean
+    // of 16 has about 0.02 ms of it, and its bound is tighter than the old one (+0.10 ms).
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
-        for (uint32_t seed = 1; seed <= 3; ++seed)
+        constexpr uint32_t kSeeds = 16;
+        double latencyAddedNs = 0.0;
+        for (uint32_t seed = 1; seed <= kSeeds; ++seed)
         {
             Scenario s;
             s.seed = seed;
@@ -1561,10 +1567,12 @@ TEST_CASE("Phase lock wobbles less when locked", "[phase-lock]")
             INFO("period " << periodNs << " seed " << seed << ": wobble " << wobbleBefore << " -> " << wobbleAfter
                            << " ns, latency " << latency(before) << " -> " << latency(after));
             CHECK(wobbleAfter < 0.8 * wobbleBefore);
-            CHECK(latency(after) < latency(before) + 150'000);
             CHECK(slow.GiveUps() == 0);
             CHECK(LockFlips(after, 30'000'000'000) <= 8);
+            latencyAddedNs += latency(after) - latency(before);
         }
+        INFO("period " << periodNs << ": latency added on average " << latencyAddedNs / kSeeds << " ns");
+        CHECK(latencyAddedNs / kSeeds <= 100'000.0);
     }
 }
 
