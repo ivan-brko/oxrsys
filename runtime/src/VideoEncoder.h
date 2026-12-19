@@ -10,14 +10,17 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "Config.h"
 #include "GraphicsTypes.h"
 #include "BoundedDrain.h"
 #include "EncoderPathPolicy.h"
+#include "EncoderStallWatchdog.h"
 #include "SnapshotWaitPolicy.h"
 #include <Protocol.h>
 
@@ -52,6 +55,9 @@ public:
         int64_t encodeStartNs = 0;
         int64_t copyDoneNs = 0;
         int64_t encodeDoneNs = 0;
+        // Steady clock, set only for a frame dropped because every slot was still in the encoder: the encoder's
+        // backpressure, so the stall watchdog counts it as slow. 0 otherwise.
+        int64_t noSlotDropNs = 0;
     };
 
     struct FoveationSettings
@@ -96,6 +102,21 @@ public:
         }
     };
 
+    // Everything an encoder session was made with, so that a renewal can make the same one.
+    struct SessionSettings
+    {
+        uint32_t width = 0;  // as Initialize's width (both eyes)
+        uint32_t height = 0; // as Initialize's height (eye height, without packed alpha rows)
+        uint32_t fps = 0;
+        uint32_t bitrateMbps = 0; // as now, after any SetBitrate
+        oxr::protocol::VideoCodec codec = oxr::protocol::VideoCodec::H265;
+        FoveationSettings foveation = {};
+        bool tenBit = false; // as asked for (SetTenBitEncoding), not as granted
+        bool packedAlpha = false;
+        bool forceSoftwareForTesting = false;
+        ConfigValues config = {}; // the snapshot Initialize read: preset, realtime, helper, keyframe interval ...
+    };
+
     // Callback for each encoded NAL unit
     using OnNalUnitCallback = std::function<void(const uint8_t* data, size_t size,
                                                   bool isKeyframe, int64_t timestampNs)>;
@@ -111,6 +132,12 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t fps,
                     uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
                     oxr::protocol::VideoCodec codec);
+    // The settings of this encoder's session (after Initialize).
+    SessionSettings GetSessionSettings() const;
+    // Initialize with exactly these settings, config included: the live config is not read, so a renewal after a
+    // config reload makes the same session as before.
+    bool InitializeFrom(const SessionSettings& settings, const GraphicsContext& graphicsContext);
+
     // Stops new submissions and waits only up to timeout for Metal and
     // VideoToolbox callbacks. A timeout keeps all backing resources alive and
     // is safe to retry; true means every callback released its FrameSource.
@@ -179,6 +206,20 @@ public:
         return dropNumber == 1 || (dropNumber != 0 && dropNumber % 450 == 0);
     }
     uint32_t GetInFlightFrameCount() const { return inFlightFrameCount_.load(); }
+
+    // encoder_realtime = "unset" (EncoderStallWatchdog.h): the owner passes every frame this encoder finished.
+    // Returns true once, when the callback time has stayed above twice its early level for 2 s and the
+    // session should be renewed. Always false with RealTime set.
+    bool ObserveStallWatchdog(const FrameMetrics& metrics);
+    // The renewal did not happen: keep watching this session.
+    void RearmStallWatchdog();
+    // The watchdog's early level (0 until measured), and a ceiling for it: a renewal passes the replaced
+    // encoder's, so a renewed encoder whose early span falls into a slow state keeps a usable threshold.
+    double StallWatchdogBaselineMs() const;
+    void CapStallWatchdogBaseline(double ceilingMs);
+    bool RealTimeUnset() const { return realTimeUnset_; }
+    // Unique per VideoEncoder object in this process, never 0.
+    uint64_t Generation() const { return generation_; }
 
 private:
     bool EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
@@ -268,6 +309,19 @@ private:
     bool packedAlpha_ = false;
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
+    bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
+    // InitializeFrom: the config to use instead of the live one. sessionConfig_: the one Initialize used.
+    std::optional<ConfigValues> pinnedConfig_;
+    ConfigValues sessionConfig_ = {};
+    const uint64_t generation_ = NextGeneration();
+    static uint64_t NextGeneration()
+    {
+        static std::atomic<uint64_t> next{0};
+        return ++next;
+    }
+    mutable std::mutex stallWatchdogMutex_;
+    oxrsys::encoder_watchdog::StallWatchdog stallWatchdog_;
+    uint32_t stallWatchdogRetriesLogged_ = 0;
     std::atomic<bool> inProcessTenBitActive_{false};
     std::atomic<bool> helperTenBitActive_{false};
 

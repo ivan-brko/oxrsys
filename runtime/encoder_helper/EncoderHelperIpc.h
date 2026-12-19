@@ -43,11 +43,11 @@ namespace oxrsys::enc_ipc
 
 // Frame magic on the wire, ASCII "OXH1".
 inline constexpr uint32_t kMagic = 0x4F584831u;
-// v2 added the negotiated codec + profile to Init. Both peers reject a frame
+// v2 added the negotiated codec + profile to Init, v3 the Init flags. Both peers reject a frame
 // whose version is not theirs: an out-of-date helper binary next to a newer
 // runtime then fails at handshake (and the runtime falls back to the in-process
 // encoder) instead of misreading a payload.
-inline constexpr uint16_t kProtocolVersion = 2;
+inline constexpr uint16_t kProtocolVersion = 3;
 
 // Bound the read loop before any allocation. One HEVC access unit for a
 // 2272x1264 stereo frame is far below this.
@@ -100,6 +100,10 @@ enum class ProfileCode : uint32_t
     Main10 = 1, // HEVC Main10 (HEVC only; ignored for H.264)
 };
 
+// Init flags (v3). A bit the helper does not know fails the handshake.
+inline constexpr uint32_t kInitFlagRealTimeUnset = 1u << 0; // leave kVTCompressionPropertyKey_RealTime unset
+inline constexpr uint32_t kInitFlagsKnown = kInitFlagRealTimeUnset;
+
 // InitAck status codes — reported so the parent log can say exactly where the
 // helper failed rather than a generic "unavailable".
 enum class InitStatus : uint32_t
@@ -125,6 +129,7 @@ struct InitPayload
     PresetCode preset = PresetCode::Balanced;
     CodecCode codec = CodecCode::H265;    // v2
     ProfileCode profile = ProfileCode::Main; // v2
+    uint32_t flags = 0;                      // v3, kInitFlag*
 };
 
 // -----------------------------------------------------------------------------
@@ -265,6 +270,7 @@ inline std::vector<uint8_t> SerializeInit(const InitPayload& init)
     PutU32(p, (uint32_t)init.preset);
     PutU32(p, (uint32_t)init.codec);
     PutU32(p, (uint32_t)init.profile);
+    PutU32(p, init.flags);
     return p;
 }
 
@@ -280,12 +286,13 @@ inline bool DeserializeInit(const uint8_t* data, size_t size, InitPayload& out)
     const uint32_t preset = r.U32();
     const uint32_t codec = r.U32();
     const uint32_t profile = r.U32();
+    const uint32_t flags = r.U32();
     if (!r.ok())
     {
         return false;
     }
     if (preset > (uint32_t)PresetCode::Quality || codec > (uint32_t)CodecCode::H264 ||
-        profile > (uint32_t)ProfileCode::Main10)
+        profile > (uint32_t)ProfileCode::Main10 || (flags & ~kInitFlagsKnown) != 0)
     {
         return false;
     }
@@ -296,6 +303,7 @@ inline bool DeserializeInit(const uint8_t* data, size_t size, InitPayload& out)
     out.preset = (PresetCode)preset;
     out.codec = (CodecCode)codec;
     out.profile = (ProfileCode)profile;
+    out.flags = flags;
     return true;
 }
 

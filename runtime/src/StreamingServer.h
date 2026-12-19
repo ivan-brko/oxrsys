@@ -463,6 +463,8 @@ private:
     void BroadcastThread();
     void ControlThread();
     void EncodeThread();
+    // encoder_realtime = "unset": replaces the encoder whose stall watchdog tripped (encode thread only).
+    void RenewEncoder(uint64_t requestedGeneration);
     void VideoSendThread();
     void TcpControlThread();
     void TcpVideoThread();
@@ -705,6 +707,15 @@ private:
 
     // Sub-components
     std::shared_ptr<VideoEncoder> encoder_;
+    // An encoder replaced by RenewEncoder whose drain timed out: kept (under encoderMutex_) until it drains.
+    std::shared_ptr<VideoEncoder> retiredEncoder_;
+    // Set by a frame callback whose encoder's stall watchdog tripped; cleared by every
+    // InvalidateCallbackAccess(), which every encoder swap calls.
+    oxrsys::encoder_watchdog::RenewRequest encoderRenewRequest_;
+    std::atomic<uint32_t> encoderRenewals_{0};
+    // Encode thread only: how soon a trip may renew again (EncoderStallWatchdog.h).
+    oxrsys::encoder_watchdog::RenewalBackoff renewalBackoff_;
+    uint32_t renewalDeferralsLogged_ = 0;
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
     // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
     std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;

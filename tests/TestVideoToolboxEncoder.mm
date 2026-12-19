@@ -493,6 +493,46 @@ TEST_CASE("Software VideoToolbox sessions keep the limited-range colour contract
     }
 }
 
+TEST_CASE("A renewed encoder keeps its session's settings, config included", "[video][encoder][videotoolbox]")
+{
+    // A renewal must not pick up a config reloaded since the session was made: InitializeFrom uses the
+    // settings' config, not the live one. Software sessions, so this runs anywhere.
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        REQUIRE(queue != nil);
+        GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+        VideoEncoder first;
+        first.SetForceSoftwareEncoderForTesting(true);
+        REQUIRE(first.Initialize(256, 128, 72, 12, graphics, oxr::protocol::VideoCodec::H265));
+        first.SetBitrate(9);
+        VideoEncoder::SessionSettings settings = first.GetSessionSettings();
+        CHECK(settings.width == 256);
+        CHECK(settings.height == 128);
+        CHECK(settings.fps == 72);
+        CHECK(settings.bitrateMbps == 9);
+        CHECK(settings.forceSoftwareForTesting);
+        CHECK(settings.config.encoderRealtime == Config::Get().GetValues().encoderRealtime);
+
+        // Stands for a config that differs from the live one.
+        settings.config.encoderRealtime = settings.config.encoderRealtime == "unset" ? "true" : "unset";
+        VideoEncoder renewed;
+        REQUIRE(renewed.InitializeFrom(settings, graphics));
+        const VideoEncoder::SessionSettings renewedSettings = renewed.GetSessionSettings();
+        CHECK(renewedSettings.config.encoderRealtime == settings.config.encoderRealtime);
+        CHECK(renewed.RealTimeUnset() == (settings.config.encoderRealtime == "unset"));
+        CHECK(renewedSettings.width == 256);
+        CHECK(renewedSettings.height == 128);
+        CHECK(renewedSettings.fps == 72);
+        CHECK(renewedSettings.bitrateMbps == 9);
+        CHECK(renewed.GetCodec() == oxr::protocol::VideoCodec::H265);
+        CHECK(renewed.Shutdown());
+        CHECK(first.Shutdown());
+    }
+}
+
 TEST_CASE("Software HEVC fallback downgrades Main10 to 8-bit Main and reports ten-bit state",
           "[video][encoder][videotoolbox][tenbit]")
 {

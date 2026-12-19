@@ -1168,7 +1168,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         slots_[i].inUse = false;
     }
 
-    const ConfigValues initialConfig = Config::Get().GetValues();
+    const ConfigValues initialConfig = pinnedConfig_.has_value() ? *pinnedConfig_ : Config::Get().GetValues();
+    sessionConfig_ = initialConfig;
 
     // Which process encodes this codec, and why. Decided from what VideoToolbox
     // will actually grant this process — not from its architecture — so the
@@ -1245,8 +1246,20 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         return false;
     }
 
-    VTSessionSetProperty(compressionSession,
-        kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // encoder_realtime = "unset" leaves RealTime unset: set to true, the hardware encoder slows down from
+    // about 10 to 28 ms per frame about 3 x ExpectedFrameRate frames after the start. Never false: that
+    // stalls when the CPU is busy. Unset, a watchdog renews the session if it slows down anyway.
+    realTimeUnset_ = initialConfig.encoderRealtime == "unset";
+    {
+        std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+        stallWatchdog_ = oxrsys::encoder_watchdog::StallWatchdog();
+        stallWatchdogRetriesLogged_ = 0;
+    }
+    if (!realTimeUnset_)
+    {
+        VTSessionSetProperty(compressionSession,
+            kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    }
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 
@@ -1465,8 +1478,10 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
 
     initialized_ = true;
 
-    spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={})",
-                  VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset);
+    spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={}, "
+                 "realtime={})",
+                  VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset,
+                  realTimeUnset_ ? "unset, stall watchdog on" : "true");
     return true;
     }
 }
@@ -1540,7 +1555,7 @@ void* VideoEncoder::ConvertToVideoRange(void* bgraPixelBuffer)
 
 bool VideoEncoder::TryStartHelper()
 {
-    const ConfigValues config = Config::Get().GetValues();
+    const ConfigValues& config = sessionConfig_;
 
     // Resolve the helper binary: explicit config, then environment override,
     // then a sibling of the runtime dylib.
@@ -1588,6 +1603,7 @@ bool VideoEncoder::TryStartHelper()
     helperConfig.profile = (tenBit_ && codec_ == oxr::protocol::VideoCodec::H265)
                                ? EncoderHelperClient::Profile::Main10
                                : EncoderHelperClient::Profile::Main;
+    helperConfig.realTimeUnset = realTimeUnset_;
     helperConfig.helperPath = helperPath;
 
     auto client = std::make_shared<EncoderHelperClient>();
@@ -2195,6 +2211,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         metrics.frameNumber = frameNumberCounter_.fetch_add(1);
         metrics.timestampNs = timestampNs;
         metrics.frameDropped = true;
+        metrics.noSlotDropNs = ToNanoseconds(Clock::now());
         if (frameCallback)
         {
             frameCallback(metrics);
@@ -2926,6 +2943,101 @@ void VideoEncoder::RecordOverlayGpuTime(uint32_t overlaysDrawn, double gpuMs)
     overlayGpuMsWithout_.clear();
     overlayLayerDraws_ = 0;
     overlayStatsLogged_ = now;
+}
+
+VideoEncoder::SessionSettings VideoEncoder::GetSessionSettings() const
+{
+    SessionSettings settings;
+    settings.width = width_;
+    settings.height = height_;
+    settings.fps = fps_;
+    settings.bitrateMbps = bitrateMbps_;
+    settings.codec = codec_;
+    settings.foveation = foveationSettings_;
+    settings.tenBit = tenBit_;
+    settings.packedAlpha = packedAlpha_;
+    settings.forceSoftwareForTesting = forceSoftwareForTesting_;
+    settings.config = sessionConfig_;
+    return settings;
+}
+
+bool VideoEncoder::InitializeFrom(const SessionSettings& settings, const GraphicsContext& graphicsContext)
+{
+    foveationSettings_ = settings.foveation;
+    tenBit_ = settings.tenBit;
+    packedAlpha_ = settings.packedAlpha;
+    forceSoftwareForTesting_ = settings.forceSoftwareForTesting;
+    pinnedConfig_ = settings.config;
+    return Initialize(settings.width, settings.height, settings.fps, settings.bitrateMbps, graphicsContext,
+                      settings.codec);
+}
+
+bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
+{
+    // A frame dropped with encodeDoneNs set went through the encoder and failed there. One dropped because all
+    // slots were still in the encoder (noSlotDropNs) is the encoder's backpressure: in its worst slow state
+    // (340 ms per frame beside six 4K sessions) 81 of 90 frames per second end so, and the encoder itself fails
+    // none. Both count as slow. Other drops before encode (no snapshot, missing texture) do not count.
+    const int64_t failedNs = metrics.frameDropped ? (metrics.encodeDoneNs != 0 ? metrics.encodeDoneNs : metrics.noSlotDropNs) : 0;
+    if (!realTimeUnset_ || (metrics.encodeDoneNs == 0 && failedNs == 0))
+    {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    const bool hadBaseline = stallWatchdog_.HasBaseline();
+    const bool trip = metrics.frameDropped ? stallWatchdog_.ObserveFailed(failedNs)
+                                           : stallWatchdog_.Observe(metrics.encodeDoneNs, metrics.callbackLatencyMs);
+    if (!hadBaseline && stallWatchdog_.HasBaseline())
+    {
+        if (stallWatchdog_.BaselineCapped())
+        {
+            spdlog::warn("VideoEncoder: stall watchdog: early callback time measured {:.2f} ms, capped at {:.2f} ms "
+                         "(the replaced encoder's, or 20 ms); renewal when 80 % of 2 s are above {:.2f} ms or failed",
+                         stallWatchdog_.MeasuredBaselineMs(), stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
+        }
+        else
+        {
+            spdlog::info("VideoEncoder: stall watchdog: early callback time {:.2f} ms, renewal when 80 % of 2 s are "
+                         "above {:.2f} ms or failed",
+                         stallWatchdog_.BaselineMs(), stallWatchdog_.ThresholdMs());
+        }
+    }
+    else if (stallWatchdog_.BaselineRetries() != stallWatchdogRetriesLogged_)
+    {
+        stallWatchdogRetriesLogged_ = stallWatchdog_.BaselineRetries();
+        if (stallWatchdogRetriesLogged_ == 1 || stallWatchdogRetriesLogged_ % 20 == 0)
+        {
+            spdlog::info("VideoEncoder: stall watchdog: too few frames for the early level ({} tries); measuring "
+                         "again over the next 1.5 s",
+                         stallWatchdogRetriesLogged_);
+        }
+    }
+    if (trip)
+    {
+        spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms or failed (early {:.2f} "
+                     "ms); last {}",
+                     stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(),
+                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs));
+    }
+    return trip;
+}
+
+void VideoEncoder::RearmStallWatchdog()
+{
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    stallWatchdog_.Rearm();
+}
+
+double VideoEncoder::StallWatchdogBaselineMs() const
+{
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    return stallWatchdog_.HasBaseline() ? stallWatchdog_.BaselineMs() : 0.0;
+}
+
+void VideoEncoder::CapStallWatchdogBaseline(double ceilingMs)
+{
+    std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
+    stallWatchdog_.SetBaselineCeiling(ceilingMs);
 }
 
 void VideoEncoder::ForceKeyframe()

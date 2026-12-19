@@ -131,6 +131,7 @@ TEST_CASE("Encoder helper Init carries the negotiated codec and profile", "[enco
     CHECK(received.preset == PresetCode::Speed);
     CHECK(received.codec == CodecCode::H264);
     CHECK(received.profile == ProfileCode::Main);
+    CHECK(received.flags == 0u);
 
     // HEVC Main10 rides the same 8-bit BGRA surface contract; only the profile
     // field changes.
@@ -143,6 +144,33 @@ TEST_CASE("Encoder helper Init carries the negotiated codec and profile", "[enco
     CHECK(received.profile == ProfileCode::Main10);
     CHECK(std::string(CodecName(received.codec)) == "H.265");
     CHECK(std::string(CodecName(CodecCode::H264)) == "H.264");
+}
+
+TEST_CASE("Encoder helper Init carries encoder_realtime and refuses unknown flags", "[encoder_helper]")
+{
+    InitPayload sent;
+    sent.width = 2272;
+    sent.height = 1264;
+    sent.slotCount = 3;
+    InitPayload received;
+
+    const std::vector<uint8_t> realTimeSet = SerializeInit(sent);
+    REQUIRE(DeserializeInit(realTimeSet.data(), realTimeSet.size(), received));
+    CHECK((received.flags & kInitFlagRealTimeUnset) == 0u);
+
+    sent.flags = kInitFlagRealTimeUnset;
+    const std::vector<uint8_t> realTimeUnset = SerializeInit(sent);
+    CHECK(realTimeUnset.size() == realTimeSet.size());
+    REQUIRE(DeserializeInit(realTimeUnset.data(), realTimeUnset.size(), received));
+    CHECK(received.flags == kInitFlagRealTimeUnset);
+
+    // A flag this helper does not know: the handshake fails, the runtime encodes in-process.
+    std::vector<uint8_t> unknownFlag = realTimeUnset;
+    unknownFlag[9 * 4] |= 0x2;
+    CHECK_FALSE(DeserializeInit(unknownFlag.data(), unknownFlag.size(), received));
+
+    // A v2 Init without the flags word is too short.
+    CHECK_FALSE(DeserializeInit(realTimeUnset.data(), realTimeUnset.size() - 4, received));
 }
 
 TEST_CASE("Encoder helper Init rejects payloads it cannot honour", "[encoder_helper]")
