@@ -120,8 +120,9 @@ public:
     // When the threads that record have ended: writes the rest and closes the files.
     void Finish();
 
-    // Render thread.
+    // Samples: the render thread, or with more than one tracking sample per refresh the tracking thread alone (XrApp.h).
     void Sample(const QuestSample& sample);
+    // Render thread.
     void Interval(const QuestInterval& interval);
 
     // Any thread. Events are rare and not part of the frame path, so their producers share a lock. The writer never

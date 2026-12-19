@@ -2446,7 +2446,10 @@ void XrApp::StartNetworking()
     }
 
     networkReceiver_ = std::make_unique<NetworkReceiver>();
-    trackingSender_ = std::make_unique<TrackingSender>();
+    {
+        std::lock_guard<std::mutex> senderLock(trackingSenderMutex_);
+        trackingSender_ = std::make_unique<TrackingSender>();
+    }
     videoDecoder_ = std::make_unique<VideoDecoder>();
     StartStreamConfigWorker();
     lastLatencyReportTime_ = {};
@@ -2469,6 +2472,9 @@ void XrApp::StartNetworking()
     lastFrameSubmitTimeNs_ = 0;
     lastFrameAcquireTimeNs_ = 0;
     lastReportedAcquireTimeNs_ = 0;
+    refreshesSinceNewPicture_ = 0;
+    frameTimingSequence_ = 0;
+    frameTimingPending_ = false;
     skippedDecodedFrames_ = 0;
     decoderEncodedWidth_ = 0;
     decoderEncodedHeight_ = 0;
@@ -2572,10 +2578,18 @@ void XrApp::ResetConnection(const char* reason)
     StopStreamConfigWorker();
     CloseControlSocket();
     CloseSpatialSocket();
-    if (trackingSender_)
     {
-        trackingSender_->Disconnect();
-        trackingSender_.reset();
+        // The tracking thread may be sending: it waits, and finds no sender until the next connection.
+        std::lock_guard<std::mutex> senderLock(trackingSenderMutex_);
+        if (trackingSender_)
+        {
+            trackingSender_->Disconnect();
+            trackingSender_.reset();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(trackingThreadMutex_);
+        trackingRefreshValid_ = false;
     }
     if (videoDecoder_)
     {
@@ -3315,9 +3329,12 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
             networkReceiver_->StopReceiving();
             networkReceiver_->SetControlSocket(-1, nullptr);
         }
-        if (trackingSender_)
         {
-            trackingSender_->Disconnect();
+            std::lock_guard<std::mutex> senderLock(trackingSenderMutex_);
+            if (trackingSender_)
+            {
+                trackingSender_->Disconnect();
+            }
         }
         if (!usbAdb && controlSocket_ >= 0)
         {
@@ -3374,11 +3391,14 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
 
     // Connect tracking sender to server
     bool trackingConnected = false;
-    if (trackingSender_)
     {
-        trackingConnected = usbAdb
-            ? trackingSender_->ConnectTcp(serverTrackingPort_)
-            : trackingSender_->Connect(serverIp, serverTrackingPort_);
+        std::lock_guard<std::mutex> senderLock(trackingSenderMutex_);
+        if (trackingSender_)
+        {
+            trackingConnected = usbAdb
+                ? trackingSender_->ConnectTcp(serverTrackingPort_)
+                : trackingSender_->Connect(serverIp, serverTrackingPort_);
+        }
     }
     if (!trackingConnected)
     {
@@ -4030,6 +4050,28 @@ void XrApp::SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint
     }
 }
 
+// One FrameTiming per newly shown picture, for the Mac's phase lock (Protocol.h). A Mac that does not know it drops it.
+void XrApp::SendFrameTiming()
+{
+    if (!frameTimingPending_)
+    {
+        return;
+    }
+    frameTimingPending_ = false;
+    const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+    if (usbAdb)
+    {
+        if (HasControlTcpSocket())
+        {
+            SendControlTcpRecord(protocol::TcpRecordType::Control, &pendingFrameTiming_, sizeof(pendingFrameTiming_));
+        }
+    }
+    else if (controlSocket_ >= 0)
+    {
+        send(controlSocket_, &pendingFrameTiming_, sizeof(pendingFrameTiming_), MSG_DONTWAIT);
+    }
+}
+
 void XrApp::SendLatencyReport()
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
@@ -4588,6 +4630,7 @@ void XrApp::RunFrame()
     XrFrameWaitInfo waitInfo = {XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState frameState = {XR_TYPE_FRAME_STATE};
     XrResult waitResult = xrWaitFrame(session_, &waitInfo, &frameState);
+    frameWakeNs_ = SteadyClockNowNs();
     if (XR_FAILED(waitResult))
     {
         LOGE("xrWaitFrame failed: %d", waitResult);
@@ -4685,9 +4728,10 @@ void XrApp::RunFrame()
 
         XrViewState viewState = {XR_TYPE_VIEW_STATE};
         uint32_t viewCount = 2;
+        const int64_t trackingSampleNs = SteadyClockNowNs();
 #if OXRSYS_LAB
         labSample_ = {};
-        labSample_.sample_ns = SteadyClockNowNs();
+        labSample_.sample_ns = trackingSampleNs;
         const XrResult labLocateResult =
 #endif
         xrLocateViews(session_, &viewLocateInfo, &viewState, 2, &viewCount, views_);
@@ -4728,13 +4772,38 @@ void XrApp::RunFrame()
             }
         }
 #endif
+#if OXRSYS_TRACKING_SAMPLES_PER_REFRESH > 1
+        {
+            // The tracking thread sends this sample at once and adds the others of this refresh.
+            TrackingRefresh refresh;
+            refresh.packet = trackingPacket;
+            refresh.sampleNs = trackingSampleNs;
+            refresh.leadNs = frameState.predictedDisplayTime - trackingSampleNs;
+            refresh.periodNs = frameState.predictedDisplayPeriod;
+            refresh.serial = ++trackingRefreshSerial_;
+#if OXRSYS_LAB
+            refresh.sample = labSample_;
+#if OXRSYS_LAB_MOTION
+            refresh.pathOn = lab::TheRun().PathOn();
+            const XrTime displayNs = frameState.predictedDisplayTime;
+            const int64_t pathTimeNs = lab::TheRun().PathTimeNs(displayNs);
+            refresh.pathStartNs = pathTimeNs < 0 ? 0 : displayNs - pathTimeNs;
+#endif
+#endif
+            PublishTrackingRefresh(refresh);
+        }
+#else
+        (void)trackingSampleNs;
 #if OXRSYS_LAB
         // Experiment Q3: the packet is complete here, so it goes to the Mac before the picture is drawn, not after.
+        // With more than one sample per refresh the tracking thread above sends it at once instead.
         SendTracking(trackingPacket);
+#endif
 #endif
 
         // Render to swapchains
         bool swapchainsReady = false;
+        refreshesSinceNewPicture_ = std::min<uint32_t>(refreshesSinceNewPicture_ + 1, 0xffff);
         const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
         bool submitPassthroughLayer = false;
         if (renderedVideo)
@@ -4868,7 +4937,7 @@ void XrApp::RunFrame()
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
         }
 
-#if !OXRSYS_LAB
+#if OXRSYS_TRACKING_SAMPLES_PER_REFRESH == 1 && !OXRSYS_LAB
         // Send tracking data
         SendTracking(trackingPacket);
 #endif
@@ -4951,6 +5020,7 @@ void XrApp::RunFrame()
     }
 
     SendLatencyReport();
+    SendFrameTiming();
 }
 
 bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
@@ -5131,6 +5201,26 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         }
                         presentedVideoFrame_.valid = true;
                         presentedVideoFrame_.texture = videoTexture_;
+                        // For the Mac's phase lock: how long before this refresh's wake-up the picture came
+                        // out of the decoder. Sent after xrEndFrame.
+                        if (frame.localDecoderOutputTimeNs > 0 && frameWakeNs_ > 0 &&
+                            predictedDisplayPeriodNs_ > 0)
+                        {
+                            const int64_t beforeWakeNs = frameWakeNs_ - frame.localDecoderOutputTimeNs;
+                            if (beforeWakeNs > -1000000000LL && beforeWakeNs < 1000000000LL)
+                            {
+                                pendingFrameTiming_ = {};
+                                pendingFrameTiming_.refreshes =
+                                    static_cast<uint16_t>(std::max<uint32_t>(refreshesSinceNewPicture_, 1));
+                                pendingFrameTiming_.displayPeriodNs = static_cast<uint32_t>(
+                                    std::min<int64_t>(predictedDisplayPeriodNs_, 0xffffffffLL));
+                                pendingFrameTiming_.presentationTimeNs = frame.presentationTimeUs * 1000;
+                                pendingFrameTiming_.decodedBeforeWakeNs = static_cast<int32_t>(beforeWakeNs);
+                                pendingFrameTiming_.sequence = frameTimingSequence_++;
+                                frameTimingPending_ = true;
+                            }
+                        }
+                        refreshesSinceNewPicture_ = 0;
                         presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;
                         presentedVideoFrame_.localReceiveTimeNs = frame.localReceiveTimeNs;
                         presentedVideoFrame_.localSubmitTimeNs = frame.localSubmitTimeNs;
@@ -6532,29 +6622,402 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
 
 void XrApp::SendTracking(const protocol::TrackingPacket& packet)
 {
+#if OXRSYS_LAB
+    SendTrackingPacket(packet, &labSample_);
+#else
+    SendTrackingPacket(packet);
+#endif
+}
+
+// The frame loop (one sample per refresh) or the tracking thread (more): only one of them records samples.
+#if OXRSYS_LAB
+bool XrApp::SendTrackingPacket(const protocol::TrackingPacket& packet, lab::QuestSample* sample)
+#else
+bool XrApp::SendTrackingPacket(const protocol::TrackingPacket& packet)
+#endif
+{
+    std::lock_guard<std::mutex> senderLock(trackingSenderMutex_);
     if (!trackingSender_ || !trackingSender_->IsConnected())
     {
-        return;
+        return false;
     }
 
 #if OXRSYS_LAB
-    labSample_.sent_ns = SteadyClockNowNs();
+    sample->sent_ns = SteadyClockNowNs();
     const bool labSent =
+#else
+    const bool sent =
 #endif
     trackingSender_->Send(packet);
 #if OXRSYS_LAB
-    labSample_.id = packet.timestampNs;
-    labSample_.sent_ns = labSent ? labSample_.sent_ns : 0;
-    std::copy(std::begin(packet.headPosition), std::end(packet.headPosition), labSample_.head.position);
-    std::copy(std::begin(packet.headOrientation), std::end(packet.headOrientation), labSample_.head.orientation);
+    sample->id = packet.timestampNs;
+    sample->sent_ns = labSent ? sample->sent_ns : 0;
+    std::copy(std::begin(packet.headPosition), std::end(packet.headPosition), sample->head.position);
+    std::copy(std::begin(packet.headOrientation), std::end(packet.headOrientation), sample->head.orientation);
     if ((packet.trackingFlags & protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE) != 0)
     {
-        std::copy(std::begin(packet.rightControllerPos), std::end(packet.rightControllerPos), labSample_.hand.position);
+        std::copy(std::begin(packet.rightControllerPos), std::end(packet.rightControllerPos), sample->hand.position);
         std::copy(std::begin(packet.rightControllerRot), std::end(packet.rightControllerRot),
-                  labSample_.hand.orientation);
+                  sample->hand.orientation);
     }
-    lab::Records().Sample(labSample_);
+    lab::Records().Sample(*sample);
+    return labSent;
+#else
+    return sent;
 #endif
+}
+
+// ─── Tracking thread ─────────────────────────────────────────────────────────
+
+void XrApp::PublishTrackingRefresh(const TrackingRefresh& refresh)
+{
+    {
+        std::lock_guard<std::mutex> lock(trackingThreadMutex_);
+        trackingRefresh_ = refresh;
+        trackingRefreshValid_ = true;
+        trackingThreadStop_ = false;
+    }
+    if (!trackingThread_.joinable())
+    {
+        lastTrackingSampleId_ = 0;
+        trackingThread_ = std::thread(&XrApp::TrackingThreadMain, this);
+    }
+    trackingThreadWake_.notify_one();
+}
+
+// Before OpenXR handles that the thread uses go away (the session stops, the app shuts down).
+void XrApp::StopTrackingThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(trackingThreadMutex_);
+        trackingThreadStop_ = true;
+        trackingRefreshValid_ = false;
+    }
+    trackingThreadWake_.notify_one();
+    if (trackingThread_.joinable())
+    {
+        trackingThread_.join();
+    }
+}
+
+namespace
+{
+
+void CopyVelocity(const XrSpaceVelocity& velocity, XrSpaceLocationFlags locationFlags, float* linearVelocity,
+                  float* angularVelocity, uint32_t linearFlag, uint32_t angularFlag, uint32_t* trackingFlags)
+{
+    *trackingFlags &= ~(linearFlag | angularFlag);
+    if ((locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+        (velocity.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT) != 0 && std::isfinite(velocity.linearVelocity.x) &&
+        std::isfinite(velocity.linearVelocity.y) && std::isfinite(velocity.linearVelocity.z))
+    {
+        linearVelocity[0] = velocity.linearVelocity.x;
+        linearVelocity[1] = velocity.linearVelocity.y;
+        linearVelocity[2] = velocity.linearVelocity.z;
+        *trackingFlags |= linearFlag;
+    }
+    if ((locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0 &&
+        (velocity.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) != 0 &&
+        std::isfinite(velocity.angularVelocity.x) && std::isfinite(velocity.angularVelocity.y) &&
+        std::isfinite(velocity.angularVelocity.z))
+    {
+        angularVelocity[0] = velocity.angularVelocity.x;
+        angularVelocity[1] = velocity.angularVelocity.y;
+        angularVelocity[2] = velocity.angularVelocity.z;
+        *trackingFlags |= angularFlag;
+    }
+}
+
+void CopyPose(const XrPosef& pose, float* position, float* orientation)
+{
+    position[0] = pose.position.x;
+    position[1] = pose.position.y;
+    position[2] = pose.position.z;
+    orientation[0] = pose.orientation.x;
+    orientation[1] = pose.orientation.y;
+    orientation[2] = pose.orientation.z;
+    orientation[3] = pose.orientation.w;
+}
+
+bool PoseValid(XrSpaceLocationFlags flags)
+{
+    return (flags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+           (flags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+}
+
+} // namespace
+
+// As BuildTrackingPacket, for the poses only: buttons, triggers, stage bounds and which controllers and hands are
+// active stay as the frame loop read them for this refresh. A controller or hand that cannot be located now keeps the
+// frame loop's pose. Writes nothing that the frame loop reads.
+bool XrApp::LocateTrackingSample(XrTime target, protocol::TrackingPacket* packet, uint32_t* viewStateFlags,
+                                 XrView views[2])
+{
+    packet->timestampNs = target;
+
+    XrViewLocateInfo viewLocateInfo = {XR_TYPE_VIEW_LOCATE_INFO};
+    viewLocateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    viewLocateInfo.displayTime = target;
+    viewLocateInfo.space = appSpace_;
+    XrViewState viewState = {XR_TYPE_VIEW_STATE};
+    views[0] = {XR_TYPE_VIEW};
+    views[1] = {XR_TYPE_VIEW};
+    uint32_t viewCount = 2;
+    const XrResult locateResult = xrLocateViews(session_, &viewLocateInfo, &viewState, 2, &viewCount, views);
+    *viewStateFlags = XR_SUCCEEDED(locateResult) ? static_cast<uint32_t>(viewState.viewStateFlags) : 0;
+    if (XR_FAILED(locateResult) || viewCount != 2)
+    {
+        return false;
+    }
+
+    packet->headPosition[0] = (views[0].pose.position.x + views[1].pose.position.x) * 0.5f;
+    packet->headPosition[1] = (views[0].pose.position.y + views[1].pose.position.y) * 0.5f;
+    packet->headPosition[2] = (views[0].pose.position.z + views[1].pose.position.z) * 0.5f;
+    packet->headOrientation[0] = views[0].pose.orientation.x;
+    packet->headOrientation[1] = views[0].pose.orientation.y;
+    packet->headOrientation[2] = views[0].pose.orientation.z;
+    packet->headOrientation[3] = views[0].pose.orientation.w;
+    const float dx = views[1].pose.position.x - views[0].pose.position.x;
+    const float dy = views[1].pose.position.y - views[0].pose.position.y;
+    const float dz = views[1].pose.position.z - views[0].pose.position.z;
+    packet->ipd = sqrtf(dx * dx + dy * dy + dz * dz);
+    packet->eyeFov[0] = views[0].fov.angleLeft;
+    packet->eyeFov[1] = views[0].fov.angleRight;
+    packet->eyeFov[2] = views[0].fov.angleUp;
+    packet->eyeFov[3] = views[0].fov.angleDown;
+
+    packet->trackingFlags &= ~(protocol::TRACKING_FLAG_HEAD_LINEAR_VELOCITY_VALID |
+                               protocol::TRACKING_FLAG_HEAD_ANGULAR_VELOCITY_VALID);
+    if (viewSpace_ != XR_NULL_HANDLE)
+    {
+        XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
+        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+        location.next = &velocity;
+        if (XR_SUCCEEDED(xrLocateSpace(viewSpace_, appSpace_, target, &location)))
+        {
+            CopyVelocity(velocity, location.locationFlags, packet->headLinearVelocity, packet->headAngularVelocity,
+                         protocol::TRACKING_FLAG_HEAD_LINEAR_VELOCITY_VALID,
+                         protocol::TRACKING_FLAG_HEAD_ANGULAR_VELOCITY_VALID, &packet->trackingFlags);
+        }
+    }
+
+    for (int hand = 0; hand < 2; ++hand)
+    {
+        const uint32_t active =
+            hand == 0 ? protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE : protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE;
+        if ((packet->trackingFlags & active) == 0 || gripSpaces_[hand] == XR_NULL_HANDLE)
+        {
+            continue;
+        }
+        XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
+        XrSpaceLocation grip = {XR_TYPE_SPACE_LOCATION};
+        grip.next = &velocity;
+        if (XR_FAILED(xrLocateSpace(gripSpaces_[hand], appSpace_, target, &grip)) || !PoseValid(grip.locationFlags))
+        {
+            continue;
+        }
+        CopyPose(grip.pose, hand == 0 ? packet->leftControllerPos : packet->rightControllerPos,
+                 hand == 0 ? packet->leftControllerRot : packet->rightControllerRot);
+        CopyVelocity(velocity, grip.locationFlags,
+                     hand == 0 ? packet->leftControllerLinearVelocity : packet->rightControllerLinearVelocity,
+                     hand == 0 ? packet->leftControllerAngularVelocity : packet->rightControllerAngularVelocity,
+                     hand == 0 ? protocol::TRACKING_FLAG_LEFT_CONTROLLER_LINEAR_VELOCITY_VALID
+                               : protocol::TRACKING_FLAG_RIGHT_CONTROLLER_LINEAR_VELOCITY_VALID,
+                     hand == 0 ? protocol::TRACKING_FLAG_LEFT_CONTROLLER_ANGULAR_VELOCITY_VALID
+                               : protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ANGULAR_VELOCITY_VALID,
+                     &packet->trackingFlags);
+
+        XrSpaceVelocity aimVelocity = {XR_TYPE_SPACE_VELOCITY};
+        XrSpaceLocation aim = {XR_TYPE_SPACE_LOCATION};
+        aim.next = &aimVelocity;
+        const bool aimValid = aimSpaces_[hand] != XR_NULL_HANDLE &&
+                              XR_SUCCEEDED(xrLocateSpace(aimSpaces_[hand], appSpace_, target, &aim)) &&
+                              PoseValid(aim.locationFlags);
+        const uint32_t aimLinear = hand == 0 ? protocol::TRACKING_FLAG_LEFT_CONTROLLER_AIM_LINEAR_VELOCITY_VALID
+                                             : protocol::TRACKING_FLAG_RIGHT_CONTROLLER_AIM_LINEAR_VELOCITY_VALID;
+        const uint32_t aimAngular = hand == 0 ? protocol::TRACKING_FLAG_LEFT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID
+                                              : protocol::TRACKING_FLAG_RIGHT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID;
+        packet->trackingFlags &= ~(aimLinear | aimAngular);
+        if (aimValid)
+        {
+            CopyVelocity(aimVelocity, aim.locationFlags,
+                         hand == 0 ? packet->leftControllerAimLinearVelocity : packet->rightControllerAimLinearVelocity,
+                         hand == 0 ? packet->leftControllerAimAngularVelocity
+                                   : packet->rightControllerAimAngularVelocity,
+                         aimLinear, aimAngular, &packet->trackingFlags);
+        }
+        CopyPose(aimValid ? aim.pose : grip.pose, hand == 0 ? packet->leftControllerAimPos : packet->rightControllerAimPos,
+                 hand == 0 ? packet->leftControllerAimRot : packet->rightControllerAimRot);
+    }
+
+    if (xrLocateHandJointsEXT_ != nullptr)
+    {
+        bool anyOrientation = false;
+        bool anyHandLocated = false;
+        for (int hand = 0; hand < 2; ++hand)
+        {
+            const uint32_t active =
+                hand == 0 ? protocol::TRACKING_FLAG_LEFT_HAND_ACTIVE : protocol::TRACKING_FLAG_RIGHT_HAND_ACTIVE;
+            if ((packet->trackingFlags & active) == 0 || handTrackers_[hand] == XR_NULL_HANDLE)
+            {
+                continue;
+            }
+            XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
+            XrHandJointLocationsEXT locations = {XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+            locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+            locations.jointLocations = joints;
+            XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+            locateInfo.baseSpace = appSpace_;
+            locateInfo.time = target;
+            if (XR_FAILED(xrLocateHandJointsEXT_(handTrackers_[hand], &locateInfo, &locations)) ||
+                !HasUsableHandJoints(joints))
+            {
+                continue; // the frame loop's joints stay
+            }
+            anyHandLocated = true;
+            auto& payload = hand == 0 ? packet->leftHandJoints : packet->rightHandJoints;
+            auto& orientations = hand == 0 ? packet->leftHandJointOrientations : packet->rightHandJointOrientations;
+            uint32_t& validMask = hand == 0 ? packet->leftHandJointValidMask : packet->rightHandJointValidMask;
+            validMask = 0;
+            uint32_t fallbackOrientation = 0;
+            if (HasValidJointOrientation(joints[XR_HAND_JOINT_PALM_EXT]))
+            {
+                const XrQuaternionf palm = NormalizeQuaternion(joints[XR_HAND_JOINT_PALM_EXT].pose.orientation);
+                fallbackOrientation = protocol::PackSmallestThreeQuaternion(palm.x, palm.y, palm.z, palm.w);
+            }
+            for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+            {
+                if (!HasValidJointPosition(joints[i]))
+                {
+                    payload[i][0] = payload[i][1] = payload[i][2] = payload[i][3] = 0.0f;
+                    orientations[i] = 0;
+                    continue;
+                }
+                validMask |= 1u << i;
+                payload[i][0] = joints[i].pose.position.x;
+                payload[i][1] = joints[i].pose.position.y;
+                payload[i][2] = joints[i].pose.position.z;
+                payload[i][3] = joints[i].radius;
+                if (HasValidJointOrientation(joints[i]))
+                {
+                    const XrQuaternionf q = NormalizeQuaternion(joints[i].pose.orientation);
+                    orientations[i] = protocol::PackSmallestThreeQuaternion(q.x, q.y, q.z, q.w);
+                    anyOrientation = true;
+                }
+                else
+                {
+                    orientations[i] = fallbackOrientation;
+                }
+            }
+        }
+        if (anyHandLocated && anyOrientation)
+        {
+            packet->trackingFlags |= protocol::TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
+        }
+    }
+    return true;
+}
+
+// Sends the frame loop's sample of each refresh at once, then OXRSYS_TRACKING_SAMPLES_PER_REFRESH - 1 more, evenly
+// spaced after it. A newer refresh ends the series early. Each sample is predicted as far ahead as the frame loop's
+// (to the refresh's display time), and its id, the packet's timestampNs, is that predicted time: unique and growing.
+void XrApp::TrackingThreadMain()
+{
+    constexpr int kSamples = OXRSYS_TRACKING_SAMPLES_PER_REFRESH;
+#if OXRSYS_LAB_MOTION
+    lab::Injector injector; // this thread's own: it keeps the last valid eyes of this thread's samples
+#endif
+    uint64_t seenSerial = 0;
+    std::unique_lock<std::mutex> lock(trackingThreadMutex_);
+    for (;;)
+    {
+        trackingThreadWake_.wait(lock, [&] {
+            return trackingThreadStop_ || (trackingRefreshValid_ && trackingRefresh_.serial != seenSerial);
+        });
+        if (trackingThreadStop_)
+        {
+            return;
+        }
+        const TrackingRefresh refresh = trackingRefresh_;
+        seenSerial = refresh.serial;
+        lock.unlock();
+
+        protocol::TrackingPacket packet = refresh.packet;
+        if (packet.timestampNs <= lastTrackingSampleId_)
+        {
+            // Cannot happen: the others stay before the next display time. Ids must grow, so rather no sample.
+            lock.lock();
+            continue;
+        }
+        lastTrackingSampleId_ = packet.timestampNs;
+#if OXRSYS_LAB
+        lab::QuestSample sample = refresh.sample;
+        SendTrackingPacket(packet, &sample);
+#else
+        SendTrackingPacket(packet);
+#endif
+
+        for (int k = 1; k < kSamples && refresh.periodNs > 0; ++k)
+        {
+            const int64_t dueNs = refresh.sampleNs + refresh.periodNs * k / kSamples;
+            lock.lock();
+            const bool newer = trackingThreadWake_.wait_for(
+                lock, std::chrono::nanoseconds(std::max<int64_t>(dueNs - SteadyClockNowNs(), 0)), [&] {
+                    return trackingThreadStop_ || !trackingRefreshValid_ || trackingRefresh_.serial != seenSerial;
+                });
+            lock.unlock();
+            if (newer)
+            {
+                break;
+            }
+
+            packet = refresh.packet;
+            const int64_t sampleNs = SteadyClockNowNs();
+            const XrTime target = sampleNs + refresh.leadNs;
+            // Late (the thread woke late, or the frame loop is slow): a sample that would predict past the next
+            // refresh is left out, so that the frame loop's samples keep the display time as their id.
+            if (target <= lastTrackingSampleId_ || target >= refresh.packet.timestampNs + refresh.periodNs)
+            {
+                break;
+            }
+            uint32_t viewStateFlags = 0;
+            XrView views[2];
+            const bool located = LocateTrackingSample(target, &packet, &viewStateFlags, views);
+            const bool valid = (viewStateFlags & (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT)) ==
+                               (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT);
+#if OXRSYS_LAB_MOTION
+            if (refresh.pathOn)
+            {
+                // As the frame loop: the path's head at this sample's predicted time, its controllers, no hands.
+                lab::Pose eyes[2] = {ToLabPose(views[0].pose), ToLabPose(views[1].pose)};
+                const int64_t pathTimeNs = refresh.pathStartNs == 0 ? -1 : target - refresh.pathStartNs;
+                injector.OnRefresh(lab::standard_v1::Evaluate(pathTimeNs), located && valid, eyes);
+                if (located)
+                {
+                    views[0].pose = ToXrPose(eyes[0]);
+                    views[1].pose = ToXrPose(eyes[1]);
+                }
+                injector.Replace(&packet);
+                packet.timestampNs = target;
+            }
+            else
+#endif
+            if (!located || !valid)
+            {
+                continue; // nothing new to tell
+            }
+            lastTrackingSampleId_ = packet.timestampNs;
+#if OXRSYS_LAB
+            lab::QuestSample extra = {};
+            extra.sample_ns = sampleNs;
+            extra.view_state_flags = viewStateFlags;
+            SendTrackingPacket(packet, &extra);
+#else
+            SendTrackingPacket(packet);
+#endif
+        }
+        lock.lock();
+    }
 }
 
 // ─── Session state ───────────────────────────────────────────────────────────
@@ -6620,6 +7083,7 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
 #if OXRSYS_LAB
         lab::TheRun().RequestEnd(lab::ExitReason::SessionStopped);
 #endif
+        StopTrackingThread(); // before the hand trackers go
         StopNetworking();
         SetShellPassthroughActive(false);
         ShutdownHandTracking();
@@ -6663,6 +7127,7 @@ bool XrApp::RecordClockOffset()
 
 void XrApp::StopForLab()
 {
+    StopTrackingThread(); // no sample after the end of the run
     if (!RecordClockOffset() || !labClockOffsetRecorded_)
     {
         LOGE("LAB clock offset missing at start or end: this run cannot be used");
@@ -6676,6 +7141,7 @@ void XrApp::StopForLab()
 
 void XrApp::Shutdown()
 {
+    StopTrackingThread();
     StopNetworking();
     ShutdownPassthrough();
     ShutdownHandTracking();

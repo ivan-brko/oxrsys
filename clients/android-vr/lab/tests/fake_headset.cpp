@@ -5,7 +5,8 @@
 //
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
 // Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
-// calls.csv (when it made the calls that the records have time stamps for).
+// calls.csv (when it made the calls that the records have time stamps for), timing.csv (the FrameTiming reports for
+// the Mac's phase lock).
 
 #include <Protocol.h>
 #include <android/hardware_buffer.h>
@@ -94,6 +95,7 @@ struct Options
     long offset_jump_at = 0;    // OpenXR time jumps by 5 ms against CLOCK_MONOTONIC
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
     long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
+    long mac_late_us = 0;       // with real_time: the Mac draws this long into the refresh instead of at its start
 } options;
 
 static std::string folder;
@@ -101,6 +103,7 @@ static FILE* logFile;
 static FILE* packetFile;
 static FILE* endFile;
 static FILE* callFile;
+static FILE* timingFile;
 static std::mutex logMutex;
 
 static void Log(const char* format, ...)
@@ -119,6 +122,7 @@ static void FlushFiles()
     fflush(packetFile);
     fflush(endFile);
     fflush(callFile);
+    fflush(timingFile);
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
@@ -151,6 +155,12 @@ constexpr int64_t kPeriodNs = 11111111;
 constexpr int64_t kXrBase = 9000000000000;
 constexpr int64_t kXrMinusMonotonic = 777777777;
 static long refresh = 0;
+// The client's tracking thread (OXRSYS_TRACKING_SAMPLES_PER_REFRESH > 1) locates from a thread of its own. Its calls are
+// told apart from the frame loop's, and read the refresh under this lock.
+static std::thread::id frameThread;
+static std::mutex frameStateMutex;
+static bool OffFrameThread() { return frameThread != std::thread::id{} && std::this_thread::get_id() != frameThread; }
+static std::atomic<long> offThreadLocates{0};
 static int64_t periodNs = kPeriodNs;
 static int64_t displayTime = kXrBase;
 static int64_t DisplayTime() { return displayTime; }
@@ -458,8 +468,60 @@ static bool IsSilent()
 }
 
 // One picture, drawn with the newest tracking sample exactly as it was sent.
+// The control records of the client. Only FrameTiming is kept: sequence, refreshes, period, presentation time, decoded
+// before the wake-up, and the size of the payload.
+static void ReadControl()
+{
+    const auto found = macSockets.find(protocol::CONTROL_PORT);
+    if (found == macSockets.end())
+    {
+        return;
+    }
+    static std::vector<uint8_t> bytes;
+    static int lastSocket = -1;
+    if (found->second != lastSocket)
+    {
+        bytes.clear();
+        lastSocket = found->second;
+    }
+    uint8_t buffer[65536];
+    ssize_t got;
+    while ((got = recv(found->second, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0)
+    {
+        bytes.insert(bytes.end(), buffer, buffer + got);
+    }
+    while (bytes.size() >= sizeof(protocol::TcpRecordHeader))
+    {
+        protocol::TcpRecordHeader header;
+        memcpy(&header, bytes.data(), sizeof(header));
+        const size_t whole = sizeof(header) + header.payloadSize;
+        if (header.magic != protocol::TCP_RECORD_MAGIC || header.payloadSize > 65536)
+        {
+            Log("FAKE bad control record");
+            bytes.clear();
+            return;
+        }
+        if (bytes.size() < whole)
+        {
+            return;
+        }
+        const uint8_t* payload = bytes.data() + sizeof(header);
+        if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= protocol::FRAME_TIMING_BASE_SIZE &&
+            payload[0] == static_cast<uint8_t>(protocol::ControlType::FrameTiming))
+        {
+            protocol::FrameTiming timing;
+            memcpy(&timing, payload, sizeof(timing));
+            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u\n", timing.sequence, timing.refreshes,
+                    timing.displayPeriodNs, timing.presentationTimeNs, timing.decodedBeforeWakeNs, header.payloadSize,
+                    timing.version);
+        }
+        bytes.erase(bytes.begin(), bytes.begin() + whole);
+    }
+}
+
 static void MacFrame()
 {
+    ReadControl();
     protocol::TrackingPacket packet;
     if (!ReadTracking(&packet) || macSockets.count(protocol::VIDEO_PORT) == 0 ||
         IsSilent())
@@ -783,7 +845,7 @@ static XrResult CreateHandTracker(XrSession, const XrHandTrackerCreateInfoEXT*, 
 static XrResult DestroyHandTracker(XrHandTrackerEXT) { return XR_SUCCESS; }
 static XrResult LocateHandJoints(XrHandTrackerEXT, const XrHandJointsLocateInfoEXT*, XrHandJointLocationsEXT* locations)
 {
-    ++jointsLocated;
+    jointsLocated += OffFrameThread() ? 0 : 1;
     locations->isActive = options.hands ? XR_TRUE : XR_FALSE;
     for (uint32_t i = 0; options.hands && i < locations->jointCount; ++i)
     {
@@ -901,9 +963,14 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
+    if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
+    const long late = options.real_time ? std::min<long>(options.mac_late_us, kPeriodNs / 1000) : 0;
+    if (late > 0) usleep(late);
     MacFrame();
+    std::unique_lock<std::mutex> frameStateLock(frameStateMutex);
     ++refresh;
-    if (options.real_time) usleep(kPeriodNs / 1000);
+    frameStateLock.unlock();
+    if (options.real_time) usleep(kPeriodNs / 1000 - late);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
@@ -938,6 +1005,23 @@ static bool IsUntracked()
 
 XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state, uint32_t, uint32_t* count, XrView* views)
 {
+    if (OffFrameThread())
+    {
+        // A sample between refreshes: the headset where it is now, as the frame loop would see it in this refresh.
+        Call call("locate", info->displayTime);
+        ++offThreadLocates;
+        std::lock_guard<std::mutex> lock(frameStateMutex);
+        lab::Pose head;
+        RealHead(&head);
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            views[eye].pose = ToXr(lab::Compose(head, {{eye == 0 ? -0.032 : 0.032, 0, 0}, {}}));
+            views[eye].fov = {-0.9f, 0.8f, 0.8f, -0.9f};
+        }
+        state->viewStateFlags = refresh == options.invalid_at ? 5 : IsUntracked() ? 7 : 15;
+        *count = 2;
+        return XR_SUCCESS;
+    }
     ++viewsLocated;
     Call call("locate", info->displayTime);
     if (info->displayTime != DisplayTime() || (uintptr_t)info->space != XR_REFERENCE_SPACE_TYPE_STAGE + 10)
@@ -963,8 +1047,11 @@ XrResult xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* sta
 
 XrResult xrLocateSpace(XrSpace space, XrSpace, XrTime time, XrSpaceLocation* location)
 {
-    ++spacesLocated;
-    if (time != DisplayTime())
+    const bool offThread = OffFrameThread();
+    std::unique_lock<std::mutex> lock(frameStateMutex, std::defer_lock);
+    if (offThread) lock.lock();
+    spacesLocated += offThread ? 0 : 1;
+    if (!offThread && time != DisplayTime())
     {
         Log("FAKE xrLocateSpace for another time");
     }
@@ -1025,7 +1112,7 @@ int main(int count, char** arguments)
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
-        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency)};
+        OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency), OPTION(mac_late_us)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
@@ -1034,6 +1121,7 @@ int main(int count, char** arguments)
     }
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
+    timingFile = fopen((folder + "/timing.csv").c_str(), "w");
     callFile = fopen((folder + "/calls.csv").c_str(), "w");
     endFile = fopen((folder + "/ends.csv").c_str(), "w");
 
