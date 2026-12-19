@@ -19,6 +19,8 @@ PoseF Record(const Pose& pose);
 // OpenXR's view state flags: position and orientation valid, and also tracked.
 inline constexpr uint32_t kValid = 3;
 inline constexpr uint32_t kFullyTracked = 15;
+// Lab word allow3dof: orientation valid and tracked is enough, as a Quest has it after a sleep (3DOF).
+inline constexpr uint32_t kOrientationTracked = 5;
 
 struct Change
 {
@@ -34,6 +36,34 @@ Change ChangeOf(const Pose& from, const Pose& to);
 
 // More than 5 cm or 10 degrees.
 bool HasMoved(const Pose& from, const Pose& to);
+// The same, with the position only if it counts (both poses had their position tracked); else only 10 degrees.
+bool HasMoved(const Pose& from, const Pose& to, bool usePosition);
+
+// Tells a correction of the tracking from a person, in the refreshes after the movement stop was armed. A correction:
+// the headset lay still, then within at most 2 refreshes it moved by more than 2 cm per refresh while it turned by
+// less than 2 degrees, and then it lay still again. A person who lifts a headset turns it and does not stop within
+// 20 ms; a step like this would take far more than 10 g. Seen on a headset on its stand on 19 Dec: 7.7 cm in two
+// refreshes, 0.15 degrees, all flags 15.
+class JumpDetector
+{
+public:
+    // Once per fully tracked refresh. True when this refresh shows that a correction has ended; from and to are then
+    // the poses before it and now.
+    bool OnTracked(int64_t displayNs, const Pose& head, Pose* from, Pose* to);
+    // A refresh without full tracking: the next pose has no neighbour to compare with.
+    void Break() { known_ = false; }
+    int LastFrames() const { return lastFrames_; } // refreshes of the last correction
+
+private:
+    bool known_ = false;
+    int64_t lastNs_ = 0;
+    Pose last_;
+    int stillFrames_ = 0;       // in a row, up to the last refresh
+    int burstFrames_ = 0;       // refreshes that were not still since the last still one; 0: none
+    int stillBeforeBurst_ = 0;
+    Pose burstFrom_;
+    int lastFrames_ = 0;
+};
 
 // Finds PathStart and MeasureStart as order.md says. Times are predicted display times.
 class StartClock
@@ -42,12 +72,18 @@ public:
     void SetWarmup(int64_t warmupS) { warmupS_ = warmupS; }
     // With the path on the headset lies still. Without it someone may wear the headset and move.
     void SetMustLieStill(bool mustLieStill) { mustLieStill_ = mustLieStill; }
+    // Lab word allow3dof: steady needs orientation valid and tracked only; movement is then judged by the position only
+    // while it is tracked, and by the orientation always.
+    void SetAllow3dof(bool allow3dof) { allow3dof_ = allow3dof; }
     // Once per refresh, with the real headset and OpenXR's view state flags. Steady means for 10 s in every refresh:
     // valid, or fully tracked and not moved if the headset must lie still.
     void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
     void OnPictureShown() { pictureShown_ = true; }
     // Before PathStart: the 10 s start again, and the next connection has to show a picture of its own.
     void OnConnectionLost();
+    // The reference space has changed: toNew carries a pose of the old space into the new one. Null if the runtime
+    // did not say how; the next refresh that counts takes its pose as the reference.
+    void Rebase(const Pose* toNew);
 
     // True from the first time that tracking was steady for 10 s, with or without a connection.
     bool WasSteady() const { return wasSteady_; }
@@ -60,10 +96,13 @@ public:
 private:
     int64_t warmupS_ = 0;
     bool mustLieStill_ = false;
+    bool allow3dof_ = false;
+    bool steadyPositionKnown_ = false; // steadyHead_ was taken with its position tracked
     bool pictureShown_ = false;
     bool steady_ = false;
     int64_t steadySinceNs_ = 0;
     Pose steadyHead_;              // at the beginning of the present 10 s, then at the end of the first 10 s
+    bool retakeSteadyHead_ = false; // after a change of the reference space without its pose
     int movements_ = 0;
     Change lastMovement_;
     bool wasSteady_ = false;
@@ -79,6 +118,12 @@ public:
     // At process start, before anything is drawn. filesFolder is ANativeActivity.externalDataPath.
     void TakeOrder(const char* filesFolder);
     bool IsActive() const { return active_; }
+    // Lab word allow3dof (LabPerf.h), at process start after the order.
+    void SetAllow3dof(bool allow3dof)
+    {
+        allow3dof_ = allow3dof;
+        startClock_.SetAllow3dof(allow3dof);
+    }
     // The decoder fault that the accepted order asks for. None without an order.
     DecoderFault DecoderFaultWanted() const { return decoderFault_; }
     // When the room space is known and before the network starts: writes the file headers.
@@ -104,6 +149,11 @@ public:
     // Any thread. The event's value is the time when the connection before was lost, 0 for the first one.
     void OnConnected(int64_t timeNs);
     int64_t MeasureStartNs() const { return startClock_.MeasureStartNs(); } // 0: not yet
+    // Render thread, from XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING of the space that the head is located in.
+    // newOrigin is the new space's origin in the old one, if poseValid. From the first refresh whose display time is
+    // at or after changeNs the poses are in the new space, and so the reference poses of the safety stops are carried
+    // over then.
+    void OnReferenceSpaceChange(int64_t changeNs, bool poseValid, const Pose& newOrigin);
 
 #if OXRSYS_LAB_MOTION
     // True from the accepted order to the end of the process: the poses are the path's. It stands still at first.
@@ -122,6 +172,8 @@ private:
     void AdvanceStartClock(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
 
     bool active_ = false;
+    bool allow3dof_ = false;
+    bool threeDof_ = false; // with allow3dof: the last tracked refresh had no tracked position
     DecoderFault decoderFault_ = DecoderFault::None;
     QuestFileHeader header_;
     int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
@@ -134,6 +186,15 @@ private:
     // Safety stops for a headset that someone lifts. Before the stop is armed small tracking corrections are allowed.
     void CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose& realHead);
     void EndAsMoved(const char* rule, const Change& change);
+    // After the stop was armed: re-bases startHead_ after a correction of the tracking, and ends the run if there are
+    // too many of them.
+    void FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHead);
+    // Where a reference pose was taken without a tracked position: takes the position of the first refresh that has
+    // one. Then the 5 cm count from there.
+    void TakePositionsIfKnown(const Pose& realHead);
+    // Over 5 cm or 10 degrees from startHead_: ends the run once that has lasted kMovedForNs.
+    void CheckLastingMovement(int64_t displayNs, const Pose& realHead);
+    void ApplySpaceChange(int64_t displayNs);
 
     bool pathOn_ = false;
     bool firstHeadKnown_ = false;
@@ -143,6 +204,19 @@ private:
     int64_t notTrackedSinceNs_ = 0;  // display time, while the path moves. 0: fully tracked
     int64_t pathStartLimitNs_ = 0;   // CLOCK_BOOTTIME
     int64_t lastPictureBootNs_ = 0;  // CLOCK_BOOTTIME, of PathStart or of a newer picture
+    JumpDetector jumps_;
+    int corrections_ = 0;            // since the stop was armed
+    double correctionMetres_ = 0.0;  // all of them together
+    int64_t movedSinceNs_ = 0;       // display time of the first refresh of the present change over the limit. 0: none
+    Change movedFirst_;              // in that refresh
+    bool retakeStartHead_ = false;   // after a change of the reference space without its pose
+    bool positionTracked_ = false;   // in the present refresh: position valid and tracked
+    bool startPositionKnown_ = false; // startHead_ was taken with its position tracked
+    bool firstPositionKnown_ = false; // firstHead_ too
+    bool spaceChangePending_ = false;
+    int64_t spaceChangeNs_ = 0;
+    bool spaceChangePoseValid_ = false;
+    Pose spaceChangeOrigin_;
 #endif
     Recorder recorder_;
 };

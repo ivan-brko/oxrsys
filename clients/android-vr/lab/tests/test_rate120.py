@@ -5,6 +5,7 @@ the Mac's phase lock, the period in the records, and the extra tracking samples 
 after the frame loop's. The Mac's announce still decides the rate once connected, in both directions.
 FAKE_PLAIN120, FAKE_MOTION120: lab builds at 120 Hz with 3 tracking samples per refresh (as the packages);
 FAKE_PLAIN90: the lab build at 90 Hz with records."""
+import math
 import os
 import re
 import statistics
@@ -118,6 +119,22 @@ class Rate120(client.ClientTest):
         self.assertEqual(len(refreshes), 2)
         for n in refreshes:
             self.assertIn(n, (1200, 1201, 1202))
+
+
+    def test_move_guard_at_120_hz(self):
+        """The jump of 19 Dec was seen at 120 Hz: 3.55 and 4.14 cm in two refreshes of 8.3 ms. A pickup still stops
+        300 ms after it went over the limit, 36 refreshes here."""
+        at = 1 + math.ceil(10e9 / PERIOD) + 300  # PathStart + 300
+        out = self.run_program("FAKE_MOTION120", motion_order(), refreshes=at + 900, hz=120, jump_at=at)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertEqual(len(out.ends), at + 900)
+        self.assertEqual(len(re.findall(r"LAB pose correction 1: 7.7 cm", out.log)), 1)
+        for options, within_ms in (({}, 450), ({"pickup_ms": 1000}, 800)):
+            out = self.run_program("FAKE_MOTION120", motion_order(), refreshes=at + 900, hz=120, pickup_at=at, **options)
+            self.assertEqual(client.EXIT[out.events[-1][2]], "HeadsetMoved")
+            stop = out.ends[-1][0]
+            self.assertGreaterEqual(stop - at, math.ceil(300e6 / PERIOD))
+            self.assertLessEqual((stop - at) * PERIOD, within_ms * 1e6, (options, stop - at))
 
 
 if __name__ == "__main__":

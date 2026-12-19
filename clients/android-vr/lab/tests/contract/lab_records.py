@@ -40,7 +40,7 @@ RECORDS = {
         ("time_ns", "q"), ("value", "q"), ("pose", "pose"), ("type", "I"), ("seq", "I"), ("reserved", "I")]),
 }
 EVENTS = {"MeasureStart": 1, "ClockOffset": 2, "Exit": 3, "Connected": 4, "LocalOrigin": 5, "PathStart": 6}
-EXIT_REASONS = {"EndTime": 1, "HeadsetMoved": 2, "TrackingLost": 3, "Other": 4, "StreamLost": 5, "SessionStopped": 6}
+EXIT_REASONS = {"EndTime": 1, "HeadsetMoved": 2, "TrackingLost": 3, "Other": 4, "StreamLost": 5, "SessionStopped": 6, "TrackingJump": 7}
 # The other enums of lab_records.h, without their "Unknown = 0".
 ENUMS = {
     "RoomSpace": {"Stage": 1, "Local": 2},
