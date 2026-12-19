@@ -6,7 +6,7 @@
 //   fake_headset FOLDER [name=value ...]     the options are in struct Options
 // Writes into FOLDER what the client did: log.txt, packets.csv (tracking), ends.csv (one line per xrEndFrame), and
 // calls.csv (when it made the calls that the records have time stamps for), timing.csv (the FrameTiming reports for
-// the Mac's phase lock).
+// the Mac's phase lock), waits.csv (with xr_lead_us: predicted display time and return of each xrWaitFrame).
 
 #include <Protocol.h>
 #include <android/hardware_buffer.h>
@@ -106,18 +106,25 @@ struct Options
     long strict_parameters = 0; // 1: a keyframe slice without both parameter sets in its buffer puts the codec into
                                 // its error state, as the Quest's decoder seems to do
     long first_input_after_us = 0; // a new codec has its first input buffer only this long after start
-    long codec_start_ms = 0;    // starting a codec after the first one takes so long
+    long codec_start_ms = 0;    // starting a codec after the first one, of the first one's kind, takes so long
     long codec_limit = 0;       // while the first codec exists, no other starts if that makes more than so many
     long cut_first_keyframe = 0; // 1: the first keyframe comes without its VPS (SPS for H.264), as a decoder built in
                                  // the middle of a keyframe gets it
     long codec_stop_ms = 0;     // stopping the first codec takes so long
-    long codec_start_fails = 0; // so many codecs after the first one do not start
+    long codec_start_fails = 0; // so many codecs after the first one, of the first one's kind, do not start. A codec of
+                                // the other kind (an H.264 one after a change from H.265) starts at once and works, so
+                                // that a rebuild that races a codec change always loses to it
     long h264_from = 0;         // the Mac sends H.264 from this frame on (from a keyframe)
     long switch_codec_on_rebuild = 0; // 1: the Mac changes to H.264 as soon as the client asks for a new decoder
     long rebuild_mid_keyframe = 0; // 1: the first keyframe after the client asks for a new decoder is cut after its
                                    // VPS until the new decoder is there
     long answer_keyframes = 0;  // 1: the Mac answers keyframe requests, unless it sent one in the last 200 ms
     long start_mid_gop = 0;     // 1: a new video connection does not start with a keyframe
+    long hz = 90;               // the rate that the fake Mac announces and draws at, and the display's without `rates`
+    long xr_lead_us = 0;        // XrTime runs with the clock, as xrConvertTimespecTimeToTimeKHR has it (CLOCK_MONOTONIC
+                                // + kXrMinusMonotonic): xrWaitFrame returns so long before the predicted display time.
+                                // 0: XrTime counts refreshes from kXrBase
+    long mac_reads_v1 = 0;      // 1: the fake Mac reads FrameTiming as a Mac of version 1 does, the first 24 bytes
 } options;
 
 static std::string folder;
@@ -126,6 +133,7 @@ static FILE* packetFile;
 static FILE* endFile;
 static FILE* callFile;
 static FILE* timingFile;
+static FILE* waitFile;
 static std::mutex logMutex;
 
 static void Log(const char* format, ...)
@@ -145,6 +153,7 @@ static void FlushFiles()
     fflush(endFile);
     fflush(callFile);
     fflush(timingFile);
+    fflush(waitFile);
 }
 
 static int64_t SteadyNs() { return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
@@ -173,7 +182,7 @@ private:
     int64_t start_;
 };
 
-constexpr int64_t kPeriodNs = 11111111;
+static int64_t basePeriodNs = 11111111; // of options.hz
 constexpr int64_t kXrBase = 9000000000000;
 constexpr int64_t kXrMinusMonotonic = 777777777;
 static long refresh = 0;
@@ -183,7 +192,7 @@ static std::thread::id frameThread;
 static std::mutex frameStateMutex;
 static bool OffFrameThread() { return frameThread != std::thread::id{} && std::this_thread::get_id() != frameThread; }
 static std::atomic<long> offThreadLocates{0};
-static int64_t periodNs = kPeriodNs;
+static int64_t periodNs = basePeriodNs;
 static int64_t displayTime = kXrBase;
 static int64_t DisplayTime() { return displayTime; }
 
@@ -332,6 +341,7 @@ extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
 // --- The Mac's end of the connections -------------------------------------------------------------------------------
 
 static std::vector<uint8_t> trackingBytes;
+static std::vector<uint8_t> controlBytes; // what the fake Mac has of the client's control records
 static std::map<int, int> macSockets; // port -> our end
 static bool streamStarts = false;     // as the Mac, a new video connection starts with a keyframe
 
@@ -374,6 +384,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
     close(pair[0]);
     macSockets[port] = pair[1];
     if (port == protocol::TRACKING_PORT) trackingBytes.clear();
+    if (port == protocol::CONTROL_PORT) controlBytes.clear(); // a new connection, even on a reused descriptor
     if (port == protocol::VIDEO_PORT) streamStarts = options.start_mid_gop == 0;
     if (port == protocol::CONTROL_PORT)
     {
@@ -382,7 +393,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
         announce.renderHeight = 1760;
         announce.encodedWidth = 3360;
         announce.encodedHeight = 1760;
-        announce.refreshRateHz = 90;
+        announce.refreshRateHz = (uint32_t)options.hz;
         strcpy(announce.serverName, "fake Mac");
         SendRecord(port, protocol::TcpRecordType::ServerAnnounce, &announce, sizeof(announce));
     }
@@ -525,13 +536,7 @@ static void ReadControl()
     {
         return;
     }
-    static std::vector<uint8_t> bytes;
-    static int lastSocket = -1;
-    if (found->second != lastSocket)
-    {
-        bytes.clear();
-        lastSocket = found->second;
-    }
+    std::vector<uint8_t>& bytes = controlBytes;
     uint8_t buffer[65536];
     ssize_t got;
     while ((got = recv(found->second, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0)
@@ -557,11 +562,13 @@ static void ReadControl()
         if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= protocol::FRAME_TIMING_BASE_SIZE &&
             payload[0] == static_cast<uint8_t>(protocol::ControlType::FrameTiming))
         {
-            protocol::FrameTiming timing;
-            memcpy(&timing, payload, sizeof(timing));
-            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u\n", timing.sequence, timing.refreshes,
+            // As the Mac: the known prefix of a longer report counts, and a shorter one leaves the rest zero.
+            protocol::FrameTiming timing = {};
+            const size_t known = options.mac_reads_v1 ? protocol::FRAME_TIMING_BASE_SIZE : sizeof(timing);
+            memcpy(&timing, payload, std::min<size_t>(header.payloadSize, known));
+            fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u,%d\n", timing.sequence, timing.refreshes,
                     timing.displayPeriodNs, timing.presentationTimeNs, timing.decodedBeforeWakeNs, header.payloadSize,
-                    timing.version);
+                    timing.version, timing.wakeLeadNs);
         }
         if (options.answer_keyframes && header.type == protocol::TcpRecordType::Control &&
             header.payloadSize >= sizeof(protocol::RequestKeyframe) &&
@@ -610,7 +617,7 @@ static void MacFrame()
     }
     static uint32_t frame = 0;
     ++frame;
-    const int64_t timeNs = 5000000000000 + (int64_t)frame * kPeriodNs;
+    const int64_t timeNs = 5000000000000 + (int64_t)frame * basePeriodNs;
     if (options.no_pose_every == 0 || frame % options.no_pose_every != 0)
     {
         protocol::TcpRenderPose pose;
@@ -732,6 +739,8 @@ static long codecsMade = 0;
 static long codecsAlive = 0;
 static bool firstCodecAlive = false;
 
+static bool IsAvc(const std::string& name) { return name.find("avc") != std::string::npos; }
+static int firstCodecKind = -1; // IsAvc of codec 1
 static AMediaCodec* MakeCodec(std::string name, bool refuses)
 {
     std::lock_guard<std::mutex> lock(decoderMutex);
@@ -739,11 +748,14 @@ static AMediaCodec* MakeCodec(std::string name, bool refuses)
     codec->number = ++codecsMade;
     ++codecsAlive;
     firstCodecAlive = firstCodecAlive || codec->number == 1;
-    Log("FAKE codec %ld made", codec->number);
+    if (codec->number == 1) firstCodecKind = IsAvc(codec->name);
+    Log("FAKE codec %ld made: %s", codec->number, codec->name.c_str());
     return codec;
 }
 
 static bool Faulty(const AMediaCodec* codec) { return codec->number == 1; }
+// Slow and failing starts are for the new decoders of a rebuild: those of the first codec's kind.
+static bool SlowKind(const AMediaCodec* codec) { return codec->number > 1 && (int)IsAvc(codec->name) == firstCodecKind; }
 
 extern "C"
 {
@@ -775,7 +787,7 @@ media_status_t AMediaCodec_configure(AMediaCodec* codec, const AMediaFormat* for
 }
 media_status_t AMediaCodec_start(AMediaCodec* codec)
 {
-    if (codec->number > 1 && options.codec_start_ms)
+    if (SlowKind(codec) && options.codec_start_ms)
     {
         Log("FAKE codec %ld starts slowly", codec->number);
         std::this_thread::sleep_for(std::chrono::milliseconds(options.codec_start_ms));
@@ -783,7 +795,7 @@ media_status_t AMediaCodec_start(AMediaCodec* codec)
     {
         std::lock_guard<std::mutex> lock(decoderMutex);
         static long startsFailed = 0;
-        if (codec->number > 1 && startsFailed < options.codec_start_fails)
+        if (SlowKind(codec) && startsFailed < options.codec_start_fails)
         {
             ++startsFailed;
             Log("FAKE codec %ld does not start", codec->number);
@@ -1101,6 +1113,15 @@ static XrResult ConvertTime(XrInstance, const struct timespec* time, XrTime* xrT
               (options.offset_jump_at != 0 && refresh >= options.offset_jump_at ? 5000000 : 0);
     return XR_SUCCESS;
 }
+// Now in XrTime, as ConvertTime gives it.
+static int64_t XrNow()
+{
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    XrTime xrTime;
+    ConvertTime(XR_NULL_HANDLE, &now, &xrTime);
+    return xrTime;
+}
 static float displayRate = 72, requestedRate = 72;
 static long rateChangeAt = 0;
 static int64_t rateChangeNs = 0;
@@ -1242,13 +1263,13 @@ XrResult xrPollEvent(XrInstance, XrEventDataBuffer* event)
 XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
 {
     if (frameThread == std::thread::id{}) frameThread = std::this_thread::get_id();
-    const long late = options.real_time ? std::min<long>(options.mac_late_us, kPeriodNs / 1000) : 0;
+    const long late = options.real_time ? std::min<long>(options.mac_late_us, basePeriodNs / 1000) : 0;
     if (late > 0) usleep(late);
     MacFrame();
     std::unique_lock<std::mutex> frameStateLock(frameStateMutex);
     ++refresh;
     frameStateLock.unlock();
-    if (options.real_time) usleep(kPeriodNs / 1000 - late);
+    if (options.real_time) usleep(basePeriodNs / 1000 - late);
     if (refresh % 400 == 0) usleep(40000); // this headset is fast: let the thread that writes the records keep up
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
@@ -1267,10 +1288,19 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     }
     displayTime += periodNs;
     if (options.boot_follows) bootJumpNs += periodNs;
+    if (options.xr_lead_us != 0)
+    {
+        displayTime = XrNow() + options.xr_lead_us * 1000;
+    }
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
     state->shouldRender = IsDrawn(refresh) ? XR_TRUE : XR_FALSE;
     viewsLocated = spacesLocated = jointsLocated = 0;
+    if (options.xr_lead_us != 0)
+    {
+        // The client's wake-up comes a little after this.
+        fprintf(waitFile, "%" PRId64 ",%" PRId64 "\n", (int64_t)state->predictedDisplayTime, XrNow());
+    }
     return XR_SUCCESS;
 }
 XrResult xrBeginFrame(XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; }
@@ -1394,16 +1424,19 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us)};
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
+        OPTION(xr_lead_us), OPTION(mac_reads_v1)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
         const size_t equals = text.find('=');
         *names.at(text.substr(0, equals)) = std::stol(text.substr(equals + 1));
     }
+    basePeriodNs = periodNs = (int64_t)std::llround(1e9 / (double)options.hz);
     logFile = fopen((folder + "/log.txt").c_str(), "w");
     packetFile = fopen((folder + "/packets.csv").c_str(), "w");
     timingFile = fopen((folder + "/timing.csv").c_str(), "w");
+    waitFile = fopen((folder + "/waits.csv").c_str(), "w");
     callFile = fopen((folder + "/calls.csv").c_str(), "w");
     endFile = fopen((folder + "/ends.csv").c_str(), "w");
 

@@ -4078,6 +4078,7 @@ void XrApp::SendFrameTiming()
         return;
     }
     frameTimingPending_ = false;
+    static_assert(sizeof(pendingFrameTiming_) == protocol::FRAME_TIMING_V2_SIZE, "FrameTiming version 2 is 32 bytes");
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
     if (usbAdb)
     {
@@ -4760,6 +4761,28 @@ void XrApp::RunFrame()
         LOGE("xrWaitFrame failed: %d", waitResult);
         return;
     }
+    // How far ahead of its display time the runtime woke us, for FrameTiming v2. Lab builds measure XrTime against
+    // steady_clock once (XR_KHR_convert_timespec_time, as for the ClockOffset events). Otherwise, and if that fails, the
+    // Quest's XrTime is taken to count CLOCK_MONOTONIC as steady_clock does; a runtime on another clock gives a lead
+    // outside 1-200 ms, and no lead is sent.
+    int64_t xrMinusSteadyNs = 0;
+#if OXRSYS_LAB
+    if (!xrMinusSteadyKnown_ && xrConvertTimespecTimeToTimeKHR_ != nullptr)
+    {
+        timespec monotonic = {};
+        clock_gettime(CLOCK_MONOTONIC, &monotonic);
+        const int64_t steadyNs = SteadyClockNowNs();
+        XrTime xrTime = 0;
+        if (XR_SUCCEEDED(xrConvertTimespecTimeToTimeKHR_(instance_, &monotonic, &xrTime)))
+        {
+            xrMinusSteadyNs_ = xrTime - steadyNs;
+            xrMinusSteadyKnown_ = true;
+            LOGI("XrTime minus steady_clock: %lld ns", static_cast<long long>(xrMinusSteadyNs_));
+        }
+    }
+    xrMinusSteadyNs = xrMinusSteadyNs_;
+#endif
+    frameWakeLeadNs_ = frameState.predictedDisplayTime - (frameWakeNs_ + xrMinusSteadyNs);
 
     if (frameState.predictedDisplayPeriod > 0)
     {
@@ -5328,8 +5351,17 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                         presentedVideoFrame_.texture = videoTexture_;
                         // For the Mac's phase lock: how long before this refresh's wake-up the picture came
                         // out of the decoder. Sent after xrEndFrame.
-                        if (frame.localDecoderOutputTimeNs > 0 && frameWakeNs_ > 0 &&
-                            predictedDisplayPeriodNs_ > 0)
+                        // None while the display still switches to the rate asked for (the Quest's starts at
+                        // 72 Hz): every report carries the period of the rate the stream runs at. After the wait
+                        // for the switch is over, the rate the display really has.
+                        const bool rateKnown =
+                            predictedDisplayPeriodNs_ > 0 &&
+                            quest_refresh::IsSettled(
+                                requestedRefreshRateHz_,
+                                quest_refresh::RoundToHz(1.0e9f / static_cast<float>(predictedDisplayPeriodNs_)),
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - refreshRequestTime_).count());
+                        if (frame.localDecoderOutputTimeNs > 0 && frameWakeNs_ > 0 && rateKnown)
                         {
                             const int64_t beforeWakeNs = frameWakeNs_ - frame.localDecoderOutputTimeNs;
                             if (beforeWakeNs > -1000000000LL && beforeWakeNs < 1000000000LL)
@@ -5342,6 +5374,17 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                                 pendingFrameTiming_.presentationTimeNs = frame.presentationTimeUs * 1000;
                                 pendingFrameTiming_.decodedBeforeWakeNs = static_cast<int32_t>(beforeWakeNs);
                                 pendingFrameTiming_.sequence = frameTimingSequence_++;
+                                if (frameWakeLeadNs_ >= 1000000 && frameWakeLeadNs_ <= 200000000)
+                                {
+                                    pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(frameWakeLeadNs_);
+                                }
+                                else if (!frameWakeLeadWarned_)
+                                {
+                                    frameWakeLeadWarned_ = true;
+                                    LOGW("Wake lead %lld ns is outside 1-200 ms: FrameTiming goes without it (XrTime on "
+                                         "another clock?)",
+                                         static_cast<long long>(frameWakeLeadNs_));
+                                }
                                 frameTimingPending_ = true;
                             }
                         }

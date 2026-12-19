@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
 # Builds one lab package without downloads: lab/build.sh motion|plain|normal [more Gradle options]
+# LAB_DISPLAY_RATE_HZ=120: a lab package that asks for 120 Hz at the start, in app/build/lab/<mode>-120hz.
 #   motion  records and path    net.demonixis.oxrsys.android.labdev
 #   plain   records, no path    net.demonixis.oxrsys.android.labdevplain
 #   normal  the normal app, only to compare with
@@ -13,10 +14,11 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 MODE="${1:-}"
 case "$MODE" in
-  motion) SWITCHES=(-PoxrsysLab=true -PoxrsysLabMotion=true) ID=$STOCK_ID.labdev NAME="OXRSys LAB MOTION" ;;
-  plain) SWITCHES=(-PoxrsysLab=true) ID=$STOCK_ID.labdevplain NAME="OXRSys Lab $(sed -n 's/^OXRSYS_VERSION *= *//p' "$REPO_DIR/config/OXRSysVersion.xcconfig")" ;;
+  motion) SWITCHES=(-PoxrsysLab=true -PoxrsysLabMotion=true -PoxrsysAndroidDisplayRefreshRateHz=$LAB_DISPLAY_RATE_HZ)
+    ID=$STOCK_ID.labdev NAME="OXRSys LAB MOTION" ;;
+  plain) SWITCHES=(-PoxrsysLab=true -PoxrsysAndroidDisplayRefreshRateHz=$LAB_DISPLAY_RATE_HZ) ID=$STOCK_ID.labdevplain NAME="OXRSys Lab $(sed -n 's/^OXRSYS_VERSION *= *//p' "$REPO_DIR/config/OXRSysVersion.xcconfig")" ;;
   normal) SWITCHES=() ID=$STOCK_ID NAME="" ;;
-  *) sed -n '3,12p' "$0"; exit 2 ;;
+  *) sed -n '3,13p' "$0"; exit 2 ;;
 esac
 UNITY_JAVA=/Applications/Unity/Hub/Editor/6000.3.30f1/PlaybackEngines/AndroidPlayer/OpenJDK
 export JAVA_HOME="${LAB_JAVA_HOME:-$UNITY_JAVA}" ANDROID_HOME="$SDK"
@@ -27,6 +29,7 @@ echo "$BLOCKED"
 grep -q "is blocked" <<<"$BLOCKED" || { echo "ERROR: the firewall does not block this Java, nothing was started"; exit 1; }
 
 OUT="$CLIENT_DIR/app/build/lab/$MODE"
+[ "$MODE" = normal ] || [ "$LAB_DISPLAY_RATE_HZ" = 90 ] || OUT="$OUT-${LAB_DISPLAY_RATE_HZ}hz"
 mkdir -p "$OUT"
 MARK="oxrsys-lab-build-$$"
 LISTENERS="$OUT/listeners.txt"
@@ -69,8 +72,24 @@ while kill -0 "$GRADLE" 2>/dev/null; do
 done
 wait "$GRADLE" || { tail -40 "$OUT/gradle.log"; echo "ERROR: Gradle failed, see $OUT/gradle.log"; exit 1; }
 
-# The display rate that the native code of this package asks for at the start.
-CACHE="$(grep -l "^OXRSYS_ANDROID_APP_ID:STRING=$ID\$" "$CLIENT_DIR"/app/.cxx/*/*/arm64-v8a/CMakeCache.txt | xargs ls -t | head -1)"
+# The display rate that the native code of this package asks for at the start: from the CMake cache of the build
+# whose library is in the package (same ELF build ID). The newest cache need not be it: Gradle leaves an up-to-date
+# build of another rate untouched.
+build_id() { { "$NDK_BIN/llvm-readelf" -n "$1" 2>/dev/null || true; } | sed -n 's/.*Build ID: //p'; }
+PACKAGED_SO="$OUT/packaged-liboxrsys_android.so"
+unzip -p "$CLIENT_DIR/app/build/outputs/apk/optimizedRelease/app-optimizedRelease.apk" lib/arm64-v8a/liboxrsys_android.so \
+  >"$PACKAGED_SO" || true
+PACKAGED_ID="$(build_id "$PACKAGED_SO")"
+rm -f "$PACKAGED_SO"
+[ -n "$PACKAGED_ID" ] || { echo "FAIL the package has no native library with a build ID"; exit 1; }
+CACHE=""
+for SO in "$CLIENT_DIR"/app/build/intermediates/cxx/*/*/obj/arm64-v8a/liboxrsys_android.so; do
+  [ "$(build_id "$SO")" = "$PACKAGED_ID" ] || continue
+  HASH="$(basename "$(dirname "$(dirname "$(dirname "$SO")")")")"
+  CACHE="$(ls "$CLIENT_DIR"/app/.cxx/*/"$HASH"/arm64-v8a/CMakeCache.txt 2>/dev/null || true)"
+done
+[ -n "$CACHE" ] || { echo "FAIL the native build of the package is not found"; exit 1; }
+grep -q "^OXRSYS_ANDROID_APP_ID:STRING=$ID\$" "$CACHE" || { echo "FAIL the package's native build is not for $ID"; exit 1; }
 RATE="$(sed -n 's/^OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ:STRING=//p' "$CACHE")"
 WANT=72; [ "$MODE" = normal ] || WANT=$LAB_DISPLAY_RATE_HZ
 [ "$RATE" = "$WANT" ] || { echo "FAIL the package asks for $RATE Hz at the start, not $WANT Hz"; exit 1; }
