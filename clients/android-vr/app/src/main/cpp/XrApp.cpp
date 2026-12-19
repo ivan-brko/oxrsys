@@ -3645,6 +3645,15 @@ void XrApp::SendClientConnect(const char* serverIp)
         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH |
             protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA;
     }
+#if OXRSYS_LAB
+    if (lab::Perf().samplePhase)
+    {
+        // A new connection: nothing of the last one's samples and reports counts.
+        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_LAB_SAMPLE_PHASE;
+        std::lock_guard<std::mutex> lock(samplePhaseMutex_);
+        samplePhase_.Reset();
+    }
+#endif
     connect.audioSampleRateHz = 48000;
     strncpy(connect.deviceName, headsetSystemName_, sizeof(connect.deviceName) - 1);
     connect.deviceName[sizeof(connect.deviceName) - 1] = '\0';
@@ -3850,6 +3859,18 @@ void XrApp::HandleControlPayload(const uint8_t* data, size_t size)
             hasPendingHaptics_[command.hand] = true;
         }
     }
+#if OXRSYS_LAB
+    else if (type == protocol::ControlType::SamplePhase && size >= protocol::SAMPLE_PHASE_BASE_SIZE &&
+             lab::Perf().samplePhase)
+    {
+        // A later, longer version: the known prefix counts.
+        protocol::SamplePhase report = {};
+        memcpy(&report, data, std::min(size, sizeof(report)));
+        const int64_t periodNs = samplePhasePeriodNs_.load();
+        std::lock_guard<std::mutex> lock(samplePhaseMutex_);
+        samplePhase_.OnReport(report, periodNs, SteadyClockNowNs());
+    }
+#endif
 }
 
 void XrApp::ApplyPendingHaptics()
@@ -7413,14 +7434,34 @@ bool XrApp::LocateTrackingSample(XrTime target, protocol::TrackingPacket* packet
     return true;
 }
 
+#if OXRSYS_LAB
+// For the lab word "samplephase": the sample went (its records' sent_ns; 0 when the send failed).
+void XrApp::NoteSampleSent(const lab::QuestSample& sample, int64_t anchorNs, int64_t dueNs, bool extra)
+{
+    if (!lab::Perf().samplePhase || sample.sent_ns == 0)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(samplePhaseMutex_);
+    samplePhase_.NoteSent(sample.id, sample.sent_ns, anchorNs, dueNs, extra);
+}
+#endif
+
 // Sends the frame loop's sample of each refresh at once, then OXRSYS_TRACKING_SAMPLES_PER_REFRESH - 1 more, evenly
-// spaced after it. A newer refresh ends the series early. Each sample is predicted as far ahead as the frame loop's
-// (to the refresh's display time), and its id, the packet's timestampNs, is that predicted time: unique and growing.
+// spaced after it (with the lab word "samplephase", one of them where the Mac's reports say it arrives just before the
+// Mac's pose read, SamplePhase.h). A newer refresh ends the series early. Each sample is predicted as far ahead as the
+// frame loop's (to the refresh's display time), and its id, the packet's timestampNs, is that predicted time: unique and
+// growing.
 void XrApp::TrackingThreadMain()
 {
     constexpr int kSamples = OXRSYS_TRACKING_SAMPLES_PER_REFRESH;
 #if OXRSYS_LAB_MOTION
     lab::Injector injector; // this thread's own: it keeps the last valid eyes of this thread's samples
+#endif
+#if OXRSYS_LAB
+    uint32_t phasedRefreshes = 0;
+    uint32_t evenRefreshes = 0;
+    int64_t samplePhaseLogNs = 0;
 #endif
     uint64_t seenSerial = 0;
     std::unique_lock<std::mutex> lock(trackingThreadMutex_);
@@ -7448,13 +7489,42 @@ void XrApp::TrackingThreadMain()
 #if OXRSYS_LAB
         lab::QuestSample sample = refresh.sample;
         SendTrackingPacket(packet, &sample);
+        NoteSampleSent(sample, refresh.sampleNs, refresh.sampleNs, false);
 #else
         SendTrackingPacket(packet);
 #endif
 
+        // When the others are due, from the frame loop's sample: evenly spaced, or as the Mac's reports say.
+        std::array<int64_t, 8> offsets = {};
+        for (int k = 1; k < kSamples; ++k)
+        {
+            offsets[k - 1] = refresh.periodNs * k / kSamples;
+        }
+#if OXRSYS_LAB
+        if (lab::Perf().samplePhase && kSamples > 1 && refresh.periodNs > 0)
+        {
+            samplePhasePeriodNs_.store(refresh.periodNs);
+            const int64_t nowNs = SteadyClockNowNs();
+            std::lock_guard<std::mutex> phaseLock(samplePhaseMutex_);
+            ++(samplePhase_.Plan(refresh.periodNs, nowNs, kSamples, offsets.data()) ? phasedRefreshes : evenRefreshes);
+            if (nowNs >= samplePhaseLogNs)
+            {
+                const oxr::sample_phase::SchedulerStats& stats = samplePhase_.Stats();
+                LOGI("LAB samplephase phase_us=%lld send_cost_us=%lld offsets_us=%lld,%lld reports_used=%u "
+                     "unknown=%u refused=%u phased_refreshes=%u even_refreshes=%u",
+                     static_cast<long long>(samplePhase_.PhaseNs(refresh.periodNs, nowNs) / 1000),
+                     static_cast<long long>(samplePhase_.SendCostNs() / 1000),
+                     static_cast<long long>(offsets[0] / 1000), static_cast<long long>(offsets[1] / 1000),
+                     stats.reportsUsed, stats.reportsUnknownSample, stats.reportsRefused, phasedRefreshes,
+                     evenRefreshes);
+                samplePhaseLogNs = nowNs + 10'000'000'000LL;
+            }
+        }
+#endif
+
         for (int k = 1; k < kSamples && refresh.periodNs > 0; ++k)
         {
-            const int64_t dueNs = refresh.sampleNs + refresh.periodNs * k / kSamples;
+            const int64_t dueNs = refresh.sampleNs + offsets[k - 1];
             lock.lock();
             const bool newer = trackingThreadWake_.wait_for(
                 lock, std::chrono::nanoseconds(std::max<int64_t>(dueNs - SteadyClockNowNs(), 0)), [&] {
@@ -7507,6 +7577,7 @@ void XrApp::TrackingThreadMain()
             extra.sample_ns = sampleNs;
             extra.view_state_flags = viewStateFlags;
             SendTrackingPacket(packet, &extra);
+            NoteSampleSent(extra, refresh.sampleNs, dueNs, true);
 #else
             SendTrackingPacket(packet);
 #endif

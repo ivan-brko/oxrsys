@@ -102,6 +102,8 @@ struct Options
     long boot_jump_pass = 0;    // like boot_jump_at, counted in passes of the main loop
     long low_latency = 1;       // components by name: 1 exist, 0 do not exist, 2 exist and refuse every format
     long mac_late_us = 0;       // with real_time: the Mac draws this long into the refresh instead of at its start
+    long mac_sample_phase_us = 0; // > 0: every frame the Mac sends a SamplePhase report that puts a sample this long
+                                  // after the frame loop's (it names the frame loop's sample of the refresh just drawn)
     // Decoders that stop working. Only the first codec of the process has these faults; a new one works.
     long codec_error_at = 0;    // from the n-th input buffer asked for, every call returns AMEDIA_ERROR_UNKNOWN
     long codec_stuck_at = 0;    // from the n-th input buffer asked for, nothing comes out any more
@@ -714,6 +716,12 @@ static void ReadControl()
             return;
         }
         const uint8_t* payload = bytes.data() + sizeof(header);
+        if (header.type == protocol::TcpRecordType::ClientConnect && header.payloadSize >= protocol::CLIENT_CONNECT_BASE_SIZE)
+        {
+            protocol::ClientConnect connect = {};
+            memcpy(&connect, payload, std::min<size_t>(header.payloadSize, sizeof(connect)));
+            Log("FAKE client capabilities 0x%x", connect.clientCapabilities);
+        }
         if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= protocol::FRAME_TIMING_BASE_SIZE &&
             payload[0] == static_cast<uint8_t>(protocol::ControlType::FrameTiming))
         {
@@ -774,6 +782,19 @@ static void MacFrame()
         return;
     }
     packet = last;
+    if (options.mac_sample_phase_us > 0 && macSockets.count(protocol::CONTROL_PORT) != 0)
+    {
+        // As a Mac whose read came (phase + margin) after the arrival of the frame loop's sample: the client should
+        // send one phase after it. Sent whether or not the client asked, as a Mac that ignored the capability would.
+        static uint32_t sequence = 0;
+        protocol::SamplePhase report;
+        report.sequence = sequence++;
+        report.sampleId = DisplayTime();
+        report.marginNs = 300000;
+        report.readAfterArrivalNs = (int32_t)(options.mac_sample_phase_us * 1000 + report.marginNs);
+        report.framePeriodNs = (uint32_t)basePeriodNs;
+        SendRecord(protocol::CONTROL_PORT, protocol::TcpRecordType::Control, &report, sizeof(report));
+    }
     if (macSockets.count(protocol::VIDEO_PORT) == 0 || IsSilent())
     {
         return;
@@ -2259,7 +2280,7 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(hz),
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(mac_sample_phase_us), OPTION(hz),
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),

@@ -126,6 +126,9 @@ enum ClientCapabilityFlags : uint32_t
     CLIENT_CAPABILITY_TEN_BIT_ENCODING = 0x00000400, // client can decode HEVC Main10
     CLIENT_CAPABILITY_FOVEATION_EYE_CENTER = 0x00000800, // client decodes eye-centred foveation
     CLIENT_CAPABILITY_CONTROL_REPLIES = 0x00001000, // client handles StreamIdle and ConnectResult
+    // Lab value, far from the upstream sequence: the client places a tracking sample just before the Mac's pose read
+    // when the Mac sends SamplePhase (lab word "samplephase"). A server that does not know the bit ignores it.
+    CLIENT_CAPABILITY_LAB_SAMPLE_PHASE = 0x40000000,
 };
 
 enum ClientCodecCapabilityFlags : uint32_t
@@ -479,6 +482,7 @@ enum class ControlType : uint8_t
     StreamConfigAck = 0x87,    // Client → Server: decoder accepted/rejected the update
     // Lab value, far from the upstream sequence so that a new upstream type does not collide with it.
     FrameTiming = 0xA1,        // Client → Server: when a shown picture was decoded against the refresh (phase_sync)
+    SamplePhase = 0xA2,        // Server → Client: when the Mac read its pose, against the newest sample (sample_phase)
 };
 
 enum StreamConfigUpdateFlags : uint32_t
@@ -599,6 +603,27 @@ struct FrameTiming
 
 constexpr uint32_t FRAME_TIMING_BASE_SIZE = 24; // version 1; a Mac reads what it knows of a longer report
 constexpr uint32_t FRAME_TIMING_V2_SIZE = 32;
+
+// Sent by the server for each frame's pose read (the first xrLocateViews of a display time), on the control channel,
+// only to a client that advertises CLIENT_CAPABILITY_LAB_SAMPLE_PHASE and only with sample_phase on. A client that
+// does not know the type drops it. Both times are differences on one clock, so no relation between the clocks is
+// needed: the sample sampleId arrived readAfterArrivalNs before the pose read (Mac clock); a sample sent
+// readAfterArrivalNs - marginNs after sampleId (client clock) would have arrived marginNs before the read, if the cable
+// took as long. Fields after SAMPLE_PHASE_BASE_SIZE may be appended later; a receiver reads what it knows.
+struct SamplePhase
+{
+    ControlType type = ControlType::SamplePhase;
+    uint8_t version = 1;
+    uint16_t reserved = 0;
+    uint32_t sequence = 0;           // counts the reports of one connection
+    int64_t sampleId = 0;            // TrackingPacket.timestampNs of the newest sample the pose read had
+    int32_t readAfterArrivalNs = 0;  // Mac clock: the pose read minus that sample's arrival (>= 0)
+    int32_t marginNs = 0;            // how long before the pose read the Mac wants a sample to arrive
+    uint32_t framePeriodNs = 0;      // the Mac's frame period
+    uint32_t reserved2 = 0;
+};
+
+constexpr uint32_t SAMPLE_PHASE_BASE_SIZE = 32;
 
 struct StreamConfigAck
 {
