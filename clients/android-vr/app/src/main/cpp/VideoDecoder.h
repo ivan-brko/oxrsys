@@ -11,6 +11,7 @@
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <mutex>
+#include <string>
 #include <Protocol.h>
 #include <thread>
 #include <vector>
@@ -131,6 +132,12 @@ public:
     // none. Off again: the next Initialize makes an image reader.
     void UseSurface(bool on) { surfaceMode_ = on; }
     bool UsesSurface() const { return surfaceMode_; }
+    // Lab option "surface": what the last codec's frame-rendered callback said, as in its log line ("" before one).
+    static std::string SurfaceRenderedState()
+    {
+        std::lock_guard<std::mutex> lock(labRenderedStateMutex_);
+        return labRenderedState_;
+    }
 #endif
 
     bool IsInitialized() const { return codec_ != nullptr; }
@@ -187,6 +194,8 @@ private:
 #if OXRSYS_LAB
     std::atomic<bool> labBufferLogged_{false};
     bool surfaceMode_ = false;
+    static inline std::mutex labRenderedStateMutex_; // Prepare is static; one codec writes into the surface at a time
+    static inline std::string labRenderedState_;
     ANativeWindow* surface_ = nullptr; // of codec_
     void ReleaseIntoSurface(ssize_t bufferIndex, int64_t ptsUs, int64_t outputNs);
     static void OnSurfaceRendered(AMediaCodec* codec, void* context, int64_t mediaTimeUs, int64_t systemNano);

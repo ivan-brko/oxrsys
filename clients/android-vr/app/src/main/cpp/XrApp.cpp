@@ -5371,8 +5371,10 @@ void XrApp::RunFrame()
                 std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
                 if (videoDecoder_ && videoDecoder_->UsesSurface() && videoDecoder_->IsInitialized())
                 {
-                    LOGI("LAB surface: the decoder writes into the surface swapchain, max %ux%u (again)",
-                         videoDecoder_->GetMaxWidth(), videoDecoder_->GetMaxHeight());
+                    LOGI("LAB surface: the decoder writes into the surface swapchain, max %ux%u (again); frame-rendered "
+                         "callback %s",
+                         videoDecoder_->GetMaxWidth(), videoDecoder_->GetMaxHeight(),
+                         videoDecoder_->SurfaceRenderedState().c_str());
                 }
             }
             labStats += " " + lab::Surface().Report();

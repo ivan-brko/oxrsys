@@ -6,6 +6,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/api-level.h>
+#include <cstdio>
 #include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
@@ -453,18 +454,23 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
         static void* const mediaNdk = fromDefault != nullptr ? nullptr : dlopen("libmediandk.so", RTLD_NOW);
         static void* const fromLibrary = mediaNdk != nullptr ? dlsym(mediaNdk, kSetRendered) : nullptr;
         const auto setRendered = reinterpret_cast<SetRendered>(fromDefault != nullptr ? fromDefault : fromLibrary);
+        // The line again with every stats line (XrApp): logcat may have dropped this one by the end of a run.
+        char state[128];
         if (setRendered == nullptr)
         {
-            LOGI("LAB surface: frame-rendered callback not found (API level %d, libmediandk %s)",
-                 android_get_device_api_level(), mediaNdk != nullptr ? "opened" : "not opened");
+            snprintf(state, sizeof(state), "not found (API level %d, libmediandk %s)", android_get_device_api_level(),
+                     mediaNdk != nullptr ? "opened" : "not opened");
         }
         else
         {
             const media_status_t rendered = setRendered(newCodec, OnSurfaceRendered, nullptr);
-            LOGI("LAB surface: frame-rendered callback %s (%d, found %s, API level %d)",
-                 rendered == AMEDIA_OK ? "set" : "refused", static_cast<int>(rendered),
-                 fromDefault != nullptr ? "by default" : "in libmediandk", android_get_device_api_level());
+            snprintf(state, sizeof(state), "%s (%d, found %s, API level %d)", rendered == AMEDIA_OK ? "set" : "refused",
+                     static_cast<int>(rendered), fromDefault != nullptr ? "by default" : "in libmediandk",
+                     android_get_device_api_level());
         }
+        LOGI("LAB surface: frame-rendered callback %s", state);
+        std::lock_guard<std::mutex> stateLock(labRenderedStateMutex_);
+        labRenderedState_ = state;
     }
     // What the component took from the format: keys it does not know are usually left out here.
     AMediaFormat* labInput = AMediaCodec_getInputFormat(newCodec);

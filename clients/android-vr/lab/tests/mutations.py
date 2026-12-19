@@ -500,8 +500,10 @@ FAULTS = [
      "submissions_.front().display_ns - latchLeadNs_ <= nowNs", "submissions_.front().display_ns - kSurfaceLatchLeadNs <= nowNs"),
     ("perf: lead up to 99 ms", "parts", "LabPerf.cpp", "std::stoi(ms) > 20)", "std::stoi(ms) > 99)"),
     ("surface: the decoder's line only once", "surface.Surface.test_runtime_metrics_with_the_stats", "XrApp.cpp",
-     "                    LOGI(\"LAB surface: the decoder writes into the surface swapchain, max %ux%u (again)\",",
-     "                    if (false) LOGI(\"LAB surface: the decoder writes into the surface swapchain, max %ux%u (again)\","),
+     "                    LOGI(\"LAB surface: the decoder writes into the surface swapchain, max %ux%u (again); frame-rendered \"",
+     "                    if (false) LOGI(\"LAB surface: the decoder writes into the surface swapchain, max %ux%u (again); frame-rendered \""),
+    ("surface: callback state not with the stats", "surface.Surface.test_runtime_metrics_with_the_stats",
+     "VideoDecoder.cpp", "        labRenderedState_ = state;\n", ""),
     ("metrics: not with the stats", "surface.Surface.test_runtime_metrics_with_the_stats", "XrApp.cpp",
      "        labStats += LabMetricsText();\n", ""),
 ]

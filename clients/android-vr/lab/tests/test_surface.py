@@ -289,8 +289,8 @@ class Surface(ClientTest):
         self.assertTrue(stats)
         self.assertIn(" surface_released=", stats[0])
         # The decoder's line again with every stats line: logcat may have dropped the first by the end of a run.
-        self.assertEqual(out.log.count("LAB surface: the decoder writes into the surface swapchain, max 3360x2200 (again)"),
-                         len(stats))
+        self.assertEqual(out.log.count("LAB surface: the decoder writes into the surface swapchain, max 3360x2200 (again); "
+                                       "frame-rendered callback set (0, found by default, API level 34)"), len(stats))
         self.assertTrue(stats[0].endswith("meta:app/motion_to_photon_latency=1.500 meta:compositor/dropped_frame_count=3"))
         out = self.run_with("metrics", **dict(ON_TIME, refreshes=1000))
         self.assertIn("LAB metrics not started: no XR_META_performance_metrics", out.log)
