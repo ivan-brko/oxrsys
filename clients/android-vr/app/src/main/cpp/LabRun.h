@@ -72,9 +72,9 @@ public:
     void SetWarmup(int64_t warmupS) { warmupS_ = warmupS; }
     // With the path on the headset lies still. Without it someone may wear the headset and move.
     void SetMustLieStill(bool mustLieStill) { mustLieStill_ = mustLieStill; }
-    // Lab word allow3dof: steady needs orientation valid and tracked only; movement is then judged by the position only
-    // while it is tracked, and by the orientation always.
-    void SetAllow3dof(bool allow3dof) { allow3dof_ = allow3dof; }
+    // Lab word allow3dof: until the first refresh with a tracked position, steady needs orientation valid and tracked
+    // only, and only turns count. That refresh starts the 10 s again; from then on as without the word.
+    void SetAllow3dof(bool allow3dof) { threeDofRun_ = allow3dof; }
     // Once per refresh, with the real headset and OpenXR's view state flags. Steady means for 10 s in every refresh:
     // valid, or fully tracked and not moved if the headset must lie still.
     void OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
@@ -96,8 +96,8 @@ public:
 private:
     int64_t warmupS_ = 0;
     bool mustLieStill_ = false;
-    bool allow3dof_ = false;
-    bool steadyPositionKnown_ = false; // steadyHead_ was taken with its position tracked
+    bool threeDofRun_ = false;  // allow3dof, and no position tracked yet
+    bool threeDofSeen_ = false; // and a refresh counted as tracked without it
     bool pictureShown_ = false;
     bool steady_ = false;
     int64_t steadySinceNs_ = 0;
@@ -122,6 +122,9 @@ public:
     void SetAllow3dof(bool allow3dof)
     {
         allow3dof_ = allow3dof;
+#if OXRSYS_LAB_MOTION
+        threeDofRun_ = allow3dof;
+#endif
         startClock_.SetAllow3dof(allow3dof);
     }
     // The decoder fault that the accepted order asks for. None without an order.
@@ -173,7 +176,6 @@ private:
 
     bool active_ = false;
     bool allow3dof_ = false;
-    bool threeDof_ = false; // with allow3dof: the last tracked refresh had no tracked position
     DecoderFault decoderFault_ = DecoderFault::None;
     QuestFileHeader header_;
     int64_t endDeadlineNs_ = 0; // CLOCK_BOOTTIME
@@ -189,9 +191,13 @@ private:
     // After the stop was armed: re-bases startHead_ after a correction of the tracking, and ends the run if there are
     // too many of them.
     void FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHead);
-    // Where a reference pose was taken without a tracked position: takes the position of the first refresh that has
-    // one. Then the 5 cm count from there.
-    void TakePositionsIfKnown(const Pose& realHead);
+    // allow3dof: the first tracked position in a run that was 3DOF from its start. After arming the run ends as
+    // TrackingLost; before, the run goes on as without the word.
+    void EndThreeDof(uint32_t viewStateFlags);
+    // allow3dof: "LAB tracking 3DOF|6DOF: view_state_flags n, changes k", at most once a second.
+    void LogTrackingMode(int64_t displayNs, uint32_t viewStateFlags);
+    // allow3dof, armed in 3DOF: the turn from the armed pose every 10 s, to measure the drift of the IMU.
+    void LogThreeDofDrift(int64_t displayNs, const Pose& realHead);
     // Over 5 cm or 10 degrees from startHead_: ends the run once that has lasted kMovedForNs.
     void CheckLastingMovement(int64_t displayNs, const Pose& realHead);
     void ApplySpaceChange(int64_t displayNs);
@@ -211,8 +217,13 @@ private:
     Change movedFirst_;              // in that refresh
     bool retakeStartHead_ = false;   // after a change of the reference space without its pose
     bool positionTracked_ = false;   // in the present refresh: position valid and tracked
-    bool startPositionKnown_ = false; // startHead_ was taken with its position tracked
-    bool firstPositionKnown_ = false; // firstHead_ too
+    bool threeDofRun_ = false;       // allow3dof, and no position tracked yet in this run
+    bool threeDofSeen_ = false;      // and a refresh counted as tracked without it
+    int lastMode_ = 0;               // 3 or 6 for the logs, 0 before the first
+    int loggedMode_ = 0;
+    int modeChanges_ = 0;
+    int64_t modeLoggedNs_ = 0;
+    int64_t driftLoggedNs_ = 0;
     bool spaceChangePending_ = false;
     int64_t spaceChangeNs_ = 0;
     bool spaceChangePoseValid_ = false;

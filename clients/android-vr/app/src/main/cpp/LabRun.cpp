@@ -53,6 +53,10 @@ constexpr int kJumpFramesLimit = 2;
 constexpr double kJumpMetresPerFrame = 0.02;
 constexpr double kJumpDegreesLimit = 2.0;
 constexpr int64_t kNeighbourNs = 20000000; // longer from one refresh to the next is a gap
+#if OXRSYS_LAB_MOTION
+constexpr int64_t kModeLogNs = 1000000000;   // allow3dof: at most one line a second about 3DOF and 6DOF
+constexpr int64_t kDriftLogNs = 10000000000; // and one about the drift every 10 s
+#endif
 
 int64_t ClockNs(clockid_t clock)
 {
@@ -146,37 +150,42 @@ bool JumpDetector::OnTracked(int64_t displayNs, const Pose& head, Pose* from, Po
 
 void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
-    const uint32_t needed = allow3dof_ ? kOrientationTracked : mustLieStill_ ? kFullyTracked : kValid;
     const bool positionTracked = (viewStateFlags & kFullyTracked) == kFullyTracked;
+    if (threeDofRun_ && positionTracked)
+    {
+        // allow3dof: the first tracked position ends the orientation-only part for good. The 10 s start again from
+        // here, with the position, as without the word.
+        threeDofRun_ = false;
+        if (threeDofSeen_)
+        {
+            steady_ = false;
+            steadyHead_ = realHead;
+        }
+    }
+    const uint32_t needed = threeDofRun_ ? kOrientationTracked : mustLieStill_ ? kFullyTracked : kValid;
+    threeDofSeen_ = threeDofSeen_ || (threeDofRun_ && (viewStateFlags & needed) == needed);
     if (retakeSteadyHead_ && (viewStateFlags & needed) == needed)
     {
         retakeSteadyHead_ = false;
         steadyHead_ = realHead;
-        steadyPositionKnown_ = positionTracked;
-    }
-    if (!steadyPositionKnown_ && positionTracked)
-    {
-        steadyHead_.p = realHead.p; // taken in 3DOF: its position did not count
-        steadyPositionKnown_ = true;
     }
     if ((viewStateFlags & needed) != needed)
     {
         steady_ = false;
     }
-    else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead, steadyPositionKnown_ && positionTracked)))
+    else if (!steady_ || (mustLieStill_ && HasMoved(steadyHead_, realHead, positionTracked)))
     {
         if (steady_)
         {
             ++movements_;
             lastMovement_ = ChangeOf(steadyHead_, realHead);
-            lastMovement_.metres = steadyPositionKnown_ && positionTracked ? lastMovement_.metres : 0.0;
+            lastMovement_.metres = positionTracked ? lastMovement_.metres : 0.0; // 3DOF: turns only
         }
         steady_ = true;
         steadySinceNs_ = displayNs;
         if (!wasSteady_)
         {
             steadyHead_ = realHead;
-            steadyPositionKnown_ = positionTracked;
         }
     }
     if (connectionLost_)
@@ -189,7 +198,6 @@ void StartClock::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pos
     {
         wasSteady_ = true;
         steadyHead_ = realHead; // from now on movement counts from here
-        steadyPositionKnown_ = positionTracked;
     }
     if (pathStartNs_ == 0 && pictureShown_ && steadyNow && displayNs - connectedSinceNs_ >= kSteadyNs)
     {
@@ -378,14 +386,15 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
 #if OXRSYS_LAB_MOTION
     ApplySpaceChange(displayNs);
     positionTracked_ = (viewStateFlags & kFullyTracked) == kFullyTracked;
-    // With allow3dof a tracked orientation is enough; the position then counts only while it is tracked.
-    const bool tracked =
-        positionTracked_ || (allow3dof_ && (viewStateFlags & kOrientationTracked) == kOrientationTracked);
-    if (allow3dof_ && tracked && threeDof_ == positionTracked_)
+    if (threeDofRun_ && positionTracked_)
     {
-        threeDof_ = !positionTracked_;
-        LOGI("LAB tracking %s: view_state_flags %u", threeDof_ ? "3DOF" : "6DOF", static_cast<unsigned>(viewStateFlags));
+        EndThreeDof(viewStateFlags);
     }
+    // allow3dof, in a run that has been 3DOF from its start: a tracked orientation is enough, and only turns count.
+    const bool tracked =
+        positionTracked_ || (threeDofRun_ && (viewStateFlags & kOrientationTracked) == kOrientationTracked);
+    threeDofSeen_ = threeDofSeen_ || (tracked && !positionTracked_);
+    LogTrackingMode(displayNs, viewStateFlags);
     const bool moving = startClock_.PathStartNs() != 0;
     const int movementsBefore = startClock_.Movements();
 #endif
@@ -407,9 +416,8 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
         CheckMovementBeforeArmed(movementsBefore, tracked, realHead);
         stopOnMovement_ = startClock_.WasSteady();
         startHead_ = realHead;
-        startPositionKnown_ = positionTracked_;
     }
-    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, startPositionKnown_ && positionTracked_))
+    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, positionTracked_))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
         CheckLastingMovement(displayNs, realHead);
@@ -444,11 +452,9 @@ void Run::CheckMovementBeforeArmed(int movementsBefore, bool tracked, const Pose
     {
         firstHeadKnown_ = true;
         firstHead_ = realHead;
-        firstPositionKnown_ = positionTracked_;
     }
-    TakePositionsIfKnown(realHead);
     Change sinceFirst = ChangeOf(firstHead_, realHead);
-    sinceFirst.metres = firstPositionKnown_ && positionTracked_ ? sinceFirst.metres : 0.0; // 3DOF: turns only
+    sinceFirst.metres = positionTracked_ ? sinceFirst.metres : 0.0; // 3DOF: turns only
     const Change& last = startClock_.LastMovement();
     if (startClock_.Movements() != movementsBefore)
     {
@@ -482,11 +488,10 @@ void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHea
     {
         retakeStartHead_ = false;
         startHead_ = realHead;
-        startPositionKnown_ = positionTracked_;
         movedSinceNs_ = 0;
         LOGI("LAB movement stop armed again at the first fully tracked pose in the new reference space");
     }
-    TakePositionsIfKnown(realHead);
+    LogThreeDofDrift(displayNs, realHead);
     if (!positionTracked_)
     {
         jumps_.Break(); // corrections are of the position
@@ -515,29 +520,79 @@ void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHea
     }
 }
 
-void Run::TakePositionsIfKnown(const Pose& realHead)
+void Run::EndThreeDof(uint32_t viewStateFlags)
 {
-    if (!positionTracked_)
+    threeDofRun_ = false;
+    if (!threeDofSeen_)
+    {
+        return; // 6DOF from the start: as without the word
+    }
+    if (pathOn_ && stopOnMovement_)
+    {
+        // Armed with turns only: the headset may already be in someone's hands, and the position now seen cannot say
+        // where it was. The run ends; the bench may try again after a sleep and a wake.
+        if (endReason_.load() == ExitReason::Unknown)
+        {
+            LOGE("LAB tracking changed 3DOF->6DOF after arming: view_state_flags %u",
+                 static_cast<unsigned>(viewStateFlags));
+        }
+        RequestEnd(ExitReason::TrackingLost);
+    }
+    else
+    {
+        // Before arming: from here as without the word. StartClock starts its 10 s again itself.
+        firstHeadKnown_ = false;
+        LOGI("LAB tracking changed 3DOF->6DOF before arming: view_state_flags %u, the 10 s start again",
+             static_cast<unsigned>(viewStateFlags));
+    }
+}
+
+void Run::LogTrackingMode(int64_t displayNs, uint32_t viewStateFlags)
+{
+    if (!allow3dof_ || (viewStateFlags & kOrientationTracked) != kOrientationTracked)
     {
         return;
     }
-    if (firstHeadKnown_ && !firstPositionKnown_)
+    const int mode = positionTracked_ ? 6 : 3;
+    if (mode != lastMode_)
     {
-        firstHead_.p = realHead.p;
-        firstPositionKnown_ = true;
+        ++modeChanges_;
+        lastMode_ = mode;
     }
-    if (stopOnMovement_ && !startPositionKnown_)
+    if (mode != loggedMode_ && (modeLoggedNs_ == 0 || displayNs - modeLoggedNs_ >= kModeLogNs))
     {
-        startHead_.p = realHead.p;
-        startPositionKnown_ = true;
-        LOGI("LAB movement stop: position taken from the first refresh with a tracked position");
+        LOGI("LAB tracking %dDOF: view_state_flags %u, changes %d", mode, static_cast<unsigned>(viewStateFlags),
+             modeChanges_);
+        loggedMode_ = mode;
+        modeLoggedNs_ = displayNs;
+        modeChanges_ = 0;
     }
+}
+
+void Run::LogThreeDofDrift(int64_t displayNs, const Pose& realHead)
+{
+    if (!threeDofRun_ || positionTracked_)
+    {
+        return;
+    }
+    if (driftLoggedNs_ != 0 && displayNs - driftLoggedNs_ < kDriftLogNs)
+    {
+        return;
+    }
+    driftLoggedNs_ = displayNs;
+    const Quat q = Multiply({-startHead_.q.x, -startHead_.q.y, -startHead_.q.z, startHead_.q.w}, realHead.q);
+    const double toDegrees = 180.0 / 3.14159265358979323846;
+    const double yaw = std::atan2(2 * (q.w * q.y + q.x * q.z), 1 - 2 * (q.x * q.x + q.y * q.y)) * toDegrees;
+    const double pitch = std::asin(std::fmax(-1.0, std::fmin(1.0, 2 * (q.w * q.x - q.y * q.z)))) * toDegrees;
+    const double roll = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.x * q.x + q.z * q.z)) * toDegrees;
+    LOGI("LAB 3DOF drift: yaw %.2f pitch %.2f roll %.2f deg, %.2f deg in all since the stop was armed", yaw, pitch,
+         roll, ChangeOf(startHead_, realHead).degrees);
 }
 
 void Run::CheckLastingMovement(int64_t displayNs, const Pose& realHead)
 {
     Change change = ChangeOf(startHead_, realHead);
-    change.metres = startPositionKnown_ && positionTracked_ ? change.metres : 0.0; // 3DOF: turns only
+    change.metres = positionTracked_ ? change.metres : 0.0; // 3DOF: turns only
     if (movedSinceNs_ == 0)
     {
         movedSinceNs_ = displayNs;

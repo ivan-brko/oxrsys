@@ -543,6 +543,16 @@ static void TestAllow3dof()
     CHECK(start(true, 7, 0.0001, 1e9) == 1 + ten);
     CHECK(start(true, 1, 0, 1e9) == 2000 + ten);          // the orientation is not tracked
     CHECK(start(true, 5, 0, 500) == 500 + ten);           // a turn counts
+    // 6DOF comes back before the 10 s are over: they start again there, and 3DOF never counts again after it.
+    StartClock clock;
+    clock.SetMustLieStill(true);
+    clock.SetAllow3dof(true);
+    for (int64_t n = 1; n < 3000; ++n)
+    {
+        clock.OnRefresh(n * kFrame, n >= 500 && n != 700 ? 15 : 5, At(n >= 500 ? 0.3 : 0, 0));
+        clock.OnPictureShown();
+    }
+    CHECK(clock.PathStartNs() / kFrame == 701 + ten);
 }
 
 // --- The injector with a path that stands still somewhere else ------------------------------------------------------
