@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include "PackedAlphaLuma.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -78,6 +79,9 @@ private:
     bool EnsureEglContextCurrent();
     bool CreateSession();
     bool CreateSwapchains();
+    void LoadBlitProgramUniforms();
+    float MeasurePackedAlphaRead();
+    void BindBlitVideoTexture(GLuint texture);
     void DestroySwapchains();
     bool InitializeHandTracking();
     bool InitializePassthrough();
@@ -266,6 +270,8 @@ private:
     GLint blitTextureUniform_ = -1;
     GLint blitAlphaTextureUniform_ = -1;
     bool blitAlphaLumaSampler_ = false;
+    GLint blitAlphaSelfTestUniform_ = -1;
+    packed_alpha::AlphaReadSetting alphaReadSetting_ = packed_alpha::AlphaReadSetting::Auto;
     GLint blitEyeSourceMinUniform_ = -1;
     GLint blitEyeSourceMaxUniform_ = -1;
     GLint blitLogicalTexelSizeUniform_ = -1;

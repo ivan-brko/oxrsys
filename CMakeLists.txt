@@ -297,6 +297,24 @@ target_compile_definitions(oxrsys_runtime_tests PRIVATE
     XR_USE_GRAPHICS_API_METAL
     XR_USE_GRAPHICS_API_VULKAN
 )
+# TestPackedAlphaLuma.cpp runs the Quest blit shader's packed-alpha read on the CPU: its
+# `#ifdef OXR_ALPHA_LUMA_SAMPLER ... #endif` block is cut out of XrApp.cpp here.
+set(OXRSYS_QUEST_XRAPP "${CMAKE_CURRENT_SOURCE_DIR}/clients/android-vr/app/src/main/cpp/XrApp.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${OXRSYS_QUEST_XRAPP}")
+file(READ "${OXRSYS_QUEST_XRAPP}" OXRSYS_XRAPP_TEXT)
+string(FIND "${OXRSYS_XRAPP_TEXT}" "#ifdef OXR_ALPHA_LUMA_SAMPLER" OXRSYS_ALPHA_BEGIN)
+if(OXRSYS_ALPHA_BEGIN EQUAL -1)
+    message(FATAL_ERROR "XrApp.cpp has no OXR_ALPHA_LUMA_SAMPLER block for TestPackedAlphaLuma.cpp")
+endif()
+string(SUBSTRING "${OXRSYS_XRAPP_TEXT}" ${OXRSYS_ALPHA_BEGIN} -1 OXRSYS_ALPHA_BLOCK)
+string(FIND "${OXRSYS_ALPHA_BLOCK}" "#endif" OXRSYS_ALPHA_END)
+string(SUBSTRING "${OXRSYS_ALPHA_BLOCK}" 0 ${OXRSYS_ALPHA_END} OXRSYS_ALPHA_BLOCK)
+string(REPLACE "uniform __samplerExternal2DY2YEXT uAlphaTexture;" "" OXRSYS_ALPHA_BLOCK "${OXRSYS_ALPHA_BLOCK}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/QuestBlitAlpha.inc.tmp" "${OXRSYS_ALPHA_BLOCK}#endif\n")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/QuestBlitAlpha.inc.tmp"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/QuestBlitAlpha.inc" COPYONLY)
+target_include_directories(oxrsys_runtime_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 add_test(NAME oxrsys_runtime_tests COMMAND oxrsys_runtime_tests)
 set_tests_properties(oxrsys_runtime_tests PROPERTIES
     ENVIRONMENT "${OXRSYS_ISOLATED_TEST_ENV}"

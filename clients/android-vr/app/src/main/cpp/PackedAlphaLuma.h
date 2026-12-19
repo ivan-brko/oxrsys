@@ -3,6 +3,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <string>
 
@@ -33,7 +35,9 @@ inline std::string WithLumaSampler(const char* shaderSource)
     return result;
 }
 
-// A coded 8-bit limited-range luma sample (normalised code / 255) to alpha.
+// A coded 8-bit limited-range luma sample (normalised code / 255) to alpha. 8 bits only: the Quest
+// client does not advertise CLIENT_CAPABILITY_TEN_BIT_ENCODING, so it never gets HEVC Main10. A 10-bit
+// stream would come as P010 (code << 6 in 16 bits) and need (code10 - 64) / 876 instead.
 inline float ExpandLimitedLuma(float y)
 {
     return std::clamp((y * 255.0f - 16.0f) / 219.0f, 0.0f, 1.0f);
@@ -43,6 +47,127 @@ inline float ExpandLimitedLuma(float y)
 inline float LumaFromRgb709(float r, float g, float b)
 {
     return std::clamp(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
+}
+
+// The shader's Y-plane read (packedAlphaAt with OXR_ALPHA_LUMA_SAMPLER) on the CPU: a bilinear mix of
+// the four nearest coded samples around uv (picture uv, texel = one luma sample), then the expansion.
+inline float PackedAlphaAtY(const uint8_t* yPlane, int stride, int width, int height,
+                            float u, float v, float texelU, float texelV)
+{
+    const float px = u / texelU - 0.5f;
+    const float py = v / texelV - 0.5f;
+    const float bx = std::floor(px);
+    const float by = std::floor(py);
+    const float fx = px - bx;
+    const float fy = py - by;
+    auto at = [&](int x, int y) {
+        x = std::clamp(x, 0, width - 1);
+        y = std::clamp(y, 0, height - 1);
+        return yPlane[y * stride + x] / 255.0f;
+    };
+    const int ix = static_cast<int>(bx);
+    const int iy = static_cast<int>(by);
+    const float top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * fx;
+    const float bottom = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * fx;
+    return ExpandLimitedLuma(top + (bottom - top) * fy);
+}
+
+// Texture unit of the Y-plane sampler (uAlphaTexture); the decoded picture is on unit 0.
+constexpr int kAlphaTextureUnit = 1;
+
+// The lab switch: `adb shell setprop debug.oxrsys.alpha_read rgb|y` (unset or anything else: auto).
+constexpr const char* kAlphaReadProperty = "debug.oxrsys.alpha_read";
+
+enum class AlphaReadSetting
+{
+    Auto,     // the Y plane if the GPU has it and its self-test passes, else BT.709 luma
+    ForceRgb, // BT.709 luma of the decoded colour
+    ForceY,   // the Y plane whenever the GPU has it, whatever its self-test says
+};
+
+inline AlphaReadSetting ParseAlphaReadSetting(const char* value)
+{
+    const std::string text = value != nullptr ? value : "";
+    if (text == "rgb")
+    {
+        return AlphaReadSetting::ForceRgb;
+    }
+    if (text == "y")
+    {
+        return AlphaReadSetting::ForceY;
+    }
+    return AlphaReadSetting::Auto;
+}
+
+inline const char* AlphaReadSettingName(AlphaReadSetting setting)
+{
+    switch (setting)
+    {
+        case AlphaReadSetting::ForceRgb:
+            return "rgb";
+        case AlphaReadSetting::ForceY:
+            return "y";
+        default:
+            return "auto";
+    }
+}
+
+enum class AlphaRead
+{
+    YPlane,
+    Luma709,
+};
+
+// Two codes: the 8-bit readback's rounding plus a little filtering slack. Anything wrong in the
+// Y-plane read (other channel, missing range expansion, half-texel shift, wrong unit) is far beyond it.
+constexpr float kSelfTestTolerance = 2.0f / 255.0f;
+
+// selfTestError: the Y-plane program's self-test, negative if it could not run.
+inline AlphaRead ChooseAlphaRead(AlphaReadSetting setting, bool lumaProgramBuilt, float selfTestError)
+{
+    if (!lumaProgramBuilt || setting == AlphaReadSetting::ForceRgb)
+    {
+        return AlphaRead::Luma709;
+    }
+    if (setting == AlphaReadSetting::ForceY)
+    {
+        return AlphaRead::YPlane;
+    }
+    return selfTestError >= 0.0f && selfTestError <= kSelfTestTolerance ? AlphaRead::YPlane : AlphaRead::Luma709;
+}
+
+// The self-test image: luma that jumps across the whole range from column to column (so a half-texel
+// shift shows), chroma that varies (so a read that takes chroma shows), uniform down y.
+constexpr uint32_t kSelfTestWidth = 64;
+constexpr uint32_t kSelfTestHeight = 4;
+
+inline uint8_t SelfTestLuma(uint32_t x)
+{
+    return static_cast<uint8_t>(16 + (x * 89u) % 220u);
+}
+
+inline uint8_t SelfTestChroma(uint32_t chromaX, int plane)
+{
+    return static_cast<uint8_t>(plane == 1 ? 128 + 40 - (chromaX * 37) % 81 : 128 - 40 + (chromaX * 53) % 81);
+}
+
+inline float SelfTestExpectedAlpha(uint32_t x)
+{
+    return ExpandLimitedLuma(SelfTestLuma(x) / 255.0f);
+}
+
+// The largest |alpha error| of a kSelfTestWidth x kSelfTestHeight RGBA8 readback (alpha in red).
+inline float SelfTestMaxError(const uint8_t* rgba, uint32_t width, uint32_t height)
+{
+    float maxError = 0.0f;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            maxError = std::max(maxError, std::abs(rgba[(y * width + x) * 4] / 255.0f - SelfTestExpectedAlpha(x)));
+        }
+    }
+    return maxError;
 }
 
 } // namespace oxr::packed_alpha

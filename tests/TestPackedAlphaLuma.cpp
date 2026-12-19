@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "PackedAlphaLuma.h"
 
@@ -16,6 +19,153 @@ using namespace oxr::packed_alpha;
 namespace
 {
 
+// ─── The blit shader's packed-alpha read, run on the CPU ─────────────────────
+// QuestBlitAlpha.inc is the shader's own `#ifdef OXR_ALPHA_LUMA_SAMPLER ... #endif` block, cut out of
+// XrApp.cpp at configure time (CMakeLists.txt). The few GLSL types and built-ins it uses are given here,
+// so the shader's text itself runs against a test picture: once as the Y-plane read, once as the fallback.
+namespace glsl
+{
+
+struct vec3
+{
+    float r, g, b;
+};
+float dot(vec3 a, vec3 b) { return a.r * b.r + a.g * b.g + a.b * b.b; }
+
+struct vec4
+{
+    float r, g, b, a;
+    vec3 rgb;
+    vec4(float r_, float g_, float b_, float a_) : r(r_), g(g_), b(b_), a(a_), rgb{r_, g_, b_} {}
+};
+
+struct vec2
+{
+    float x, y;
+    vec2(double x_, double y_) : x(static_cast<float>(x_)), y(static_cast<float>(y_)) {}
+};
+vec2 operator/(vec2 a, vec2 b) { return {a.x / b.x, a.y / b.y}; }
+vec2 operator-(vec2 a, double b) { return {a.x - b, a.y - b}; }
+vec2 operator-(vec2 a, vec2 b) { return {a.x - b.x, a.y - b.y}; }
+vec2 floor(vec2 a) { return {std::floor(a.x), std::floor(a.y)}; }
+
+struct ivec2
+{
+    int x, y;
+    ivec2(int x_, int y_) : x(x_), y(y_) {}
+    explicit ivec2(int v) : x(v), y(v) {}
+    explicit ivec2(vec2 v) : x(static_cast<int>(v.x)), y(static_cast<int>(v.y)) {}
+};
+ivec2 operator+(ivec2 a, ivec2 b) { return {a.x + b.x, a.y + b.y}; }
+ivec2 operator-(ivec2 a, int b) { return {a.x - b, a.y - b}; }
+ivec2 clamp(ivec2 v, ivec2 lo, ivec2 hi) { return {std::clamp(v.x, lo.x, hi.x), std::clamp(v.y, lo.y, hi.y)}; }
+
+float clamp(double v, double lo, double hi) { return static_cast<float>(std::clamp(v, lo, hi)); }
+float mix(float a, float b, float t) { return a * (1.0f - t) + b * t; }
+
+// A test picture: coded 8-bit limited-range Y, Cb, Cr per pixel (4:4:4 is enough here).
+struct Picture
+{
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> y, cb, cr;
+};
+
+struct Sampler
+{
+    const Picture* picture = nullptr;
+};
+
+// __samplerExternal2DY2YEXT: raw codes, Y in r, U in g, V in b.
+ivec2 textureSize(const Sampler& s, int) { return {s.picture->width, s.picture->height}; }
+vec4 texelFetch(const Sampler& s, ivec2 p, int)
+{
+    const size_t i = static_cast<size_t>(p.y) * s.picture->width + p.x;
+    return {s.picture->y[i] / 255.0f, s.picture->cb[i] / 255.0f, s.picture->cr[i] / 255.0f, 1.0f};
+}
+
+// samplerExternalOES: the decoder's BT.709 limited -> full range RGB, clamped, nearest sample.
+vec4 texture(const Sampler& s, vec2 uv)
+{
+    const int x = std::clamp(static_cast<int>(uv.x * s.picture->width), 0, s.picture->width - 1);
+    const int y = std::clamp(static_cast<int>(uv.y * s.picture->height), 0, s.picture->height - 1);
+    const size_t i = static_cast<size_t>(y) * s.picture->width + x;
+    const double yn = (s.picture->y[i] - 16) / 219.0;
+    const double pb = (s.picture->cb[i] - 128) / 224.0;
+    const double pr = (s.picture->cr[i] - 128) / 224.0;
+    const double r = yn + 1.5748 * pr;
+    const double b = yn + 1.8556 * pb;
+    const double g = (yn - 0.2126 * r - 0.0722 * b) / 0.7152;
+    auto c = [](double v) { return static_cast<float>(std::clamp(v, 0.0, 1.0)); };
+    return {c(r), c(g), c(b), 1.0f};
+}
+
+Sampler uAlphaTexture;
+Sampler uTexture;
+vec2 uContentTexelSize{1.0, 1.0};
+
+namespace luma
+{
+#define OXR_ALPHA_LUMA_SAMPLER 1
+#include "QuestBlitAlpha.inc"
+#undef OXR_ALPHA_LUMA_SAMPLER
+} // namespace luma
+
+namespace rgb
+{
+#include "QuestBlitAlpha.inc"
+} // namespace rgb
+
+} // namespace glsl
+
+using ShaderRead = std::function<float(float u, float v)>;
+
+ShaderRead UseShader(const glsl::Picture& picture, bool lumaSampler)
+{
+    glsl::uAlphaTexture.picture = &picture;
+    glsl::uTexture.picture = &picture;
+    glsl::uContentTexelSize = glsl::vec2(1.0 / picture.width, 1.0 / picture.height);
+    if (lumaSampler)
+    {
+        return [](float u, float v) { return glsl::luma::packedAlphaAt(glsl::vec2(u, v)); };
+    }
+    return [](float u, float v) { return glsl::rgb::packedAlphaAt(glsl::vec2(u, v)); };
+}
+
+// The self-test picture of XrApp::MeasurePackedAlphaRead (chroma at its 4:2:0 positions).
+glsl::Picture SelfTestPicture()
+{
+    glsl::Picture picture;
+    picture.width = kSelfTestWidth;
+    picture.height = kSelfTestHeight;
+    for (uint32_t y = 0; y < kSelfTestHeight; ++y)
+    {
+        for (uint32_t x = 0; x < kSelfTestWidth; ++x)
+        {
+            picture.y.push_back(SelfTestLuma(x));
+            picture.cb.push_back(SelfTestChroma(x / 2, 1));
+            picture.cr.push_back(SelfTestChroma(x / 2, 2));
+        }
+    }
+    return picture;
+}
+
+// What the self-test's draw reads back: the read at every pixel centre, as 8-bit red.
+std::vector<uint8_t> SelfTestReadback(const ShaderRead& read)
+{
+    std::vector<uint8_t> rgba(kSelfTestWidth * kSelfTestHeight * 4, 0);
+    for (uint32_t y = 0; y < kSelfTestHeight; ++y)
+    {
+        for (uint32_t x = 0; x < kSelfTestWidth; ++x)
+        {
+            const float alpha = read((x + 0.5f) / kSelfTestWidth, (y + 0.5f) / kSelfTestHeight);
+            rgba[(y * kSelfTestWidth + x) * 4] = static_cast<uint8_t>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
+        }
+    }
+    return rgba;
+}
+
+// ─── A decoder model for the noise sweep ─────────────────────────────────────
 struct Matrix
 {
     double kr;
@@ -29,8 +179,6 @@ struct Rgb
     float r, g, b;
 };
 
-// What a GPU's external sampler hands the shader for a coded 8-bit limited-range YCbCr sample:
-// full-range R'G'B', clamped to [0, 1].
 Rgb DecoderRgb(int y, int cb, int cr, Matrix m)
 {
     const double yn = (y - 16) / 219.0;
@@ -51,12 +199,11 @@ int CodedLuma(double alpha)
 
 struct AlphaError
 {
-    double fromRed = 0.0;      // the old read: .r of the converted colour
-    double fromY = 0.0;        // the coded Y plane (GL_EXT_YUV_target)
-    double fromLuma709 = 0.0;  // BT.709 luma of the converted colour
+    double fromRed = 0.0;
+    double fromY = 0.0;
+    double fromLuma709 = 0.0;
 };
 
-// Every alpha code against chroma noise of up to +-noise codes in Cb and Cr.
 AlphaError Sweep(int noise, Matrix decoderMatrix)
 {
     AlphaError error = {};
@@ -78,19 +225,21 @@ AlphaError Sweep(int noise, Matrix decoderMatrix)
     return error;
 }
 
-std::string BlitShaderSource()
+std::string ReadFile(const char* path)
 {
-    std::ifstream file(OXRSYS_QUEST_XRAPP_SOURCE);
+    std::ifstream file(path);
     REQUIRE(file.good());
     std::stringstream text;
     text << file.rdbuf();
-    const std::string source = text.str();
-    const std::string begin = "BLIT_FRAGMENT_SHADER_OES = R\"(";
-    const size_t start = source.find(begin);
-    REQUIRE(start != std::string::npos);
-    const size_t end = source.find(")\";", start);
-    REQUIRE(end != std::string::npos);
-    return source.substr(start + begin.size(), end - start - begin.size());
+    return text.str();
+}
+
+// Code without comments, whitespace runs as one space.
+std::string CodeOnly(const std::string& source)
+{
+    std::string code = std::regex_replace(source, std::regex(R"(/\*[\s\S]*?\*/)"), " ");
+    code = std::regex_replace(code, std::regex(R"(//[^\n]*)"), " ");
+    return std::regex_replace(code, std::regex(R"(\s+)"), " ");
 }
 
 } // namespace
@@ -121,14 +270,128 @@ TEST_CASE("Rebuilt luma stays better than .r when the GPU converts with BT.601",
     CHECK(error.fromLuma709 < error.fromRed / 2.0);
 }
 
+TEST_CASE("The blit shader's Y-plane read gives the coded alpha, bilinear between samples",
+          "[quest][passthrough][alpha]")
+{
+    const glsl::Picture picture = SelfTestPicture();
+    const ShaderRead shader = UseShader(picture, true);
+    for (uint32_t y = 0; y < kSelfTestHeight; ++y)
+    {
+        for (uint32_t x = 0; x + 1 < kSelfTestWidth; ++x)
+        {
+            CAPTURE(x, y);
+            const float v = (y + 0.5f) / kSelfTestHeight;
+            // At a sample's centre: that sample, expanded; halfway: the mean of two neighbours.
+            CHECK(std::abs(shader((x + 0.5f) / kSelfTestWidth, v) - SelfTestExpectedAlpha(x)) < 1e-5f);
+            const float halfway = 0.5f * (SelfTestExpectedAlpha(x) + SelfTestExpectedAlpha(x + 1));
+            CHECK(std::abs(shader((x + 1.0f) / kSelfTestWidth, v) - halfway) < 1e-5f);
+            // The CPU copy agrees with the shader everywhere.
+            for (float t : {0.1f, 0.37f, 0.8f})
+            {
+                const float u = (x + 0.5f + t) / kSelfTestWidth;
+                CHECK(std::abs(shader(u, v) - PackedAlphaAtY(picture.y.data(), picture.width, picture.width,
+                                                             picture.height, u, v, 1.0f / picture.width,
+                                                             1.0f / picture.height)) < 1e-5f);
+            }
+        }
+    }
+}
+
+TEST_CASE("The self-test passes the shader's Y-plane read and fails broken reads",
+          "[quest][passthrough][alpha]")
+{
+    const glsl::Picture picture = SelfTestPicture();
+    const float yPlane = SelfTestMaxError(SelfTestReadback(UseShader(picture, true)).data(), kSelfTestWidth, kSelfTestHeight);
+    CAPTURE(yPlane);
+    CHECK(yPlane <= kSelfTestTolerance);
+
+    // Reads the self-test must catch on the device: half a texel off, chroma instead of luma, no range
+    // expansion, the decoder's red (the old read).
+    auto at = [&](int x, int y) {
+        return std::clamp(x, 0, picture.width - 1) + std::clamp(y, 0, picture.height - 1) * picture.width;
+    };
+    const std::vector<std::pair<const char*, ShaderRead>> broken = {
+        {"half texel", [&](float u, float v) {
+             return PackedAlphaAtY(picture.y.data(), picture.width, picture.width, picture.height, u + 0.5f / picture.width,
+                                   v, 1.0f / picture.width, 1.0f / picture.height);
+         }},
+        {"chroma", [&](float u, float v) {
+             return ExpandLimitedLuma(picture.cb[at(int(u * picture.width), int(v * picture.height))] / 255.0f);
+         }},
+        {"no expansion", [&](float u, float v) {
+             return picture.y[at(int(u * picture.width), int(v * picture.height))] / 255.0f;
+         }},
+        {"red", [&](float u, float v) { return glsl::texture(glsl::uTexture, glsl::vec2(u, v)).r; }},
+    };
+    for (const auto& [name, read] : broken)
+    {
+        const float error = SelfTestMaxError(SelfTestReadback(read).data(), kSelfTestWidth, kSelfTestHeight);
+        CAPTURE(name, error);
+        CHECK(error > 3.0f * kSelfTestTolerance);
+    }
+}
+
+TEST_CASE("The blit shader's fallback read is BT.709 luma of the decoded colour", "[quest][passthrough][alpha]")
+{
+    // Neutral chroma: luma is exact. Chroma noise of +-6 codes: within 4 codes (where a channel clips),
+    // where the decoder's red is off by several times more.
+    for (int noise : {0, 6})
+    {
+        glsl::Picture picture;
+        picture.width = 256;
+        picture.height = 1;
+        for (int x = 0; x < 256; ++x)
+        {
+            picture.y.push_back(static_cast<uint8_t>(CodedLuma(x / 255.0)));
+            picture.cb.push_back(static_cast<uint8_t>(128 + (x % 2 ? noise : -noise)));
+            picture.cr.push_back(static_cast<uint8_t>(128 + (x % 3 == 0 ? noise : -noise)));
+        }
+        const ShaderRead shader = UseShader(picture, false);
+        float maxError = 0.0f;
+        float redError = 0.0f;
+        for (int x = 0; x < 256; ++x)
+        {
+            const float u = (x + 0.5f) / 256.0f;
+            maxError = std::max(maxError, std::abs(shader(u, 0.5f) - x / 255.0f));
+            redError = std::max(redError, std::abs(glsl::texture(glsl::uTexture, glsl::vec2(u, 0.5)).r - x / 255.0f));
+        }
+        CAPTURE(noise, maxError, redError);
+        CHECK(maxError <= (noise == 0 ? 1.5f : 4.0f) / 255.0f);
+        if (noise > 0)
+        {
+            CHECK(redError > 3.0f * maxError);
+        }
+    }
+}
+
+TEST_CASE("The Y plane is used only when it is built and its self-test passes, or is forced",
+          "[quest][passthrough][alpha]")
+{
+    CHECK(ParseAlphaReadSetting(nullptr) == AlphaReadSetting::Auto);
+    CHECK(ParseAlphaReadSetting("") == AlphaReadSetting::Auto);
+    CHECK(ParseAlphaReadSetting("rgb") == AlphaReadSetting::ForceRgb);
+    CHECK(ParseAlphaReadSetting("y") == AlphaReadSetting::ForceY);
+    CHECK(ParseAlphaReadSetting("Y ") == AlphaReadSetting::Auto);
+    CHECK(std::string(AlphaReadSettingName(AlphaReadSetting::ForceRgb)) == "rgb");
+
+    const auto autoSetting = AlphaReadSetting::Auto;
+    CHECK(ChooseAlphaRead(autoSetting, true, 0.0f) == AlphaRead::YPlane);
+    CHECK(ChooseAlphaRead(autoSetting, true, kSelfTestTolerance) == AlphaRead::YPlane);
+    CHECK(ChooseAlphaRead(autoSetting, true, kSelfTestTolerance * 1.01f) == AlphaRead::Luma709);
+    CHECK(ChooseAlphaRead(autoSetting, true, -1.0f) == AlphaRead::Luma709); // could not run
+    CHECK(ChooseAlphaRead(autoSetting, false, 0.0f) == AlphaRead::Luma709); // no extension / no program
+    CHECK(ChooseAlphaRead(AlphaReadSetting::ForceRgb, true, 0.0f) == AlphaRead::Luma709);
+    CHECK(ChooseAlphaRead(AlphaReadSetting::ForceY, true, 1.0f) == AlphaRead::YPlane);
+    CHECK(ChooseAlphaRead(AlphaReadSetting::ForceY, false, 0.0f) == AlphaRead::Luma709);
+}
+
 TEST_CASE("The luma sampler lines go after the external image extension", "[quest][passthrough][alpha]")
 {
     const char* shader =
         "#version 300 es\n"
         "#extension GL_OES_EGL_image_external_essl3 : require\n"
         "precision highp float;\n";
-    const std::string luma = WithLumaSampler(shader);
-    CHECK(luma ==
+    CHECK(WithLumaSampler(shader) ==
           "#version 300 es\n"
           "#extension GL_OES_EGL_image_external_essl3 : require\n"
           "#extension GL_EXT_YUV_target : require\n"
@@ -138,15 +401,31 @@ TEST_CASE("The luma sampler lines go after the external image extension", "[ques
     CHECK(WithLumaSampler(nullptr).empty());
 }
 
-TEST_CASE("The Quest blit shader reads packed alpha as this CPU copy does", "[quest][passthrough][alpha]")
+TEST_CASE("XrApp wires the packed-alpha read as the tests assume", "[quest][passthrough][alpha]")
 {
-    const std::string shader = BlitShaderSource();
-    REQUIRE_FALSE(WithLumaSampler(shader.c_str()).empty());
-    // No packed-alpha read takes .r of the converted colour any more.
+    // What the host cannot run, checked in the code without its comments. On the headset the
+    // self-test covers the same ground.
+    const std::string source = ReadFile(OXRSYS_QUEST_XRAPP_SOURCE);
+    const std::string code = CodeOnly(source);
+    const size_t shaderStart = code.find("BLIT_FRAGMENT_SHADER_OES = R\"(");
+    REQUIRE(shaderStart != std::string::npos);
+    const std::string shader = code.substr(shaderStart, code.find(")\";", shaderStart) - shaderStart);
+    REQUIRE_FALSE(WithLumaSampler(source.c_str()).empty());
+    // No packed-alpha read takes .r of the converted colour; both reads go through packedAlphaAt.
     CHECK_FALSE(std::regex_search(shader, std::regex(R"(texture\(uTexture,[^;]*uContentTexelSize\)\.r)")));
-    CHECK(shader.find("uniform __samplerExternal2DY2YEXT uAlphaTexture;") != std::string::npos);
-    CHECK(shader.find("(y * 255.0 - 16.0) / 219.0") != std::string::npos);
-    CHECK(shader.find("vec3(0.2126, 0.7152, 0.0722)") != std::string::npos);
     CHECK(shader.find("return packedAlphaAt(uAlphaOrigin + (packedTexel + 0.5) * uContentTexelSize);") != std::string::npos);
     CHECK(shader.find("return packedAlphaAt(uAlphaOrigin + packedPosition * uContentTexelSize);") != std::string::npos);
+    CHECK(shader.find("uniform __samplerExternal2DY2YEXT uAlphaTexture;") != std::string::npos);
+    CHECK(shader.find("if (uAlphaSelfTest != 0) { fragColor = vec4(packedAlphaAt(vUV), 0.0, 0.0, 1.0); return; }") !=
+          std::string::npos);
+    // The Y-plane sampler's unit, and the picture bound to it.
+    CHECK(code.find("glUniform1i(blitAlphaTextureUniform_, packed_alpha::kAlphaTextureUnit);") != std::string::npos);
+    CHECK(code.find("glActiveTexture(GL_TEXTURE0 + packed_alpha::kAlphaTextureUnit); "
+                    "glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);") != std::string::npos);
+    CHECK(code.find("BindBlitVideoTexture(videoTexture_);") != std::string::npos);
+    // The choice goes through ChooseAlphaRead with the measured self-test, and a failed Y plane is replaced.
+    CHECK(code.find("packed_alpha::ChooseAlphaRead(alphaReadSetting_, lumaCandidate, yPlaneError)") != std::string::npos);
+    CHECK(code.find("if (lumaCandidate && !keepLumaSampler) { GLuint plainProgram = CreateBlitProgram(BLIT_FRAGMENT_SHADER_OES);") !=
+          std::string::npos);
+    CHECK(code.find("HasGlExtension(packed_alpha::kLumaSamplerExtension)") != std::string::npos);
 }

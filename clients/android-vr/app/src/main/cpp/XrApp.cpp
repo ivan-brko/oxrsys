@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "XrApp.h"
-#include "PackedAlphaLuma.h"
 #include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
@@ -20,6 +19,7 @@
 #include <numeric>
 #include <string>
 #include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <thread>
 #include <unistd.h>
 #include <EGL/egl.h>
@@ -131,6 +131,7 @@ uniform int uPackedAlphaEnabled;
 uniform vec2 uAlphaOrigin;
 uniform vec2 uContentTexelSize;
 uniform vec2 uAlphaTileSize;
+uniform int uAlphaSelfTest;
 
 // Closed-form inverse of the server's AADT compress_axis warp, the same solution as the visionOS
 // client's decompressAxis: linear in the center, the stable small root of a quadratic on each
@@ -263,6 +264,11 @@ float reconstructedPackedAlpha(vec2 encodedUv, vec3 color) {
 }
 
 void main() {
+    if (uAlphaSelfTest != 0) {
+        // XrApp::MeasurePackedAlphaRead: the packed-alpha read alone, over a test image.
+        fragColor = vec4(packedAlphaAt(vUV), 0.0, 0.0, 1.0);
+        return;
+    }
     vec2 eyeUv = clamp(vUV, vec2(0.0), vec2(1.0));
     if (uReprojectionWarpEnabled != 0) {
         vec2 centered = eyeUv - vec2(0.5);
@@ -1120,6 +1126,12 @@ static GLuint CreateBlitProgram(const char* fragmentShaderSource)
     return CreateProgram(BLIT_VERTEX_SHADER, fragmentShaderSource);
 }
 
+static std::string ReadSystemProperty(const char* name)
+{
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get(name, value) > 0 ? std::string(value) : std::string();
+}
+
 static bool HasGlExtension(const char* name)
 {
     GLint count = 0;
@@ -1133,6 +1145,163 @@ static bool HasGlExtension(const char* name)
         }
     }
     return false;
+}
+
+void XrApp::LoadBlitProgramUniforms()
+{
+    blitTextureUniform_ = glGetUniformLocation(blitProgram_, "uTexture");
+    blitAlphaSelfTestUniform_ = glGetUniformLocation(blitProgram_, "uAlphaSelfTest");
+    blitAlphaTextureUniform_ = glGetUniformLocation(blitProgram_, "uAlphaTexture");
+    blitEyeSourceMinUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMin");
+    blitEyeSourceMaxUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMax");
+    blitLogicalTexelSizeUniform_ = glGetUniformLocation(blitProgram_, "uLogicalTexelSize");
+    blitFoveatedEncodingEnabledUniform_ =
+        glGetUniformLocation(blitProgram_, "uFoveatedEncodingEnabled");
+    blitClientUpscalingEnabledUniform_ =
+        glGetUniformLocation(blitProgram_, "uClientUpscalingEnabled");
+    blitUpscaleEdgeThresholdUniform_ =
+        glGetUniformLocation(blitProgram_, "uUpscaleEdgeThreshold");
+    blitUpscaleSharpnessUniform_ = glGetUniformLocation(blitProgram_, "uUpscaleSharpness");
+    blitFoveationCenterSizeUniform_ =
+        glGetUniformLocation(blitProgram_, "uFoveationCenterSize");
+    blitFoveationCenterShiftUniform_ =
+        glGetUniformLocation(blitProgram_, "uFoveationCenterShift");
+    blitFoveationEdgeRatioUniform_ =
+        glGetUniformLocation(blitProgram_, "uFoveationEdgeRatio");
+    blitFoveationEyeSizeRatioUniform_ =
+        glGetUniformLocation(blitProgram_, "uFoveationEyeSizeRatio");
+    blitReprojectionWarpEnabledUniform_ =
+        glGetUniformLocation(blitProgram_, "uReprojectionWarpEnabled");
+    blitReprojectionWarpOffsetUniform_ =
+        glGetUniformLocation(blitProgram_, "uReprojectionWarpOffset");
+    blitPassthroughAlphaEnabledUniform_ =
+        glGetUniformLocation(blitProgram_, "uPassthroughAlphaEnabled");
+    blitPackedAlphaEnabledUniform_ = glGetUniformLocation(blitProgram_, "uPackedAlphaEnabled");
+    blitAlphaOriginUniform_ = glGetUniformLocation(blitProgram_, "uAlphaOrigin");
+    blitContentTexelSizeUniform_ = glGetUniformLocation(blitProgram_, "uContentTexelSize");
+    blitAlphaTileSizeUniform_ = glGetUniformLocation(blitProgram_, "uAlphaTileSize");
+
+    glUseProgram(blitProgram_);
+    glUniform1i(blitTextureUniform_, 0);
+    if (blitAlphaTextureUniform_ >= 0)
+    {
+        glUniform1i(blitAlphaTextureUniform_, packed_alpha::kAlphaTextureUnit);
+    }
+    glUniform1f(blitUpscaleEdgeThresholdUniform_, 4.0f / 255.0f);
+    glUniform1f(blitUpscaleSharpnessUniform_, 2.0f);
+    glUniform1i(blitReprojectionWarpEnabledUniform_, 0);
+    glUniform2f(blitReprojectionWarpOffsetUniform_, 0.0f, 0.0f);
+    glUniform1i(blitPassthroughAlphaEnabledUniform_, 0);
+    glUniform1i(blitAlphaSelfTestUniform_, 0);
+    glUseProgram(0);
+}
+
+// Draws the blit shader's packed-alpha read over a known luma ramp (with chroma noise) in a YUV
+// AHardwareBuffer of the decoder's kind and reads it back: the largest alpha error, or a negative value
+// if the test could not run. Checks on the device what the host tests cannot: GL_EXT_YUV_target's raw Y,
+// texelFetch and the luma-plane coordinates, the unit binding, and the BT.709 fallback.
+float XrApp::MeasurePackedAlphaRead()
+{
+    using namespace packed_alpha;
+    AHardwareBuffer_Desc desc = {};
+    desc.width = kSelfTestWidth;
+    desc.height = kSelfTestHeight;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    AHardwareBuffer* buffer = nullptr;
+    if (AHardwareBuffer_allocate(&desc, &buffer) != 0 || buffer == nullptr)
+    {
+        return -1.0f;
+    }
+    AHardwareBuffer_Planes planes = {};
+    if (AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &planes) != 0 ||
+        planes.planeCount < 3)
+    {
+        AHardwareBuffer_release(buffer);
+        return -1.0f;
+    }
+    for (uint32_t y = 0; y < kSelfTestHeight; ++y)
+    {
+        for (uint32_t x = 0; x < kSelfTestWidth; ++x)
+        {
+            static_cast<uint8_t*>(planes.planes[0].data)[y * planes.planes[0].rowStride + x * planes.planes[0].pixelStride] =
+                SelfTestLuma(x);
+        }
+    }
+    for (uint32_t y = 0; y < kSelfTestHeight / 2; ++y)
+    {
+        for (uint32_t x = 0; x < kSelfTestWidth / 2; ++x)
+        {
+            for (int c = 1; c <= 2; ++c)
+            {
+                static_cast<uint8_t*>(planes.planes[c].data)[y * planes.planes[c].rowStride + x * planes.planes[c].pixelStride] =
+                    SelfTestChroma(x, c);
+            }
+        }
+    }
+    AHardwareBuffer_unlock(buffer, nullptr);
+
+    float maxError = -1.0f;
+    EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID_(buffer);
+    const EGLint imageAttribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR image = clientBuffer != nullptr
+        ? eglCreateImageKHR_(eglDisplay_, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuffer, imageAttribs)
+        : EGL_NO_IMAGE_KHR;
+    if (image != EGL_NO_IMAGE_KHR)
+    {
+        GLuint source = 0;
+        GLuint target = 0;
+        GLuint framebuffer = 0;
+        glGenTextures(1, &source);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, source);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glEGLImageTargetTexture2DOES_(GL_TEXTURE_EXTERNAL_OES, image);
+        glGenTextures(1, &target);
+        glBindTexture(GL_TEXTURE_2D, target);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kSelfTestWidth, kSelfTestHeight);
+        glGenFramebuffers(1, &framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        {
+            glViewport(0, 0, kSelfTestWidth, kSelfTestHeight);
+            glDisable(GL_BLEND);
+            glUseProgram(blitProgram_);
+            BindBlitVideoTexture(source);
+            glUniform1i(blitAlphaSelfTestUniform_, 1);
+            glUniform2f(blitContentTexelSizeUniform_, 1.0f / kSelfTestWidth, 1.0f / kSelfTestHeight);
+            glBindVertexArray(blitVao_);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glBindVertexArray(0);
+            glUniform1i(blitAlphaSelfTestUniform_, 0);
+            std::vector<uint8_t> pixels(kSelfTestWidth * kSelfTestHeight * 4);
+            glReadPixels(0, 0, kSelfTestWidth, kSelfTestHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            maxError = SelfTestMaxError(pixels.data(), kSelfTestWidth, kSelfTestHeight);
+            glUseProgram(0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &framebuffer);
+        glDeleteTextures(1, &target);
+        BindBlitVideoTexture(0);
+        glDeleteTextures(1, &source);
+        eglDestroyImageKHR_(eglDisplay_, image);
+    }
+    AHardwareBuffer_release(buffer);
+    return maxError;
+}
+
+// The decoded picture on unit 0, and on unit 1 for the Y-plane read (uAlphaTexture).
+void XrApp::BindBlitVideoTexture(GLuint texture)
+{
+    if (blitAlphaLumaSampler_)
+    {
+        glActiveTexture(GL_TEXTURE0 + packed_alpha::kAlphaTextureUnit);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
 }
 
 // ─── Initialization ──────────────────────────────────────────────────────────
@@ -2121,9 +2290,13 @@ bool XrApp::CreateSwapchains()
     }
 
     // Create GL resources for video blit (uses samplerExternalOES for GPU YUV→RGB)
-    // Packed alpha is read from the coded Y plane where the GPU offers it, else from rebuilt luma.
+    // Packed alpha is read from the coded Y plane where the GPU offers it, else from rebuilt luma. The
+    // Y-plane program is kept only if its self-test below passes (packed_alpha::ChooseAlphaRead).
+    // `adb shell setprop debug.oxrsys.alpha_read rgb` forces the rebuilt luma, `y` the Y plane.
+    alphaReadSetting_ = packed_alpha::ParseAlphaReadSetting(ReadSystemProperty(packed_alpha::kAlphaReadProperty).c_str());
     blitAlphaLumaSampler_ = false;
-    if (HasGlExtension(packed_alpha::kLumaSamplerExtension))
+    if (alphaReadSetting_ != packed_alpha::AlphaReadSetting::ForceRgb &&
+        HasGlExtension(packed_alpha::kLumaSamplerExtension))
     {
         const std::string lumaShader = packed_alpha::WithLumaSampler(BLIT_FRAGMENT_SHADER_OES);
         blitProgram_ = lumaShader.empty() ? 0 : CreateBlitProgram(lumaShader.c_str());
@@ -2133,57 +2306,13 @@ bool XrApp::CreateSwapchains()
     {
         blitProgram_ = CreateBlitProgram(BLIT_FRAGMENT_SHADER_OES);
     }
-    LOGI("Packed alpha read from %s", blitAlphaLumaSampler_ ? "the coded Y plane (GL_EXT_YUV_target)"
-                                                            : "BT.709 luma of the decoded colour");
     if (blitProgram_ == 0)
     {
         LOGE("Failed to create blit shader program with external OES sampler");
         DestroySwapchains();
         return false;
     }
-    blitTextureUniform_ = glGetUniformLocation(blitProgram_, "uTexture");
-    blitAlphaTextureUniform_ = glGetUniformLocation(blitProgram_, "uAlphaTexture");
-    blitEyeSourceMinUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMin");
-    blitEyeSourceMaxUniform_ = glGetUniformLocation(blitProgram_, "uEyeSourceMax");
-    blitLogicalTexelSizeUniform_ = glGetUniformLocation(blitProgram_, "uLogicalTexelSize");
-    blitFoveatedEncodingEnabledUniform_ =
-        glGetUniformLocation(blitProgram_, "uFoveatedEncodingEnabled");
-    blitClientUpscalingEnabledUniform_ =
-        glGetUniformLocation(blitProgram_, "uClientUpscalingEnabled");
-    blitUpscaleEdgeThresholdUniform_ =
-        glGetUniformLocation(blitProgram_, "uUpscaleEdgeThreshold");
-    blitUpscaleSharpnessUniform_ = glGetUniformLocation(blitProgram_, "uUpscaleSharpness");
-    blitFoveationCenterSizeUniform_ =
-        glGetUniformLocation(blitProgram_, "uFoveationCenterSize");
-    blitFoveationCenterShiftUniform_ =
-        glGetUniformLocation(blitProgram_, "uFoveationCenterShift");
-    blitFoveationEdgeRatioUniform_ =
-        glGetUniformLocation(blitProgram_, "uFoveationEdgeRatio");
-    blitFoveationEyeSizeRatioUniform_ =
-        glGetUniformLocation(blitProgram_, "uFoveationEyeSizeRatio");
-    blitReprojectionWarpEnabledUniform_ =
-        glGetUniformLocation(blitProgram_, "uReprojectionWarpEnabled");
-    blitReprojectionWarpOffsetUniform_ =
-        glGetUniformLocation(blitProgram_, "uReprojectionWarpOffset");
-    blitPassthroughAlphaEnabledUniform_ =
-        glGetUniformLocation(blitProgram_, "uPassthroughAlphaEnabled");
-    blitPackedAlphaEnabledUniform_ = glGetUniformLocation(blitProgram_, "uPackedAlphaEnabled");
-    blitAlphaOriginUniform_ = glGetUniformLocation(blitProgram_, "uAlphaOrigin");
-    blitContentTexelSizeUniform_ = glGetUniformLocation(blitProgram_, "uContentTexelSize");
-    blitAlphaTileSizeUniform_ = glGetUniformLocation(blitProgram_, "uAlphaTileSize");
-
-    glUseProgram(blitProgram_);
-    glUniform1i(blitTextureUniform_, 0);
-    if (blitAlphaTextureUniform_ >= 0)
-    {
-        glUniform1i(blitAlphaTextureUniform_, 1);
-    }
-    glUniform1f(blitUpscaleEdgeThresholdUniform_, 4.0f / 255.0f);
-    glUniform1f(blitUpscaleSharpnessUniform_, 2.0f);
-    glUniform1i(blitReprojectionWarpEnabledUniform_, 0);
-    glUniform2f(blitReprojectionWarpOffsetUniform_, 0.0f, 0.0f);
-    glUniform1i(blitPassthroughAlphaEnabledUniform_, 0);
-    glUseProgram(0);
+    LoadBlitProgramUniforms();
 
     // Full-screen quad
     float quadVertices[] = {
@@ -2220,6 +2349,27 @@ bool XrApp::CreateSwapchains()
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
     LOGI("GL resources created for video rendering (external OES texture)");
+
+    const bool lumaCandidate = blitAlphaLumaSampler_;
+    const float yPlaneError = lumaCandidate ? MeasurePackedAlphaRead() : -1.0f;
+    const bool keepLumaSampler =
+        packed_alpha::ChooseAlphaRead(alphaReadSetting_, lumaCandidate, yPlaneError) == packed_alpha::AlphaRead::YPlane;
+    if (lumaCandidate && !keepLumaSampler)
+    {
+        GLuint plainProgram = CreateBlitProgram(BLIT_FRAGMENT_SHADER_OES);
+        if (plainProgram != 0)
+        {
+            glDeleteProgram(blitProgram_);
+            blitProgram_ = plainProgram;
+            blitAlphaLumaSampler_ = false;
+            LoadBlitProgramUniforms();
+        }
+    }
+    const float inUseError = blitAlphaLumaSampler_ ? yPlaneError : MeasurePackedAlphaRead();
+    LOGI("Packed alpha read from %s (setting %s; self-test max alpha error %.4f; Y-plane self-test %.4f, "
+         "negative = not run)",
+         blitAlphaLumaSampler_ ? "the coded Y plane (GL_EXT_YUV_target)" : "BT.709 luma of the decoded colour",
+         packed_alpha::AlphaReadSettingName(alphaReadSetting_), inUseError, yPlaneError);
 
     if (!CreateShellResources())
     {
@@ -5148,14 +5298,7 @@ void XrApp::BlitVideoToSwapchain(int eye)
     const uint32_t alphaTileWidth = std::max(videoContentWidth_ / 4u, 1u);
 
     glUseProgram(blitProgram_);
-    if (blitAlphaLumaSampler_)
-    {
-        // The same image on a second unit, sampled as raw YUV by uAlphaTexture.
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
-    }
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
+    BindBlitVideoTexture(videoTexture_);
     glUniform2f(blitEyeSourceMinUniform_, uMin, contentVMin);
     glUniform2f(blitEyeSourceMaxUniform_, uMax, eyeVMax);
     glUniform2f(blitLogicalTexelSizeUniform_, decodedTexelWidth_ * 2.0f, decodedTexelHeight_);
