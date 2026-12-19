@@ -62,6 +62,8 @@ struct SurfacePicture
     int64_t timestamp_ns = 0;      // shown at the earliest for a refresh with this display time
     int64_t release_ns = 0;        // releaseOutputBufferAtTime had returned: in the surface's queue
     int64_t decoder_output_ns = 0; // when the decoder gave it
+    int64_t receive_ns = 0;        // its last piece came from the network (0: not known)
+    int64_t submit_ns = 0;         // its last piece went into the decoder (0: not known)
 };
 
 struct SurfaceChoice

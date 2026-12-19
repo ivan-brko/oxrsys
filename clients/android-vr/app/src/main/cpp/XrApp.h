@@ -649,6 +649,8 @@ private:
     void LabDropSurfaceSwapchain();
     void LabDestroySurfaceSwapchain();
     void LabSurfaceRefused(XrResult endResult);
+    void LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs);
+    bool labSurfaceLatencySaid_ = false;
     void LabAwaitSurface(protocol::VideoCodec videoCodec);
     void LabSurfaceForNewSize(uint32_t width, uint32_t height);
     static constexpr int64_t kLabSurfaceWaitNs = 250'000'000; // a few refreshes of a frame thread that is not stuck

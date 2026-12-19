@@ -5,6 +5,7 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <android/api-level.h>
 #include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
@@ -443,13 +444,27 @@ bool VideoDecoder::Prepare(const Plan& plan, Parts* parts)
         // A producer of the surface until Release deletes the codec. What the consumer really took, where the system
         // says it (Android 13): MediaCodec's frame-rendered callback. Looked up, as the app supports older systems.
         lab::Surface().ProducerConnected(SteadyClockNowNs());
+        // The first headset run said -10002 here, which was this code's own word for "not found": RTLD_DEFAULT need
+        // not see libmediandk's symbols from the app's namespace. So libmediandk itself is asked too, and the log says
+        // where it was found and on which API level.
         using SetRendered = media_status_t (*)(AMediaCodec*, void (*)(AMediaCodec*, void*, int64_t, int64_t), void*);
-        static const auto setRendered =
-            reinterpret_cast<SetRendered>(dlsym(RTLD_DEFAULT, "AMediaCodec_setOnFrameRenderedCallback"));
-        const media_status_t rendered = setRendered != nullptr ? setRendered(newCodec, OnSurfaceRendered, nullptr)
-                                                               : AMEDIA_ERROR_UNSUPPORTED;
-        LOGI("LAB surface: frame-rendered callback %s (%d)", rendered == AMEDIA_OK ? "set" : "not available",
-             static_cast<int>(rendered));
+        static const char* const kSetRendered = "AMediaCodec_setOnFrameRenderedCallback";
+        static void* const fromDefault = dlsym(RTLD_DEFAULT, kSetRendered);
+        static void* const mediaNdk = fromDefault != nullptr ? nullptr : dlopen("libmediandk.so", RTLD_NOW);
+        static void* const fromLibrary = mediaNdk != nullptr ? dlsym(mediaNdk, kSetRendered) : nullptr;
+        const auto setRendered = reinterpret_cast<SetRendered>(fromDefault != nullptr ? fromDefault : fromLibrary);
+        if (setRendered == nullptr)
+        {
+            LOGI("LAB surface: frame-rendered callback not found (API level %d, libmediandk %s)",
+                 android_get_device_api_level(), mediaNdk != nullptr ? "opened" : "not opened");
+        }
+        else
+        {
+            const media_status_t rendered = setRendered(newCodec, OnSurfaceRendered, nullptr);
+            LOGI("LAB surface: frame-rendered callback %s (%d, found %s, API level %d)",
+                 rendered == AMEDIA_OK ? "set" : "refused", static_cast<int>(rendered),
+                 fromDefault != nullptr ? "by default" : "in libmediandk", android_get_device_api_level());
+        }
     }
     // What the component took from the format: keys it does not know are usually left out here.
     AMediaFormat* labInput = AMediaCodec_getInputFormat(newCodec);
@@ -915,7 +930,11 @@ void VideoDecoder::ReleaseIntoSurface(ssize_t bufferIndex, int64_t ptsUs, int64_
         NoteError("releaseOutputBufferAtTime", released);
         return;
     }
-    lab::Surface().Released({ptsUs, timestampNs, queuedNs, outputNs}, queuedNs - callNs);
+    // Its network receive and decoder submit, for the latency report to the Mac (XrApp): as AcquireFrame does.
+    PendingFrameMetadata metadata = {};
+    ConsumeSubmittedFrameMetadata(ptsUs, &metadata);
+    lab::Surface().Released({ptsUs, timestampNs, queuedNs, outputNs, metadata.receiveTimeNs, metadata.submitTimeNs},
+                            queuedNs - callNs);
 }
 #endif
 

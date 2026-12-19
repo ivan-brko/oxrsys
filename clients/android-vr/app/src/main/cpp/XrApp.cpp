@@ -5364,6 +5364,16 @@ void XrApp::RunFrame()
         std::string labStats = labPerfStats_.Report();
         if (lab::Surface().IsOn())
         {
+            // The decoder's line of its start again: the bench reads the app's log after the run, when logcat may
+            // have dropped the first lines.
+            {
+                std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+                if (videoDecoder_ && videoDecoder_->UsesSurface() && videoDecoder_->IsInitialized())
+                {
+                    LOGI("LAB surface: the decoder writes into the surface swapchain, max %ux%u (again)",
+                         videoDecoder_->GetMaxWidth(), videoDecoder_->GetMaxHeight());
+                }
+            }
             labStats += " " + lab::Surface().Report();
         }
         labStats += LabMetricsText();
@@ -7838,6 +7848,40 @@ void XrApp::LabSurfaceForNewSize(uint32_t width, uint32_t height)
     }
 }
 
+// The Mac's latency report (one a second, the "client latency" lines of its log, which the bench counts as pictures
+// the headset showed) for a picture of the surface in its first refresh, when it was in the surface by then. Its
+// receive, decoder submit and decoder output are measured; the compositor's side is the model's: the latch kSurface-
+// LatchLeadNs before the display time, as no measured time is there for the picture when the frame goes. The log says
+// so once.
+void XrApp::LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs)
+{
+    if (!labSurfaceLatencySaid_)
+    {
+        labSurfaceLatencySaid_ = true;
+        LOGI("LAB surface: latency reports to the Mac: compositor and total to the model's latch (display time - %lld "
+             "us), not a measured one",
+             static_cast<long long>(lab::kSurfaceLatchLeadNs / 1000));
+    }
+    const int64_t latchNs = displayNs - lab::kSurfaceLatchLeadNs;
+    if (picture.receive_ns > 0 && picture.submit_ns >= picture.receive_ns)
+    {
+        latencySamples_.receiveToSubmitMs.push_back(static_cast<double>(picture.submit_ns - picture.receive_ns) / 1e6);
+    }
+    if (picture.submit_ns > 0 && picture.decoder_output_ns >= picture.submit_ns)
+    {
+        latencySamples_.submitToDecodeMs.push_back(
+            static_cast<double>(picture.decoder_output_ns - picture.submit_ns) / 1e6);
+    }
+    if (latchNs >= picture.release_ns)
+    {
+        latencySamples_.decodeToCompositorMs.push_back(static_cast<double>(latchNs - picture.release_ns) / 1e6);
+    }
+    if (picture.receive_ns > 0 && latchNs >= picture.receive_ns)
+    {
+        latencySamples_.totalClientMs.push_back(static_cast<double>(latchNs - picture.receive_ns) / 1e6);
+    }
+}
+
 // Frame thread, at the start of a refresh: no layer uses the surface swapchain then. Makes the surface a decoder asks
 // for, of its pictures' size, and takes away one that no codec writes into when another size is asked for or the
 // option has ended.
@@ -8049,7 +8093,12 @@ bool XrApp::LabSurfaceFrame(XrTime displayTime)
         // The records' acquire_ns: when the picture went into the surface. 0 for a picture submitted before that
         // (its decoder output is in the frames' records); it stays the picture's first refresh all the same.
         presentedVideoFrame_.localAcquireTimeNs = choice.released ? choice.picture.release_ns : 0;
+        presentedVideoFrame_.localReceiveTimeNs = choice.released ? choice.picture.receive_ns : 0;
         labSurfaceNewPicture_ = true;
+        if (choice.released)
+        {
+            LabSurfaceLatency(choice.picture, LabSurfaceSteadyNs(displayTime));
+        }
         presentedVideoFrame_.renderPose = pose;
         presentedVideoFrame_.hasRenderPose = choice.has_pose;
         // FrameTiming for this picture, with this refresh's wake-up, once its decoder output is known.
@@ -8069,6 +8118,10 @@ bool XrApp::LabSurfaceFrame(XrTime displayTime)
     else
     {
         presentedVideoFrame_.consecutiveReuses++;
+    }
+    if (presentedVideoFrame_.localReceiveTimeNs > 0 && nowNs >= presentedVideoFrame_.localReceiveTimeNs)
+    {
+        latencySamples_.frameAgeMs.push_back(static_cast<double>(nowNs - presentedVideoFrame_.localReceiveTimeNs) / 1e6);
     }
 
     // The Mac's phase lock (FrameTiming): as on the normal path, how long before the wake-up of the refresh whose layer

@@ -682,6 +682,8 @@ static bool IsSilent()
 
 // The control records of the client. FrameTiming is kept: sequence, refreshes, period, presentation time, decoded
 // before the wake-up, and the size of the payload. With answer_keyframes a keyframe request is answered.
+static long latencyReports = 0, latencyReportsWithTotal = 0; // the "client latency" lines of the Mac's log
+
 static void ReadControl()
 {
     const auto found = macSockets.find(protocol::CONTROL_PORT);
@@ -722,6 +724,14 @@ static void ReadControl()
             fprintf(timingFile, "%u,%u,%u,%" PRId64 ",%d,%u,%u,%d\n", timing.sequence, timing.refreshes,
                     timing.displayPeriodNs, timing.presentationTimeNs, timing.decodedBeforeWakeNs, header.payloadSize,
                     timing.version, timing.wakeLeadNs);
+        }
+        if (header.type == protocol::TcpRecordType::Control && header.payloadSize >= sizeof(protocol::LatencyReport) &&
+            payload[0] == static_cast<uint8_t>(protocol::ControlType::LatencyReport))
+        {
+            protocol::LatencyReport report = {};
+            memcpy(&report, payload, sizeof(report));
+            ++latencyReports;
+            if (report.totalClientLatencyMs > 0) ++latencyReportsWithTotal;
         }
         if (options.answer_keyframes && header.type == protocol::TcpRecordType::Control &&
             header.payloadSize >= sizeof(protocol::RequestKeyframe) &&
@@ -1226,6 +1236,10 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec* codec, size_t, bool 
     pictures.push_back(outputUs);
     decoderWake.notify_all();
     return AMEDIA_OK;
+}
+int android_get_device_api_level()
+{
+    return 34;
 }
 media_status_t AMediaCodec_setOnFrameRenderedCallback(AMediaCodec* codec,
                                                       void (*callback)(AMediaCodec*, void*, int64_t, int64_t),
@@ -1878,6 +1892,7 @@ XrResult xrDestroyInstance(XrInstance)
 {
     GpuSummary();
     SurfaceSummary();
+    Log("FAKE latency reports: %ld with_total=%ld", latencyReports, latencyReportsWithTotal);
     Log("FAKE xrDestroyInstance");
     FlushFiles();
     return XR_SUCCESS;

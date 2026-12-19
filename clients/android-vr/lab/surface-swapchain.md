@@ -71,6 +71,30 @@ runtime's numbers and not only by ours.
   the picture. It is often negative here, so the Mac's phase lock needs a new target on this path, or must be held
   fixed for a comparison.
 
+## The first headset run (120 Hz, 19 Dec)
+
+- Video flowed: about 1200 pictures per 10 s went into the surface, and the runtime's `app/motion_to_photon_latency`
+  was 17.4 to 17.8 ms, against 20.6 ms on the normal path.
+- The Mac heard of no picture: its "client latency" lines come from the client's latency report, which only the
+  normal path's drawing filled. Now the surface path fills it for each picture in its first refresh, with compositor
+  and total time to the model's latch. The log says so once.
+- `surface_match` was 3 to 9 % (26 to 104 per 10 s); `surface_mismatch` was about 1100 per 10 s. The records explain
+  it:
+  - The app's frame goes about 15 ms before the display time. It carries the newest picture then, which came out of
+    the decoder 1.5 ms (median) before the submit, 16.5 ms before the display time.
+  - Pictures come every 8.3 ms. So by the model's latch, 4 ms before the display time, one or two newer pictures are
+    in the surface. The render poses of those had not come when the frame went, so the model could not expect them.
+  - The submitted picture is the newest one out 10 ms before the display time in 93 % of the refreshes, and the
+    newest one out 4 ms before it in 3 %.
+  - So the counts are the model's honest verdict on its own 4 ms assumption, not broken accounting. Either the Quest's
+    compositor takes its picture much earlier than 4 ms before the display time (the runtime's
+    `compositor/reprojection_latency` was 12.6 ms), or the path shows newer pictures than the pose submitted. Only the
+    frame-rendered callback can tell which.
+- That callback said -10002, which was this client's own code for "not found". The lookup now also opens
+  libmediandk, and the log says the API level and where the symbol was found.
+- The decoder's line came at the start only, and logcat had dropped it by the time the bench read the log. It now
+  comes again with every stats line.
+
 ## What this path gives up
 
 - Our YUV shader. The runtime converts the decoder's buffer, and its colour matrix and range may differ from ours.
