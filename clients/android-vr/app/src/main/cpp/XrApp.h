@@ -25,6 +25,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "LabPerf.h"
+#include <SamplePhase.h>
 #include "LabRun.h"
 #include "LabSurface.h"
 #if OXRSYS_LAB_MOTION
@@ -613,6 +614,12 @@ private:
 #if OXRSYS_LAB_MOTION
     lab::Injector labInjector_;
 #endif
+    // Lab word "samplephase" (SamplePhase.h): the Mac's reports place one tracking sample of each refresh just before its
+    // pose read. Reports come on a control thread, the plan is made on the tracking thread.
+    std::mutex samplePhaseMutex_;
+    oxr::sample_phase::Scheduler samplePhase_;         // guarded by samplePhaseMutex_
+    std::atomic<int64_t> samplePhasePeriodNs_{0};     // the display period, from the tracking thread
+    void NoteSampleSent(const lab::QuestSample& sample, int64_t anchorNs, int64_t dueNs, bool extra);
 
     // Lab options of LabPerf.h. P1: performance levels; P3: thread of the frame loop. Session start, frame thread.
     void LabApplyPerfSettings();

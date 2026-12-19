@@ -535,6 +535,9 @@ static void TestPerf()
     CHECK(Described("surface") == "surface");
     CHECK(Described("metrics p1 surface") == "cpu=high gpu=high surface metrics");
     CHECK(Described("Surface") == "refused: unknown word 'Surface'");
+    CHECK(Described("samplephase") == "samplephase");
+    CHECK(Described("surface samplephase p1") == "cpu=high gpu=high surface samplephase");
+    CHECK(Described("sample_phase") == "refused: unknown word 'sample_phase'");
     CHECK(Described("lead=10 surface") == "surface lead=10");
     CHECK(Described("lead=0") == "lead=0");
     CHECK(Described("lead=20") == "lead=20");

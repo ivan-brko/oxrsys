@@ -15,6 +15,9 @@
 //                            (LabSurface.h); refused without its extensions
 //   metrics                  XR_META_performance_metrics: the runtime's counters with every stats line
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
+//   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
+//                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
+//                            samples stay evenly spaced
 //   p1 = cpu=high gpu=high   p1boost = cpu=boost gpu=boost   p2 = fence cache   p3 = thread
 // A word that is not in this list refuses the whole file: then nothing is changed.
 
@@ -38,6 +41,7 @@ struct PerfOptions
     bool thread = false;
     bool surface = false;
     bool metrics = false;
+    bool samplePhase = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }

@@ -2,10 +2,12 @@
 """Three tracking samples per refresh (OXRSYS_TRACKING_SAMPLES_PER_REFRESH=3, as in the packages): the frame loop's sample
 goes out at once from the tracking thread, and two more follow, a third and two thirds of a refresh later. Each is
 predicted as far ahead as the frame loop's, so its id (timestampNs) is its sample time plus the same lead, and the ids
-keep growing. The records hold every sample, and the path drives the poses of all of them.
+keep growing. The records hold every sample, and the path drives the poses of all of them. With the lab word
+"samplephase" the Mac's SamplePhase reports move one extra sample to where the Mac wants it, and a backup 1 ms before it.
 FAKE_HEADSET: such a build with the path (OXRSYS_LAB_MOTION); FAKE_RECORDS: one with records only. The fake runs in real
 time here, one refresh per period, because the thread's samples are timed by the clock."""
 import os
+import re
 import statistics
 import unittest
 
@@ -16,6 +18,16 @@ from test_motion import PATH_START, motion_order
 from test_records import floats
 
 HAND_JOINTS = 7  # column of packets.csv: sum of all hand joint values
+SAMPLE_PHASE_BIT = 0x40000000  # CLIENT_CAPABILITY_LAB_SAMPLE_PHASE
+
+
+def perf(text):
+    return lambda files: (files / "lab-perf.txt").write_text(text)
+
+
+def capabilities(out):
+    found = re.findall(r"FAKE client capabilities 0x([0-9a-f]+)", out.log)
+    return [int(c, 16) for c in found]
 
 
 class Tracking(client.ClientTest):
@@ -120,6 +132,54 @@ class Tracking(client.ClientTest):
             drawn_between += frame is not None and frame["sample_id"] in between_ids
             self.check_refresh(out, n, start, 0.05, 0.001)
         self.assertGreater(drawn_between, 0)
+
+    def sent_offsets(self, out, settle=150, field="sent_ns"):
+        """Times of the extra samples after the frame loop's (sent_ns: what sample phase aims at; sample_ns: when they
+        were taken, as the even spacing is planned), by their place in the refresh, once settled."""
+        offsets = {1: [], 2: []}
+        for r in self.series(out.records["samples"])[settle:-5]:
+            if len(r) == 3:
+                for k, s in enumerate(r[1:], 1):
+                    offsets[k].append(s[field] - r[0][field])
+        return offsets
+
+    def test_sample_phase_places_a_sample_where_the_mac_wants_it(self):
+        # The fake Mac's reports say: a sample 6 ms after the frame loop's sample would arrive the margin before its
+        # read. The client sends one there (it plans earlier by what an extra sample takes to go out), and the other
+        # extra 1 ms before it as a backup.
+        out = self.run_records(refreshes=1000, mac_sample_phase_us=6000, prepare=perf("samplephase"))
+        self.assertIn("LAB perf options: samplephase", out.log)
+        self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        phased = [int(m) for m in re.findall(r"LAB samplephase .* phased_refreshes=(\d+)", out.log)]
+        self.assertGreater(max(phased, default=0), 0, out.log[-2000:])  # the line every 10 s, after the first
+        offsets = self.sent_offsets(out)
+        self.assertGreater(len(offsets[2]), 300)
+        self.assertLess(abs(statistics.median(offsets[2]) - 6_000_000), 700_000, statistics.median(offsets[2]))
+        self.assertLess(abs(statistics.median(offsets[1]) - 5_000_000), 700_000, statistics.median(offsets[1]))
+        # Still unique, growing ids, each predicted as far as the frame loop's sample.
+        ids = [s["id"] for s in out.records["samples"]]
+        self.assertEqual(ids, sorted(set(ids)))
+
+    def test_sample_phase_without_reports_keeps_the_even_spacing(self):
+        # An old Mac, or sample_phase off: the client asks, nothing comes, the samples stay a third of a refresh apart.
+        out = self.run_records(refreshes=500, prepare=perf("samplephase"))
+        self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        self.assertRegex(out.log, r"LAB samplephase .* reports_used=0 .* phased_refreshes=0 ")
+        offsets = self.sent_offsets(out, settle=20, field="sample_ns")
+        for k in (1, 2):
+            self.assertGreater(min(offsets[k]), k * PERIOD / 3 - 100_000, k)
+            self.assertLess(statistics.median(offsets[k]), k * PERIOD / 3 + PERIOD / 3, k)
+
+    def test_sample_phase_reports_to_a_client_without_the_word_change_nothing(self):
+        # A client without the lab word does not ask, and drops the reports of a Mac that sends them anyway.
+        out = self.run_records(refreshes=500, mac_sample_phase_us=6000)
+        self.assertTrue(capabilities(out))
+        self.assertFalse(any(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        self.assertNotIn("LAB samplephase", out.log)
+        offsets = self.sent_offsets(out, settle=20, field="sample_ns")
+        for k in (1, 2):
+            self.assertGreater(min(offsets[k]), k * PERIOD / 3 - 100_000, k)
+            self.assertLess(statistics.median(offsets[k]), k * PERIOD / 3 + PERIOD / 3, k)
 
 
 if __name__ == "__main__":
