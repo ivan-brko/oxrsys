@@ -42,6 +42,15 @@ public:
     bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
                           oxrsys::lab_records::SampleInfo* sample = nullptr) const;
 
+    // The sample of the last GetPredictedPose and when that read was (sample_phase): id 0 before the first.
+    struct PoseRead
+    {
+        int64_t sampleId = 0;
+        int64_t receivedNs = 0;
+        int64_t readNs = 0;
+    };
+    PoseRead GetLastPoseRead() const;
+
     // Inject a tracking packet from TCP (USB mode) — same effect as receiving via UDP
     void InjectPacket(const uint8_t* data, size_t size);
 
@@ -93,6 +102,7 @@ private:
 
     mutable std::mutex poseMutex_;
     oxr::protocol::TrackingPacket latestPacket_ = {};
+    mutable PoseRead lastPoseRead_ = {}; // guarded by poseMutex_
     std::deque<HistorySample> history_;
     std::atomic<float> predictionHorizonMs_{0.0f};
     mutable std::atomic<int64_t> lastPredictionDiagnosticNs_{0};

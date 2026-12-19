@@ -571,6 +571,18 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseSyncTargetMs = std::clamp(val, 0.5f, 5.0f);
             }
         }
+        else if (key == "sample_phase")
+        {
+            values.samplePhase = ParseBool(value);
+        }
+        else if (key == "sample_phase_margin_us")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.samplePhaseMarginUs = std::clamp(val, 0, 2000);
+            }
+        }
         else if (key == "encoder_helper")
         {
             // Tri-state: "auto" (decide from the measured hardware-encoder

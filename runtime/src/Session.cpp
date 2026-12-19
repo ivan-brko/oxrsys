@@ -1445,6 +1445,15 @@ XrResult Session::LocateViews(const XrViewLocateInfo* viewLocateInfo, XrViewStat
         lastRenderHasPose_ = true;
     }
 
+    // sample_phase: when this read was, against the newest tracking sample (a hand-over; it sends nothing here).
+    {
+        std::shared_lock streamingLock(streamingServerMutex_);
+        if (streamingServer_ != nullptr)
+        {
+            streamingServer_->NotePoseRead(viewLocateInfo->displayTime);
+        }
+    }
+
     return XR_SUCCESS;
 }
 

@@ -687,6 +687,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     clientSupportsMixedRealityAlpha_.store(false);
     clientSupportsSpatialEntity_.store(false);
     clientSupportsControlReplies_.store(false);
+    clientWantsSamplePhase_.store(false);
     lastVideoSentNs_.store(0);
     lastStreamIdleSentNs_ = 0;
     localNetworkErrorLogged_ = false;
@@ -830,6 +831,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         }
     }
     controlThread_ = std::thread(&StreamingServer::ControlThread, this);
+    samplePhaseThread_ = std::thread(&StreamingServer::SamplePhaseThread, this);
     videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
     encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
 
@@ -911,6 +913,11 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         std::lock_guard<std::mutex> videoSendLock(videoSendMutex_);
     }
     videoSendCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> samplePhaseLock(samplePhaseMutex_); // as for the video send queue above
+    }
+    samplePhaseWake_.notify_all();
+    JoinWorkerThread(samplePhaseThread_, "sample phase"); // before the sockets it sends on go
     SendUsbDisconnectBestEffort();
     if (wasConnected)
     {
@@ -2208,6 +2215,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         clientUsesPeerToPeer_.store(candidateUsesPeerToPeer);
     }
     clientSupportsControlReplies_.store(false);
+    clientWantsSamplePhase_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -2490,6 +2498,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         HoldIdleSleepAssertion();
         lastVideoSentNs_.store(SteadyClockNowNs());
         clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SetSamplePhaseClient(clientConnect);
         SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, &clientAddr);
     }
     else
@@ -2571,6 +2580,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         clientUsesPeerToPeer_.store(false);
     }
     clientSupportsControlReplies_.store(false);
+    clientWantsSamplePhase_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -2845,6 +2855,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         HoldIdleSleepAssertion();
         lastVideoSentNs_.store(SteadyClockNowNs());
         clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SetSamplePhaseClient(clientConnect);
         SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, nullptr);
     }
     else
@@ -2887,6 +2898,7 @@ void StreamingServer::ResetFailedConnectLocked()
     tenBitEncodingActive_.store(false);
     packedAlphaActive_.store(false);
     clientSupportsControlReplies_.store(false);
+    clientWantsSamplePhase_.store(false);
     clientSupportsFoveatedEncoding_.store(false);
     clientSupportsFoveationEyeCenter_.store(false);
     clientSupportsStreamReconfigure_.store(false);
@@ -3059,6 +3071,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
         state_.compare_exchange_strong(previousState, State::Broadcasting);
     }
     clientSupportsControlReplies_.store(false);
+    clientWantsSamplePhase_.store(false);
     lastVideoSentNs_.store(0);
     bool hadClient = false;
     bool wasUsbClient = false;
@@ -3761,6 +3774,79 @@ void StreamingServer::HandleFrameTiming(const oxr::protocol::FrameTiming& timing
         report.wakeLeadNs = timing.wakeLeadNs; // 0: not known
     }
     phaseLock_->Push(report); // checks the bounds
+}
+
+void StreamingServer::SetSamplePhaseClient(const oxr::protocol::ClientConnect& clientConnect)
+{
+    const bool asks = oxr::sample_phase::ClientAsks(clientConnect.clientCapabilities);
+    if (asks)
+    {
+        samplePhaseConnection_.fetch_add(1);
+        const auto config = Config::Get().GetValues();
+        spdlog::info("StreamingServer: the client asks for sample_phase; sample_phase={} margin={}us",
+                     config.samplePhase ? "on" : "off", config.samplePhaseMarginUs);
+    }
+    clientWantsSamplePhase_.store(asks);
+}
+
+void StreamingServer::NotePoseRead(int64_t displayTime)
+{
+    // On the application's thread, right after its pose read: no send, no settings read, only a hand-over.
+    if (!clientWantsSamplePhase_.load(std::memory_order_relaxed) || trackingReceiver_ == nullptr)
+    {
+        return;
+    }
+    const TrackingReceiver::PoseRead read = trackingReceiver_->GetLastPoseRead();
+    {
+        std::lock_guard<std::mutex> lock(samplePhaseMutex_);
+        samplePhasePending_ = {displayTime, read.sampleId, read.receivedNs, read.readNs};
+        samplePhaseHasPending_ = true;
+    }
+    samplePhaseWake_.notify_one();
+}
+
+void StreamingServer::SamplePhaseThread()
+{
+    oxr::sample_phase::Reporter reporter;
+    uint32_t connection = 0;
+    uint64_t sent = 0;
+    int64_t nextLogNs = 0;
+    std::unique_lock<std::mutex> lock(samplePhaseMutex_);
+    while (running_.load())
+    {
+        samplePhaseWake_.wait(lock, [&] { return !running_.load() || samplePhaseHasPending_; });
+        if (!running_.load())
+        {
+            break;
+        }
+        const oxr::sample_phase::PoseRead read = samplePhasePending_;
+        samplePhaseHasPending_ = false;
+        lock.unlock();
+
+        if (connection != samplePhaseConnection_.load())
+        {
+            connection = samplePhaseConnection_.load();
+            reporter.Reset();
+        }
+        const auto config = Config::Get().GetValues();
+        oxr::protocol::SamplePhase report;
+        if (state_.load() == State::Connected &&
+            oxr::sample_phase::SendsReports(config.samplePhase, clientWantsSamplePhase_.load()) &&
+            reporter.OnPoseRead(read, 1'000'000'000ll / std::max(targetRefreshRateHz_.load(), 1u),
+                                static_cast<int64_t>(config.samplePhaseMarginUs) * 1000, &report) &&
+            SendControlPayload(&report, sizeof(report)))
+        {
+            ++sent;
+            const int64_t nowNs = SteadyClockNowNs();
+            if (nowNs >= nextLogNs)
+            {
+                spdlog::info("StreamingServer: sample_phase reports sent={} last read_after_arrival={}us margin={}us",
+                             sent, report.readAfterArrivalNs / 1000, report.marginNs / 1000);
+                nextLogNs = nowNs + 10'000'000'000ll;
+            }
+        }
+        lock.lock();
+    }
 }
 
 void StreamingServer::UpdatePredictionHorizon()

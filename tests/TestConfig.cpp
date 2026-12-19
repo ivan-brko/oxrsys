@@ -657,6 +657,34 @@ TEST_CASE("Config parser reads pacing_thread and falls back to default", "[confi
     }
 }
 
+TEST_CASE("Config parser reads sample_phase, off by default, and clamps its margin", "[config][pacing]")
+{
+    {
+        std::istringstream input("[streaming]\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK_FALSE(values.samplePhase);
+        CHECK(values.samplePhaseMarginUs == 300);
+    }
+    {
+        std::istringstream input("[streaming]\nsample_phase = true\nsample_phase_margin_us = 450\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.samplePhase);
+        CHECK(values.samplePhaseMarginUs == 450);
+    }
+    {
+        std::istringstream input("[streaming]\nsample_phase_margin_us = 99999\n");
+        CHECK(ParseConfigToml(input).samplePhaseMarginUs == 2000);
+    }
+    {
+        std::istringstream input("[streaming]\nsample_phase_margin_us = -5\n");
+        CHECK(ParseConfigToml(input).samplePhaseMarginUs == 0);
+    }
+    {
+        std::istringstream input("[streaming]\nsample_phase_margin_us = soon\n");
+        CHECK(ParseConfigToml(input).samplePhaseMarginUs == 300);
+    }
+}
+
 TEST_CASE("Config parser reads phase_sync and clamps its target", "[config][pacing]")
 {
     {

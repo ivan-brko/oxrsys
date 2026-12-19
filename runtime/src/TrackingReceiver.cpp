@@ -214,6 +214,7 @@ void TrackingReceiver::Reset()
     std::lock_guard<std::mutex> lock(poseMutex_);
     history_.clear();
     latestPacket_ = {};
+    lastPoseRead_ = {};
     hasData_.store(false);
 }
 
@@ -356,6 +357,12 @@ bool TrackingReceiver::GetFreshPose(oxr::protocol::TrackingPacket& outPacket) co
     return true;
 }
 
+TrackingReceiver::PoseRead TrackingReceiver::GetLastPoseRead() const
+{
+    std::lock_guard<std::mutex> lock(poseMutex_);
+    return lastPoseRead_;
+}
+
 bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
                                         oxrsys::lab_records::SampleInfo* sample) const
 {
@@ -371,11 +378,12 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
     }
 
     outPacket = history_.back().packet;
+    lastPoseRead_ = {history_.back().packet.timestampNs, history_.back().receiveTimeNs, SteadyClockNowNs()};
     if (sample != nullptr)
     {
-        sample->id = history_.back().packet.timestampNs;
-        sample->packetReceivedNs = history_.back().receiveTimeNs;
-        sample->poseReadNs = SteadyClockNowNs();
+        sample->id = lastPoseRead_.sampleId;
+        sample->packetReceivedNs = lastPoseRead_.receivedNs;
+        sample->poseReadNs = lastPoseRead_.readNs;
         sample->horizonMs = 0.0f;
     }
     if (history_.size() < 2)
