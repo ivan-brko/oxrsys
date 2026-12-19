@@ -814,6 +814,8 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
             projectionLayerFlags, passthroughEnabled, hasUnderlayLayers);
     frameSource.alphaBlend = oxrsys::runtime::IsAlphaFrameForStreaming(
         frameEndInfo->environmentBlendMode, sourceAlphaProjectionLayer);
+    frameSource.unpremultipliedAlpha = oxrsys::runtime::ShouldPremultiplyStreamedColor(
+        projectionLayerFlags, frameSource.alphaBlend);
 
     if (!environmentAlphaBlend && sourceAlphaProjectionLayer)
     {

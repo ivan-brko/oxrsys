@@ -964,6 +964,90 @@ TEST_CASE("Packed alpha appends each eye's alpha below the eyes",
     [device release];
 }
 
+TEST_CASE("Packed alpha premultiplies the straight colour of an unpremultiplied layer",
+          "[video][encoder][videotoolbox][passthrough]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> nals;
+
+    const bool foveated = GENERATE(false, true);
+    const bool unpremultiplied = GENERATE(false, true);
+    const MTLPixelFormat format = GENERATE(MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB);
+    CAPTURE(foveated, unpremultiplied, static_cast<int>(format));
+    VideoEncoder encoder;
+    if (foveated)
+    {
+        VideoEncoder::FoveationSettings settings = {};
+        settings.enabled = true;
+        settings.targetEyeWidth = 64;
+        settings.targetEyeHeight = 64;
+        settings.eyeWidthRatio = 1.0f;
+        settings.eyeHeightRatio = 1.0f;
+        settings.centerSizeX = 0.5f;
+        settings.centerSizeY = 0.5f;
+        settings.edgeRatioX = 2.0f;
+        settings.edgeRatioY = 2.0f;
+        encoder.SetFoveationSettings(settings);
+    }
+    encoder.SetPackedAlpha(true);
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+
+    // Straight white at a quarter alpha in the left eye, opaque white in the right.
+    FrameSource frame = {};
+    frame.left = MakeSource(device, 64, 64, format, 0x40ffffffu);
+    frame.right = MakeSource(device, 64, 64, format, 0xffffffffu);
+    frame.alphaBlend = true;
+    frame.unpremultipliedAlpha = unpremultiplied;
+    encoder.ForceKeyframe();
+    REQUIRE(encoder.EncodeStereo(
+        std::move(frame),
+        1'000'000,
+        [&](const uint8_t* data, size_t size, bool, int64_t) {
+            std::lock_guard<std::mutex> lock(mutex);
+            nals.emplace_back(data, data + size);
+        },
+        [](const VideoEncoder::FrameMetrics&) {}));
+    encoder.FlushPendingFrames();
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+
+    std::lock_guard<std::mutex> lock(mutex);
+    CVPixelBufferRef decoded = DecodeH264Keyframe(nals);
+    REQUIRE(decoded != nullptr);
+    CVPixelBufferLockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(decoded));
+    const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(decoded);
+    const uint8_t leftG = base[32 * bytesPerRow + 32 * 4 + 1];
+    const uint8_t rightG = base[32 * bytesPerRow + 96 * 4 + 1];
+    const size_t alphaRow = 64 + oxr::protocol::PackedAlphaRows(64) / 2;
+    const uint8_t leftAlpha = base[alphaRow * bytesPerRow + 32 * 4 + 1];
+    CVPixelBufferUnlockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(decoded);
+
+    // Linear 64/255 white is sRGB code 137. Opaque colour and the alpha rows do not change.
+    if (unpremultiplied)
+    {
+        CHECK(leftG > 127);
+        CHECK(leftG < 147);
+    }
+    else
+    {
+        CHECK(leftG > 235);
+    }
+    CHECK(rightG > 235);
+    CHECK(leftAlpha > 54);
+    CHECK(leftAlpha < 74);
+
+    [queue release];
+    [device release];
+}
+
 // The runtime defines this in EntryPoint.cpp; the Vulkan swapchain code links against it.
 VulkanDispatch gVulkanDispatch;
 

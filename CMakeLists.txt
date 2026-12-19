@@ -252,6 +252,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestVideoCodecSelection.cpp
     tests/TestVideoTextureFormat.cpp
     tests/TestVulkanDispatch.cpp
+    tests/TestAlphaPremultiply.cpp
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
     tests/TestProtocolLayout.cpp

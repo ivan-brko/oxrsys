@@ -34,4 +34,14 @@ inline bool ShouldEnablePackedAlpha(bool passthroughEnabled,
            appHasAlphaBlendFrame;
 }
 
+// The Quest client blends packed-alpha video as premultiplied colour. An alpha frame whose projection
+// layer says its colour is straight (XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT) is premultiplied
+// before encode; an opaque frame keeps its colour, since its alpha is not streamed.
+inline bool ShouldPremultiplyStreamedColor(XrCompositionLayerFlags projectionLayerFlags,
+                                           bool alphaFrame)
+{
+    return alphaFrame &&
+           (projectionLayerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT) != 0;
+}
+
 } // namespace oxrsys::runtime

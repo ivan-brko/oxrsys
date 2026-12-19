@@ -160,6 +160,7 @@ struct FrameSource
     FrameImageSource left = {};
     FrameImageSource right = {};
     bool alphaBlend = false;
+    bool unpremultipliedAlpha = false; // alpha frame whose projection layer has straight colour
     std::vector<FrameOverlayLayer> overlays = {}; // back to front; underlay=true before projection, false after
 
     bool IsStereoValid() const
@@ -172,6 +173,7 @@ struct FrameSource
         left.Reset();
         right.Reset();
         alphaBlend = false;
+        unpremultipliedAlpha = false;
         overlays.clear();
     }
 };
