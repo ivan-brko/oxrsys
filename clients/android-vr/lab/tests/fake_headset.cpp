@@ -86,6 +86,8 @@ struct Options
     long three_dof_for = 1000000; // position the runtime gives wanders off by 15 cm
     long orientation_lost_at = 0; // flags 1: not even the orientation is tracked
     long orientation_lost_for = 1;
+    long flap_at = 0;           // the position is tracked in every other refresh only (flags 7 and 15)
+    long flap_for = 0;
     long recenter_event = 1;    // 0: the poses change, but the runtime says nothing
     long untracked_at = 0;      // one refresh without position tracking
     long untracked_for = 1;     // or more
@@ -2161,6 +2163,7 @@ static uint32_t ViewStateFlags()
     if (options.orientation_lost_at != 0 && refresh >= options.orientation_lost_at &&
         refresh < options.orientation_lost_at + options.orientation_lost_for)
         return 1;
+    if (refresh >= options.flap_at && refresh < options.flap_at + options.flap_for && refresh % 2 == 1) return 7;
     return refresh == options.invalid_at || IsThreeDof() ? 5 : IsUntracked() ? 7 : 15;
 }
 static bool IsUntracked()
@@ -2359,7 +2362,7 @@ int main(int count, char** arguments)
         OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
         OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
         OPTION(jump_at), OPTION(jump_by), OPTION(jump_frames), OPTION(jump_count), OPTION(jump_every), OPTION(pickup_at),
-        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(creep_at),
+        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),

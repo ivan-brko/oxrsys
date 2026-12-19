@@ -105,8 +105,12 @@ class Motion(ClientTest):
         self.assertNotIn("PathStart", [e[0] for e in out.events])
 
     def test_safety_stops(self):
+        # A person: the change must last 300 ms (LASTING refreshes) and then stops the run. A step of 6 cm without a turn,
+        # still before and after, is a correction of the tracking (test_tracking_jump_of_a_headset_that_lies_still); with
+        # 3 degrees it is no correction. The person's real pick-up: test_picked_up_stops_quickly.
         at = PATH_START + 300
-        for options, reason in (({"move_at": at}, "HeadsetMoved"), ({"turn_at": at}, "HeadsetMoved"),
+        for options, reason in (({"move_at": at, "turn_at": at, "turn_by": 3}, "HeadsetMoved"),
+                                ({"turn_at": at}, "HeadsetMoved"),
                                 ({"untracked_at": at - 46, "untracked_for": 100}, "TrackingLost"),
                                 ({"drop_at": at}, "StreamLost"), ({"stop_at": at}, "SessionStopped"),
                                 ({"pause_at": at}, "SessionStopped"), ({"boot_jump_at": at}, "EndTime")):
@@ -114,9 +118,10 @@ class Motion(ClientTest):
                 out = self.client(motion_order(), refreshes=at + 3000, **options)
                 self.assertEqual(self.exit_reason(out), reason)
                 last = out.ends[-1]
-                self.assertLessEqual(last[0], at + (300 if reason == "StreamLost" else 1))
+                stop = at + (self.LASTING if reason == "HeadsetMoved" else 0)
+                self.assertLessEqual(last[0], at + 300 if reason == "StreamLost" else stop + 1)
                 if reason in ("HeadsetMoved", "TrackingLost", "EndTime"):
-                    self.assertEqual((last[0], last[2]), (at, 0), "nothing is shown in the refresh of the stop")
+                    self.assertEqual((last[0], last[2]), (stop, 0), "nothing is shown in the refresh of the stop")
                     self.assertEqual(out.records["intervals"][-1]["presentation_time_us"], 0)
                 self.assertEqual(out.log.count("FAKE connect loopback port 9944"), 1)
                 self.assertNotIn("Reconnecting", out.log)
@@ -141,7 +146,7 @@ class Motion(ClientTest):
         at = PATH_START + 100
         out = self.client(motion_order(), refreshes=at + 600, untracked_at=at, untracked_for=20, move_at=at + 5)
         self.assertEqual(self.exit_reason(out), "HeadsetMoved")
-        self.assertEqual(out.ends[-1][0], at + 20)  # as soon as it is tracked again
+        self.assertEqual(out.ends[-1][0], at + 20 + self.LASTING)  # 300 ms after it is tracked again
 
     def test_allowed_movement(self):
         out = self.client(motion_order(), refreshes=PATH_START + 600, shift_at=PATH_START + 300)
@@ -169,12 +174,12 @@ class Motion(ClientTest):
     def test_lifted_before_the_start(self):
         # It was steady for 10 s, but the connection was lost meanwhile, so the path does not move yet.
         at = PATH_START + 100
-        for options in ({"move_at": at}, {"turn_at": at}, {"move_at": at, "untracked_at": at},
+        for options in ({"move_at": at, "turn_at": at, "turn_by": 3}, {"turn_at": at}, {"move_at": at, "untracked_at": at},
                         {"move_at": PATH_START + 1}):
             with self.subTest(options):
                 out = self.client(motion_order(), refreshes=PATH_START + 600, drop_at=500, **options)
                 self.assertEqual(self.exit_reason(out), "HeadsetMoved")
-                last = options.get("move_at", at) + ("untracked_at" in options)
+                last = options.get("move_at", at) + ("untracked_at" in options) + self.LASTING
                 self.assertEqual((out.ends[-1][0], out.ends[-1][2]), (last, 0))
                 self.assertNotIn("PathStart", [e[0] for e in out.events])
 
@@ -460,6 +465,11 @@ class Motion(ClientTest):
                          ["LAB tracking 3DOF: view_state_flags 5"])
         self.assertNotIn("LAB headset moved", out.log)
         self.assertEqual({s["view_state_flags"] for s in out.records["samples"][5:]}, {5})
+        # The drift of the IMU from the armed pose, every 10 s from arming: 1500 refreshes are 16.7 s.
+        drift = re.findall(r"LAB 3DOF drift: yaw (-?[\d.]+) pitch (-?[\d.]+) roll (-?[\d.]+) deg, ([\d.]+) deg in all "
+                           r"since the stop was armed", out.log)
+        self.assertEqual(len(drift), 2)
+        self.assertLess(float(drift[-1][3]), 1.0)  # the stand's 0.2 degrees of noise
 
     def test_3dof_without_the_word(self):
         # As before: no steady tracking, no path, and nothing logged about 3DOF.
@@ -489,18 +499,57 @@ class Motion(ClientTest):
                                   r"stop was armed): 0.0 cm")
         self.assertNotIn("PathStart", [e[0] for e in out.events])
 
-    def test_3dof_then_6dof(self):
-        # Back to 6DOF 200 refreshes after PathStart, 15 cm from where 3DOF had it: the position counts from there.
+    def test_3dof_then_6dof_after_arming_ends_the_run(self):
+        # Review of 19 Dec: armed with turns only, the headset may be in someone's hands when 6DOF comes back, and its
+        # position then says nothing. A lift of 30 cm with a 6 degree turn during 3DOF, then 6DOF: TrackingLost at once,
+        # never a run that goes on; the same without the lift, and before PathStart (armed, waiting for a picture).
         at = PATH_START + 200
-        out = self.three_dof(at + 1200, three_dof_for=at - 1)
+        for options in ({"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 6},
+                        {"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 9, "pickup_ms": 1000}, {},
+                        {"drop_at": 500}):
+            with self.subTest(options):
+                out = self.three_dof(at + 900, three_dof_for=at - 1, **options)
+                self.assertEqual(self.stop_refresh(out, "TrackingLost"), at)
+                self.assertEqual(len(re.findall(r"LAB tracking changed 3DOF->6DOF after arming: view_state_flags 15",
+                                                out.log)), 1)
+                self.assertNotIn("LAB headset moved", out.log)
+
+    def test_3dof_then_6dof_before_arming(self):
+        # 6DOF before the stop is armed: the 10 s of steady tracking start again there, with the position, and from
+        # then on it is a 6DOF run: a lift without a turn stops it, a loss of the position (flags 7) is lost tracking.
+        back = 400
+        out = self.three_dof(PATH_START + 1500, three_dof_for=back - 1)
         self.assertEqual(self.exit_reason(out), "SessionStopped")
-        self.assertEqual(re.findall(r"LAB tracking \w+: view_state_flags \d+", out.log),
-                         ["LAB tracking 3DOF: view_state_flags 5", "LAB tracking 6DOF: view_state_flags 15"])
-        self.assertIn("LAB movement stop: position taken from the first refresh with a tracked position", out.log)
-        # And then a lift of 10 cm without a turn stops it.
-        out = self.three_dof(at + 1200, three_dof_for=at - 1, pickup_at=at + 300, pickup_deg=0)
+        self.assertEqual(self.path_start(out), back + PATH_START - 1)
+        self.assertIn("LAB tracking changed 3DOF->6DOF before arming: view_state_flags 15, the 10 s start again", out.log)
+        self.assertEqual(re.findall(r"LAB tracking \w+: view_state_flags \d+, changes \d+", out.log),
+                         ["LAB tracking 3DOF: view_state_flags 5, changes 1",
+                          "LAB tracking 6DOF: view_state_flags 15, changes 1"])
+        at = back + PATH_START + 200
+        out = self.three_dof(at + 900, three_dof_for=back - 1, pickup_at=at, pickup_deg=0)
         stop = self.stop_refresh(out, "HeadsetMoved")
-        self.assertLessEqual((stop - at - 300) * PERIOD, 500e6)
+        self.assertLessEqual((stop - at) * PERIOD, 500e6)
+        out = self.three_dof(at + 900, three_dof_for=back - 1, untracked_at=at, untracked_for=100)
+        self.assertEqual(self.stop_refresh(out, "TrackingLost"), at + 46)
+
+    def test_6dof_run_with_the_word_is_as_before(self):
+        # A run that had its position from the start: flags 7 are lost tracking after 0.5 s, as without the word.
+        at = PATH_START + 300
+        prepare = lambda files: (files / "lab-perf.txt").write_text("allow3dof")
+        out = self.client(motion_order(), prepare, refreshes=at + 600, untracked_at=at, untracked_for=100)
+        self.assertEqual(self.stop_refresh(out, "TrackingLost"), at + 46)
+        out = self.client(motion_order(), prepare, refreshes=at + 600, untracked_at=at, untracked_for=40)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertNotIn("LAB tracking changed", out.log)
+        self.assertNotIn("LAB 3DOF drift", out.log)
+        # Flags that change every refresh: at most one line a second, with the number of changes.
+        out = self.client(motion_order(), prepare, refreshes=at + 600, flap_at=at, flap_for=300)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        lines = re.findall(r"LAB tracking (\d)DOF: view_state_flags (\d+), changes (\d+)", out.log)
+        self.assertLessEqual(len(lines), 2 + 300 * PERIOD / 1e9)
+        # Those of the last second may stay uncounted when the flags end as they were in the last line.
+        self.assertGreaterEqual(sum(int(c) for _, _, c in lines), 300 - 1e9 / PERIOD - 1)
+        self.assertIn(("3", "7"), [(m, f) for m, f, _ in lines])
 
     def test_orientation_lost_in_3dof(self):
         # Without a tracked orientation (flags 1) for 0.5 s after PathStart: TrackingLost; shorter is allowed.
