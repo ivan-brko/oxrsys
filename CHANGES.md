@@ -16,6 +16,9 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 - Added opt-in Wi-Fi peer-to-peer (AWDL) direct streaming (`streaming.wifi_peer_to_peer`, Bonjour
   `_oxrsys-p2p._udp`, `PeerToPeerLink` loopback relay, and `runtime_status.json`
   `peer_to_peer_link` state) for Vision Pro, with automatic fallback to the Mac's LAN address.
+- Added `streaming.usb_only` (default `false`): with `transport = "usb_adb"` the runtime opens only
+  its USB ADB TCP listeners on `127.0.0.1`, with no Wi-Fi failover, discovery beacon, or UDP socket.
+  Streaming refuses to start when another transport is selected.
 - Connection reliability across the runtime, Home, and all headset clients:
   - The runtime times out a silent headset from its control thread, even while the application
     submits no frames, and a new USB client replaces a half-open ADB stream.
