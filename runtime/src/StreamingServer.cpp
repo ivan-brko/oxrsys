@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "PeerToPeerBridge.h"
 #include "PeerToPeerFraming.h"
+#include "RefreshRate.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
 #include "RuntimeStatus.h"
@@ -2231,9 +2232,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         packetDispatchState_->videoUsesTcp = false;
         packetDispatchState_->acceptingPackets = true;
     }
-    uint32_t negotiatedRefresh = clientConnect.refreshRateHz > 0
-        ? clientConnect.refreshRateHz
-        : refreshRateHz_;
+    uint32_t negotiatedRefresh = oxrsys::NegotiatedRefreshHz(clientConnect.refreshRateHz, refreshRateHz_);
     spdlog::info("StreamingServer: WiFi client '{}' refresh report={}Hz server_target={}Hz negotiated={}Hz",
                  clientName,
                  clientConnect.refreshRateHz,
@@ -2596,9 +2595,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         packetDispatchState_->videoUsesTcp = true;
         packetDispatchState_->acceptingPackets = true;
     }
-    uint32_t negotiatedRefresh = clientConnect.refreshRateHz > 0
-        ? clientConnect.refreshRateHz
-        : refreshRateHz_;
+    uint32_t negotiatedRefresh = oxrsys::NegotiatedRefreshHz(clientConnect.refreshRateHz, refreshRateHz_);
     spdlog::info("StreamingServer: USB client '{}' refresh report={}Hz server_target={}Hz negotiated={}Hz",
                  clientName,
                  clientConnect.refreshRateHz,
@@ -3737,9 +3734,13 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::FrameTiming) &&
              size >= oxr::protocol::FRAME_TIMING_BASE_SIZE)
     {
-        // A longer, later version: the known prefix counts.
+        // A longer, later version: the known prefix counts. A version 1 report (24 bytes) has no wake lead.
         oxr::protocol::FrameTiming timing = {};
         std::memcpy(&timing, data, std::min(size, sizeof(timing)));
+        if (size < oxr::protocol::FRAME_TIMING_V2_SIZE)
+        {
+            timing.wakeLeadNs = 0;
+        }
         HandleFrameTiming(timing);
     }
 }
@@ -3755,6 +3756,10 @@ void StreamingServer::HandleFrameTiming(const oxr::protocol::FrameTiming& timing
     report.decodedBeforeWakeNs = timing.decodedBeforeWakeNs;
     report.displayPeriodNs = timing.displayPeriodNs;
     report.refreshes = timing.refreshes;
+    if (timing.version >= 2 && timing.wakeLeadNs != 0)
+    {
+        report.wakeLeadNs = timing.wakeLeadNs; // 0: not known
+    }
     phaseLock_->Push(report); // checks the bounds
 }
 
@@ -4219,6 +4224,14 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         sent = SendNalUnit(packetDispatchState_, frame.frameIndex, nalData, nalSize,
                            nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec,
                            &pacer) && sent;
+    }
+    if (sent && phaseLock_ != nullptr)
+    {
+        // A repeat on the headset with no frame sent for it is the app's or the encoder's, not the phase lock's.
+        // Every path that sends video must call this: a frame sent without it, or one counted here whose send failed
+        // in part and that the headset still showed, makes the lock leave real misses out (at most refreshes - 1 per
+        // report, see PhaseLock Use).
+        phaseLock_->NoteSent(frame.timestampNs);
     }
     if (frame.labToken != 0)
     {

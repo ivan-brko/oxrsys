@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 using oxrsys::phase_lock::Controller;
@@ -24,6 +26,7 @@ namespace
 {
 
 constexpr int64_t kPeriod = 11'111'111; // 90 Hz on the Mac's grid
+constexpr int64_t kPeriod120 = 8'333'333;
 
 struct Scenario
 {
@@ -48,6 +51,29 @@ struct Scenario
     double stuckFromSeconds = 0;     // the stamp sticks from this time on
     int64_t usableAfterOutputNs = 0; // a picture can be picked up only this long after its output stamp (review 1, F2)
     double reconnectEverySeconds = 0; // > 0: a new connection this often (ForgetReports, as on every Connected)
+    int64_t macPeriod = kPeriod;     // the Mac's grid (the negotiated refresh)
+    // The headset's runtime moves the app's wake-up later at start (Quest 3, 18 December 2026: VrApi Prd 29 -> 23 ms,
+    // display - wake 27.2 -> 19.8 ms in about 8 s): wake += rampNs x (1 - e^(-t/tau)), scaled to reach rampNs at
+    // rampEndSeconds. The refreshes themselves (display times) do not move.
+    int64_t wakeRampNs = 0;
+    double wakeRampTauSeconds = 3.0;
+    double wakeRampEndSeconds = 8.0;
+    // The same later in the session (Meta changes Prd or CFL): from wakeChangeAtSeconds on, + wakeChangeNs the same way.
+    int64_t wakeChangeNs = 0;
+    double wakeChangeAtSeconds = -1.0;
+    double wakeChangeTauSeconds = 1.0;
+    int64_t wakeLeadNs = 27'200'000; // predicted display time - wake before any ramp or change
+    bool reportWakeLead = false;     // the reports carry it (FrameTiming version 2)
+    double reconnectAtSeconds = -1;  // >= 0: one new connection then, its headset waking reconnectPhaseJumpNs later
+    int64_t reconnectPhaseJumpNs = 0;
+    int64_t lyingLeadNs = 0;         // > 0: the reported lead swings by this much every 7 s, whatever the wake does
+    // The Mac's pipeline: its median wanders in steps of this size (random, every pipelineStepEverySeconds on
+    // average, within +-pipelineStepMaxNs), as in the runs of 18 December.
+    int64_t pipelineStepNs = 0;
+    double pipelineStepEverySeconds = 3.0;
+    int64_t pipelineStepMaxNs = 1'000'000;
+    double appSkipShare = 0.0;       // the app submits no frame for this share of the grid's frames
+    bool noteSent = false;           // the Mac tells the controller which frames it sent (Controller::NoteSent)
 };
 
 struct Result
@@ -64,6 +90,7 @@ struct Result
     std::vector<State> states;
     std::vector<int64_t> offsets;         // the controller's offset after each frame
     std::vector<bool> adaptationIdle;     // the controller's AdaptationIdle() after each frame
+    std::vector<int64_t> wakeShift;       // the headset's wake-up shift at each frame (ramp and change)
     Controller* controller = nullptr;
 };
 
@@ -98,6 +125,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
     std::exponential_distribution<double> tail(s.tailMeanMs > 0 ? 1.0 / (s.tailMeanMs * 1e6) : 1.0);
 
     const double questPeriod = static_cast<double>(s.questPeriod) * (1.0 + s.driftPpm * 1e-6);
+    const int64_t macPeriod = s.macPeriod;
     const int64_t end = static_cast<int64_t>(s.seconds * 1e9);
     const int64_t settle = static_cast<int64_t>(settleSeconds * 1e9);
 
@@ -117,9 +145,34 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
     int64_t deadline = 0;
     int64_t questWakeIndex = 0;
     uint32_t refreshesSinceShown = 0;
-    auto questWake = [&](int64_t k) {
-        return s.firstQuestWake + static_cast<int64_t>(std::llround(questPeriod * static_cast<double>(k)));
+    // The wake-up's shift at time t (Mac clock): the start-up ramp and a later change.
+    auto wakeShift = [&](int64_t t) {
+        const double seconds = static_cast<double>(t) / 1e9;
+        double shift = 0.0;
+        if (s.wakeRampNs != 0)
+        {
+            const double x = std::min(std::max(seconds, 0.0), s.wakeRampEndSeconds);
+            shift += static_cast<double>(s.wakeRampNs) * (1.0 - std::exp(-x / s.wakeRampTauSeconds)) /
+                     (1.0 - std::exp(-s.wakeRampEndSeconds / s.wakeRampTauSeconds));
+        }
+        if (s.wakeChangeNs != 0 && s.wakeChangeAtSeconds >= 0 && seconds >= s.wakeChangeAtSeconds)
+        {
+            shift += static_cast<double>(s.wakeChangeNs) *
+                     (1.0 - std::exp(-(seconds - s.wakeChangeAtSeconds) / s.wakeChangeTauSeconds));
+        }
+        return static_cast<int64_t>(std::llround(shift));
     };
+    int64_t firstQuestWake = s.firstQuestWake;
+    bool reconnected = false;
+    auto questRefresh = [&](int64_t k) {
+        return firstQuestWake + static_cast<int64_t>(std::llround(questPeriod * static_cast<double>(k)));
+    };
+    auto questWake = [&](int64_t k) { return questRefresh(k) + wakeShift(questRefresh(k)); };
+    std::uniform_real_distribution<double> stepClock(0.0, 1.0);
+    std::normal_distribution<double> leadJitter(0.0, 150'000.0);
+    int64_t pipelineShift = 0;
+    int64_t nextPipelineStep =
+        s.pipelineStepNs > 0 ? static_cast<int64_t>(s.pipelineStepEverySeconds * 1e9 * 2 * stepClock(rng)) : -1;
     bool resetDone = false;
     int64_t nextReconnect = s.reconnectEverySeconds > 0 ? static_cast<int64_t>(s.reconnectEverySeconds * 1e9) : -1;
 
@@ -181,6 +234,16 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
                     }
                     report.displayPeriodNs = s.questPeriod;
                     report.refreshes = refreshes;
+                    if (s.reportWakeLead)
+                    {
+                        // Measured on the headset like decodedBeforeWake; the wake-up itself jitters a little.
+                        report.wakeLeadNs = s.wakeLeadNs - (wake - questRefresh(questWakeIndex)) +
+                                            static_cast<int64_t>(leadJitter(rng));
+                        if (s.lyingLeadNs > 0)
+                        {
+                            report.wakeLeadNs = s.wakeLeadNs + ((acquire / 7'000'000'000) % 2 == 0 ? 0 : -s.lyingLeadNs);
+                        }
+                    }
                     reports.push_back({acquire + s.reportDelayNs, report});
                 }
             }
@@ -196,32 +259,63 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         {
             resetDone = true;
             controller.ResetGrid();
-            deadline += kPeriod / 3; // the new grid has another phase
+            deadline += macPeriod / 3; // the new grid has another phase
         }
 
+        if (s.reconnectAtSeconds >= 0 && !reconnected && static_cast<double>(frameStart) / 1e9 >= s.reconnectAtSeconds)
+        {
+            reconnected = true;
+            controller.ForgetReports();
+            // The new connection's headset wakes at another phase: shift its refresh grid, keeping the index.
+            firstQuestWake += s.reconnectPhaseJumpNs;
+            reports.clear();
+        }
         if (nextReconnect >= 0 && frameStart >= nextReconnect)
         {
             controller.ForgetReports();
             nextReconnect += static_cast<int64_t>(s.reconnectEverySeconds * 1e9);
         }
-        const int64_t step = controller.OnFrame(frameStart, kPeriod);
+        const int64_t step = controller.OnFrame(frameStart, macPeriod);
         r.steps.push_back(step);
         r.frameTimes.push_back(deadline);
         r.states.push_back(controller.CurrentState());
         r.offsets.push_back(controller.OffsetNs());
         r.adaptationIdle.push_back(controller.AdaptationIdle());
+        r.wakeShift.push_back(wakeShift(frameStart));
 
+        if (nextPipelineStep >= 0 && frameStart >= nextPipelineStep)
+        {
+            const int64_t step = unit(rng) < 0.5 ? -s.pipelineStepNs : s.pipelineStepNs;
+            pipelineShift = std::clamp(pipelineShift + step, -s.pipelineStepMaxNs, s.pipelineStepMaxNs);
+            nextPipelineStep += static_cast<int64_t>(s.pipelineStepEverySeconds * 1e9 * 2 * stepClock(rng));
+        }
         // The picture of this frame: submitted 2 ms after the start, decoded after the pipeline.
-        double delay = static_cast<double>(s.pipelineNs) + jitter(rng);
+        double delay = static_cast<double>(s.pipelineNs + pipelineShift) + jitter(rng);
         if (s.tailShare > 0 && unit(rng) < s.tailShare)
         {
             delay += tail(rng);
         }
-        inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
+        if (s.appSkipShare <= 0 || unit(rng) >= s.appSkipShare)
+        {
+            inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
+            if (s.noteSent)
+            {
+                controller.NoteSent(frameStart + 2'000'000);
+            }
+        }
 
-        deadline += kPeriod + step;
+        deadline += macPeriod + step;
     }
     return r;
+}
+
+// The hard bound on the grid's moves from the seed: the start-up hold (half a period + holdAllowance, once), then one
+// period + 200 ppm of the time since the hold ended (less than the time since the seed).
+double AllowedMoveNs(int64_t sinceSeedNs, int64_t periodNs)
+{
+    const Settings settings;
+    return static_cast<double>(periodNs / 2 + settings.holdAllowanceNs) + settings.budgetPeriods * static_cast<double>(periodNs) +
+           settings.budgetPpm * 1e-6 * static_cast<double>(sinceSeedNs);
 }
 
 std::vector<int64_t> After(const Result& r, int64_t fromNs, const std::vector<int64_t>& values)
@@ -451,7 +545,9 @@ TEST_CASE("Phase lock raises its target for a picture that is usable late, or gi
         const double waitOff = Median(After(free, 90'000'000'000, free.pickupWaits));
         INFO("L " << lag << ": target " << on.TargetNs() << ", repeats on " << repeatsOn << " off " << repeatsOff
                   << ", pickup wait on " << waitOn << " off " << waitOff << ", gave up " << on.GiveUps());
-        CHECK(on.TargetNs() > 2'500'000);
+        // Up to the old cap at least (v3: the slower locked loop ends one step lower at L = 2 ms, 2.5 instead of 2.75,
+        // at the same latency counting a repeat as a period: 3.59 against 3.56 ms).
+        CHECK(on.TargetNs() >= 2'500'000);
         CHECK(on.TargetNs() <= 5'000'000);
         // Better than off: a shorter wait, at most a point more repeats, and less latency counting a repeat as a period.
         CHECK(waitOn < waitOff);
@@ -461,25 +557,176 @@ TEST_CASE("Phase lock raises its target for a picture that is usable late, or gi
     }
 }
 
+// Review of v3 at 120 Hz: the lock at the highest target compared its 5 ms with half a period + 3 % of one (4.42 ms at
+// 120 Hz), so it always gave up there, though a picture usable only L ms after its stamp waits L + half a period free
+// running. The reviewer's sweep: L from 3.5 to 5 ms, at 90 and at 120 Hz. The lock must hold and save time.
+TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t lag : {3'500'000LL, 4'000'000LL, 4'500'000LL, 5'000'000LL})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.jitterMs = 0.6;
+            s.usableAfterOutputNs = lag;
+            s.seconds = 300.0;
+            Controller on;
+            const Result locked = Simulate(s, on, 90.0);
+            s.reports = false;
+            Controller off;
+            const Result free = Simulate(s, off, 90.0);
+            const double repeatsOn =
+                static_cast<double>(locked.repeatsSince) / static_cast<double>(locked.refreshesSince);
+            const double repeatsOff = static_cast<double>(free.repeatsSince) / static_cast<double>(free.refreshesSince);
+            const double costOn = Median(After(locked, 90'000'000'000, locked.pickupWaits)) +
+                                  repeatsOn * static_cast<double>(periodNs);
+            const double costOff =
+                Median(After(free, 90'000'000'000, free.pickupWaits)) + repeatsOff * static_cast<double>(periodNs);
+            const auto stats = on.TakeStats();
+            INFO("period " << periodNs << " L " << lag << ": target " << on.TargetNs() << ", cost on " << costOn
+                           << " off " << costOff << ", usable " << stats.usableMs << " ms, gave up " << on.GiveUps());
+            CHECK(on.GiveUps() == 0);
+            CHECK(on.TargetNs() >= lag);
+            // Counting a repeat as a period: at least 1 ms less (measured 1.6-2.9 ms).
+            CHECK(costOn < costOff - 1.0e6);
+        }
+    }
+}
+
+// Review of pl3c: the free-running side took what a picture needs from the margins the shown pictures had, and while
+// locked those sit where the lock puts them (target less the pipeline's spread), not where a picture needs them. With a
+// noisy pipeline (sd 1.5 ms, tails) and 2 ms needed after the stamp the lock kept a grid worse than free running (120
+// Hz: 7.9 ms against 6.9). Both sides are now measured from the reports. Cost: mean wait plus a period per repeated
+// refresh, after the first 90 s, averaged over 4 seeds (review of pl3d: one seed is luck, single seeds missed the
+// bounds by up to 0.7 ms). The lock, with its give-ups and retries, may cost at most 0.75 ms more than no lock where
+// no lock is better, and must save at least 1 ms where the lock does (the quieter pipeline). At 90 and 120 Hz. Over
+// seeds 1-20 in groups of 4: -0.43 to +0.57 ms saved on the noisy rows, 1.31 to 1.82 ms on the quieter one.
+TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no lock", "[phase-lock]")
+{
+    struct Row
+    {
+        double jitterMs;
+        double tailShare;
+        bool lockBetter; // than no lock, by at least 1 ms
+        bool giveUp;     // the lock alone costs more than no lock at both rates (by 1-1.7 ms)
+    };
+    constexpr uint32_t kSeeds = 4;
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (const Row& row : {Row{1.5, 0.0, false, false}, Row{1.5, 0.4, false, true}, Row{0.6, 0.4, true, false}})
+        {
+            const auto cost = [periodNs](const Result& r) {
+                const auto waits = After(r, 90'000'000'000, r.pickupWaits);
+                double sum = 0.0;
+                for (int64_t wait : waits)
+                {
+                    sum += static_cast<double>(wait);
+                }
+                return sum / static_cast<double>(std::max<size_t>(waits.size(), 1)) +
+                       static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince) *
+                           static_cast<double>(periodNs);
+            };
+            double costOn = 0.0, costOff = 0.0;
+            uint32_t giveUps = 0;
+            for (uint32_t seed = 1; seed <= kSeeds; ++seed)
+            {
+                Scenario s;
+                s.macPeriod = periodNs;
+                s.questPeriod = periodNs;
+                s.jitterMs = row.jitterMs;
+                s.tailShare = row.tailShare;
+                s.tailMeanMs = 2.0;
+                s.usableAfterOutputNs = 2'000'000;
+                s.seconds = 300.0;
+                s.seed = seed;
+                Controller on;
+                costOn += cost(Simulate(s, on, 90.0)) / kSeeds;
+                giveUps += on.GiveUps();
+                s.reports = false;
+                Controller off;
+                costOff += cost(Simulate(s, off, 90.0)) / kSeeds;
+            }
+            INFO("period " << periodNs << " jitter " << row.jitterMs << " tails " << row.tailShare << ": cost on "
+                           << costOn << " off " << costOff << ", gave up " << giveUps);
+            if (row.lockBetter)
+            {
+                CHECK(costOn < costOff - 1.0e6);
+            }
+            else
+            {
+                // (Sd 1.5 ms without tails: at 90 Hz the lock alone still saves a little, at 120 it costs 1.2 ms.)
+                CHECK(costOn < costOff + 0.75e6);
+            }
+            if (row.giveUp)
+            {
+                CHECK(giveUps >= kSeeds);
+            }
+        }
+    }
+}
+
+// The Mac knows which frames it sent (Controller::NoteSent): a repeat for a frame the app never submitted is no miss
+// of the lock's, and must not raise the target (review of pl3d). Without NoteSent an app that skips 6-10 % of its
+// frames raised it to 1.75-2.25 ms, the picture waiting up to a millisecond longer for nothing.
+TEST_CASE("Phase lock leaves the app's missing frames out of its misses", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double skip : {0.06, 0.1})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.jitterMs = 0.6;
+            s.appSkipShare = skip;
+            s.seconds = 200.0;
+            Controller blind;
+            const Result without = Simulate(s, blind, 90.0);
+            s.noteSent = true;
+            Controller told;
+            const Result with = Simulate(s, told, 90.0);
+            const auto stats = told.TakeStats();
+            INFO("period " << periodNs << " skip " << skip << ": target " << told.TargetNs() << " (without NoteSent "
+                           << blind.TargetNs() << "), unsent repeats " << stats.unsentRepeats << " of "
+                           << stats.repeatedRefreshes);
+            CHECK(told.GiveUps() == 0);
+            CHECK(told.TargetNs() <= Settings{}.targetNs);
+            CHECK(blind.TargetNs() > told.TargetNs()); // the scenario does provoke it
+            CHECK(stats.unsentRepeats > 0);
+            // The repeats are the app's: the same with and without; only the wait differs.
+            CHECK(Median(After(with, 90'000'000'000, with.pickupWaits)) <
+                  Median(After(without, 90'000'000'000, without.pickupWaits)) - 0.3e6);
+        }
+    }
+}
+
 TEST_CASE("Phase lock gives up when even the highest target repeats more than no lock", "[phase-lock]")
 {
-    // A margin of 7 ms would be needed: beyond the 5 ms the target may reach.
-    Scenario s;
-    s.jitterMs = 0.6;
-    s.usableAfterOutputNs = 7'000'000;
-    s.seconds = 200.0;
-    Controller controller;
-    const Result r = Simulate(s, controller, 100.0);
-    auto stats = controller.TakeStats();
-    CHECK(controller.GiveUps() >= 1);
-    CHECK(stats.lastGiveUp == GiveUpReason::Repeats);
-    // While it holds, the grid is the plain one: the moves after the give-up are only the retries'.
-    size_t held = 0;
-    for (State state : r.states)
+    // A margin of 7 ms would be needed: beyond the 5 ms the target may reach. At 90 and 120 Hz.
+    for (int64_t periodNs : {kPeriod, kPeriod120})
     {
-        held += state == State::GaveUp ? 1 : 0;
+        Scenario s;
+        s.macPeriod = periodNs;
+        s.questPeriod = periodNs;
+        s.jitterMs = 0.6;
+        s.usableAfterOutputNs = 7'000'000;
+        s.seconds = 200.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 100.0);
+        auto stats = controller.TakeStats();
+        INFO("period " << periodNs);
+        CHECK(controller.GiveUps() >= 1);
+        CHECK(stats.lastGiveUp == GiveUpReason::Repeats);
+        // While it holds, the grid is the plain one: the moves after the give-up are only the retries'.
+        size_t held = 0;
+        for (State state : r.states)
+        {
+            held += state == State::GaveUp ? 1 : 0;
+        }
+        CHECK(held > 0);
     }
-    CHECK(held > 0);
 }
 
 // Review 2, R3: a retry must start clean. A "worse" timer or a raise block left from before the give-up made the retry
@@ -633,32 +880,61 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
         GiveUpReason reason;
     };
     // 6 and 3 ms: far from the target, so it never locks. 0.5 and 1.9 ms: the move history pulls the corrected error
-    // to a third of the distance, so it looks locked while it slides.
+    // to a third of the distance, so it looks locked while it slides. At 90 and 120 Hz (review of v3, SF1), from
+    // several starting phases.
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    for (uint32_t seed : {1u, 5u, 9u})
     for (const Case c : {Case{6'000'000, GiveUpReason::NoLock}, Case{3'000'000, GiveUpReason::NoLock},
                          Case{500'000, GiveUpReason::Slide}, Case{1'900'000, GiveUpReason::Slide}})
     {
         Scenario s;
+        s.macPeriod = periodNs;
+        s.questPeriod = periodNs;
+        s.seed = seed;
+        s.firstQuestWake = periodNs * seed / 13;
         s.stuckReportNs = c.stuckNs;
         s.seconds = 600.0;
         Controller controller;
         const Result r = Simulate(s, controller);
         auto stats = controller.TakeStats();
-        INFO("stuck at " << c.stuckNs << " ns, gave up " << controller.GiveUps() << " times, offset "
-                         << controller.OffsetNs() << " ns, last reason " << GiveUpReasonName(stats.lastGiveUp));
+        INFO("period " << periodNs << " seed " << seed << " stuck at " << c.stuckNs << " ns, gave up "
+                       << controller.GiveUps() << " times, offset " << controller.OffsetNs() << " ns, last reason "
+                       << GiveUpReasonName(stats.lastGiveUp));
         CHECK(controller.GiveUps() >= 3);
-        // 0.5 ms is near enough to the target to look locked at times: either rule may be the one that trips.
+        // Near the target a stamp looks locked at times: either rule may be the one that trips (3 ms at 120 Hz, a larger
+        // share of the period, and 0.5 ms), and slide includes the steady slide.
         CHECK((stats.lastGiveUp == c.reason ||
-               (c.stuckNs == 500'000 && stats.lastGiveUp == GiveUpReason::NoLock)));
-        // The budget holds at every frame: |moves| <= one period + 200 ppm of the time.
+               (c.stuckNs <= 3'000'000 &&
+                (stats.lastGiveUp == GiveUpReason::Slide || stats.lastGiveUp == GiveUpReason::NoLock))));
+        // The budget holds at every frame: |moves| <= the start-up hold's bound + one period + 200 ppm of the time.
         for (size_t i = 0; i < r.offsets.size(); ++i)
         {
-            const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(r.frameTimes[i]);
+            const double allowed = AllowedMoveNs(r.frameTimes[i], periodNs);
             REQUIRE(std::fabs(static_cast<double>(r.offsets[i])) <= allowed + 100'000);
         }
-        // In practice far less: retries after 30, 60, 120, 240 s, each at most 3/4 of a period (no_lock) or 3 ms in 2 s
-        // (slide). Over 600 s that is at most about 70 ppm, and it falls with every retry.
+        // In practice far less: the start-up hold (up to its 12 ms of phase), then retries after 30, 60, 120, 240 s,
+        // each at most 3/4 of a period (no_lock), 3 ms in 2 s or 5 x 0.6 ms in 5 s (slide). Over 600 s at most about
+        // 78 ppm (3 ms at 90 Hz: 69 before v3, the hold's 12 ms against 8.3), and it falls with every retry. Per retry
+        // a sliding stamp moves at most about 8.3 ms (review SF1: 10-12 with the slower loop before the steady rule).
         const double ppm = std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6;
         CHECK(ppm < 80.0);
+        if (c.stuckNs == 1'900'000 || c.stuckNs == 500'000)
+        {
+            // From the second give-up on (the first one ends the start-up hold), each retry's move.
+            int64_t previous = 0;
+            int giveUps = 0;
+            for (size_t i = 1; i < r.states.size(); ++i)
+            {
+                if (r.states[i] == State::GaveUp && r.states[i - 1] != State::GaveUp)
+                {
+                    if (++giveUps >= 2)
+                    {
+                        CHECK(std::llabs(r.offsets[i] - previous) <= 9'000'000);
+                    }
+                    previous = r.offsets[i];
+                }
+            }
+        }
         // Most of the time the grid is held.
         size_t held = 0;
         for (State state : r.states)
@@ -719,7 +995,7 @@ TEST_CASE("Phase lock keeps its bound for a peer that reconnects", "[phase-lock]
                                     << ", gave up " << controller.GiveUps());
             for (size_t i = 0; i < r.offsets.size(); ++i)
             {
-                const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(r.frameTimes[i]);
+                const double allowed = AllowedMoveNs(r.frameTimes[i], kPeriod);
                 REQUIRE(std::fabs(static_cast<double>(r.offsets[i])) <= allowed + 100'000);
             }
             // As without reconnects: well below the bound (a 6 ms stuck stamp: about 60 ms in 1200 s).
@@ -741,7 +1017,7 @@ TEST_CASE("Phase lock keeps its budget against any reports", "[phase-lock]")
     {
         controller.Push({t - 4 * kPeriod > 0 ? t - 4 * kPeriod : 1, 5'000'000, kPeriod});
         controller.OnFrame(t, kPeriod);
-        const double allowed = static_cast<double>(kPeriod) + 200e-6 * static_cast<double>(t - 1'000'000'000);
+        const double allowed = AllowedMoveNs(t - 1'000'000'000, kPeriod);
         REQUIRE(std::fabs(static_cast<double>(controller.OffsetNs())) <= allowed + 100'000);
         t += kPeriod;
     }
@@ -852,4 +1128,700 @@ TEST_CASE("Phase lock give-up figures for the README", "[.][phase-lock-guard-rep
     }
     printf("real headsets: %d of %d runs of 180 s gave up (40 seeds, random phases, drift 40/-150/+150 ppm, tail)\n",
            falseGiveUps, runs);
+}
+
+namespace
+{
+
+// Wobble of the grid: RMS of the offset around its 2 s moving average, from fromNs on (ns).
+double OffsetWobbleNs(const Result& r, int64_t fromNs, int64_t periodNs)
+{
+    const size_t half = static_cast<size_t>(1'000'000'000 / periodNs);
+    double sum = 0.0;
+    size_t n = 0;
+    for (size_t i = half; i + half < r.offsets.size(); ++i)
+    {
+        if (r.frameTimes[i] < fromNs)
+        {
+            continue;
+        }
+        double mean = 0.0;
+        for (size_t j = i - half; j <= i + half; ++j)
+        {
+            mean += static_cast<double>(r.offsets[j]);
+        }
+        mean /= static_cast<double>(2 * half + 1);
+        const double d = static_cast<double>(r.offsets[i]) - mean;
+        sum += d * d;
+        ++n;
+    }
+    return n > 0 ? std::sqrt(sum / static_cast<double>(n)) : 0.0;
+}
+
+// Changes between Locked and any other state, from fromNs on.
+size_t LockFlips(const Result& r, int64_t fromNs)
+{
+    size_t flips = 0;
+    for (size_t i = 1; i < r.states.size(); ++i)
+    {
+        if (r.frameTimes[i] >= fromNs && (r.states[i] == State::Locked) != (r.states[i - 1] == State::Locked))
+        {
+            ++flips;
+        }
+    }
+    return flips;
+}
+
+// The start-up wake ramp of 18 December at one starting phase: give-ups, and whether it is locked from 15 s on.
+struct RampOutcome
+{
+    uint32_t giveUps = 0;
+    bool lockedBy15 = false;
+};
+
+RampOutcome RunStartRamp(int64_t firstWake, double ppm, int64_t rampNs, int64_t periodNs, uint32_t seed,
+                         bool pipelineSteps = true)
+{
+    Scenario s;
+    s.macPeriod = periodNs;
+    s.questPeriod = periodNs;
+    s.firstQuestWake = firstWake;
+    s.driftPpm = ppm;
+    s.wakeRampNs = rampNs;
+    s.seed = seed;
+    s.seconds = 45.0;
+    s.jitterMs = 0.6;
+    if (pipelineSteps)
+    {
+        s.pipelineStepNs = 500'000;
+    }
+    Controller controller;
+    const Result r = Simulate(s, controller, 15.0);
+    RampOutcome out;
+    out.giveUps = controller.GiveUps();
+    const auto before = After(r, 15'000'000'000, r.decodedBeforeWake);
+    size_t lockedFrames = 0, frames = 0;
+    for (size_t i = 0; i < r.states.size(); ++i)
+    {
+        if (r.frameTimes[i] >= 15'000'000'000)
+        {
+            ++frames;
+            lockedFrames += r.states[i] == State::Locked ? 1 : 0;
+        }
+    }
+    out.lockedBy15 = out.giveUps == 0 && Median(before) > 0.75e6 && Median(before) < 2.8e6 &&
+                     static_cast<double>(lockedFrames) > 0.8 * static_cast<double>(frames);
+    return out;
+}
+
+} // namespace
+
+// The Mac's pipeline of the runs of 18 December: app and encode with a tail (app p95 about 2 ms higher in the bad
+// run), its median wandering in steps of 0.5 ms about every second.
+void MacPipelineTail(Scenario& s)
+{
+    s.jitterMs = 1.0;
+    s.tailShare = 0.2;
+    s.tailMeanMs = 2.0;
+    s.pipelineStepNs = 500'000;
+    s.pipelineStepEverySeconds = 1.0;
+}
+
+// v3, A: the headset's runtime moves the wake-up 6-8 ms later in the first 8 s after the app starts. Before the
+// start-up hold, no_lock gave up at most starting phases (the runs of 18 December: 1 in 3; this simulator: 6-24 of 24).
+TEST_CASE("Phase lock rides out the headset's start-up wake ramp", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t rampNs : {6'000'000LL, 8'000'000LL})
+        {
+            for (double ppm : {-150.0, 150.0})
+            {
+                for (int i = 0; i < 12; ++i)
+                {
+                    const RampOutcome o =
+                        RunStartRamp(periodNs * i / 12, ppm, rampNs, periodNs, static_cast<uint32_t>(i + 1));
+                    INFO("period " << periodNs << " ramp " << rampNs << " drift " << ppm << " phase " << i << "/12");
+                    CHECK(o.giveUps == 0);
+                    CHECK(o.lockedBy15);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Phase lock's start-up hold ends when the phase is flat, or after 12 s", "[phase-lock]")
+{
+    // No ramp: the phase is flat from the first reports on, the hold ends about 2 s later.
+    Scenario s;
+    s.seconds = 20.0;
+    Controller plain;
+    const Result r = Simulate(s, plain);
+    CHECK(!plain.InHold());
+    // The ramp: the hold lasts while the wake moves, and at most 12 s from the first report.
+    s.wakeRampNs = 8'000'000;
+    Controller ramp;
+    Simulate(s, ramp);
+    CHECK(!ramp.InHold());
+    // Reports whose phase never settles (the wake keeps moving, slowly enough to stay within the hold's bounds): the
+    // hold ends after 12 s all the same, and the guard is back.
+    Scenario wander;
+    wander.seconds = 14.0;
+    wander.wakeChangeNs = 9'000'000;
+    wander.wakeChangeAtSeconds = 0.0;
+    wander.wakeChangeTauSeconds = 20.0;
+    Controller wandering;
+    const Result w = Simulate(wander, wandering);
+    size_t firstReportFrame = 0;
+    while (firstReportFrame < w.states.size() && w.states[firstReportFrame] == State::NoData)
+    {
+        ++firstReportFrame;
+    }
+    REQUIRE(firstReportFrame < w.states.size());
+    CHECK(!wandering.InHold());
+    CHECK(wandering.GiveUps() == 0);
+    // And the hold is once per seeded grid: a grid seeded anew holds again.
+    wandering.ResetGrid();
+    CHECK(!wandering.InHold());
+    wandering.Push({w.frameTimes.back() + kPeriod, 1'000'000, kPeriod});
+    wandering.OnFrame(w.frameTimes.back() + kPeriod, kPeriod);
+    CHECK(wandering.InHold());
+}
+
+// v3, B: the locked state has hysteresis (in below 0.5 ms, out above 1 ms). The Mac pipeline of the runs of 18 December
+// (a tail, its median stepping by 0.5 ms about every second) flipped the single threshold of 0.5 ms 100-160 times in
+// 270 s, and every flip restarted the 2 s the no_lock reference, the slide windows and the trust need.
+TEST_CASE("Phase lock stays locked through a Mac pipeline with a tail", "[phase-lock]")
+{
+    for (uint32_t seed = 1; seed <= 3; ++seed)
+    {
+        Scenario s;
+        s.seed = seed;
+        MacPipelineTail(s);
+        s.seconds = 300.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 30.0);
+        INFO("seed " << seed);
+        // (the slower locked loop of D leaves "locked" now and then after a step of the pipeline: up to 6)
+        CHECK(LockFlips(r, 30'000'000'000) <= 8);
+        CHECK(controller.GiveUps() == 0);
+        CHECK(r.states.back() == State::Locked);
+    }
+}
+
+// v3, B: 20 minutes at the drift of the runs (48 ppm, -2.9 ms a minute) and at +-150 ppm, with that pipeline: the grid
+// follows the drift for minutes, which no_lock took for a lock that never held when "locked" kept flickering.
+TEST_CASE("Phase lock follows the drift for 20 minutes without a false give-up", "[phase-lock]")
+{
+    for (double ppm : {48.0, 150.0, -150.0})
+    {
+        Scenario s;
+        s.driftPpm = ppm;
+        MacPipelineTail(s);
+        s.seconds = 1200.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 30.0);
+        INFO("drift " << ppm);
+        CHECK(controller.GiveUps() == 0);
+        CHECK(LockFlips(r, 30'000'000'000) <= 20);
+        // On average exactly the headset's period over the 20 minutes: the phase changes only by the target's steps
+        // and the pipeline's wander (up to 1 ms each way), not by minutes of drift (150 ppm: 9 ms a minute).
+        const double targetMovedNs = static_cast<double>(controller.TargetNs() - Settings{}.targetNs);
+        CHECK(std::fabs(PhaseSlipNs(r, 30'000'000'000, kPeriod * (1.0 + ppm * 1e-6))) <
+              std::fabs(targetMovedNs) + 2.5e6);
+    }
+}
+
+// v3, C: Meta retunes the wake-up during a session (Prd or CFL). With the wake lead in the reports (FrameTiming
+// version 2) the guard knows the grid's move was the headset's doing; without it (version 1) no rule can tell it from
+// reports that do not follow the grid, and a fast change of 7 ms trips slide (it retries after 30 s).
+Result RunWakeChange(int64_t periodNs, int64_t changeNs, double tauSeconds, double ppm, int phase, bool lead,
+                     Controller& controller)
+{
+    Scenario s;
+    s.macPeriod = periodNs;
+    s.questPeriod = periodNs;
+    s.firstQuestWake = periodNs * phase / 6;
+    s.driftPpm = ppm;
+    s.seed = static_cast<uint32_t>(phase + 1);
+    s.seconds = 100.0;
+    s.jitterMs = 0.6;
+    s.pipelineStepNs = 500'000;
+    s.wakeChangeNs = changeNs;
+    s.wakeChangeAtSeconds = 60.0;
+    s.wakeChangeTauSeconds = tauSeconds;
+    s.reportWakeLead = lead;
+    return Simulate(s, controller, 80.0);
+}
+
+TEST_CASE("Phase lock follows a wake-lead change the headset reports", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t changeNs : {7'000'000LL, -7'000'000LL})
+        {
+            for (double tau : {1.0, 3.0})
+            {
+                for (double ppm : {-150.0, 48.0, 150.0})
+                {
+                    for (int phase = 0; phase < 6; ++phase)
+                    {
+                        Controller controller;
+                        const Result r = RunWakeChange(periodNs, changeNs, tau, ppm, phase, true, controller);
+                        INFO("period " << periodNs << " change " << changeNs << " tau " << tau << " drift " << ppm
+                                       << " phase " << phase);
+                        CHECK(controller.GiveUps() == 0);
+                        CHECK(r.states.back() == State::Locked);
+                        CHECK(Median(After(r, 80'000'000'000, r.decodedBeforeWake)) > 0.75e6);
+                        CHECK(Median(After(r, 80'000'000'000, r.decodedBeforeWake)) < 2.8e6);
+                    }
+                }
+            }
+        }
+    }
+    // The change starts a hold, and the leads explain the move.
+    Controller controller;
+    Scenario s;
+    s.seconds = 62.0;
+    s.wakeChangeNs = 7'000'000;
+    s.wakeChangeAtSeconds = 60.0;
+    s.reportWakeLead = true;
+    Simulate(s, controller);
+    CHECK(controller.InHold());
+    const auto stats = controller.TakeStats();
+    CHECK(stats.leadKnown);
+    CHECK(stats.holdKind == oxrsys::phase_lock::HoldKind::Lead);
+    CHECK(stats.explainedMs > 5.0);
+    CHECK(stats.leadMs < 22.0);
+}
+
+// Review of 0984fd7, F1: a fast wake step of 0.6-0.75 of a period, over 1-3 frames, with the leads reported (with their
+// jitter). The 31-lead median passes in-between values, so the explained move summed the long way while the lock
+// followed the short way, and the adjusted offset jumped by a period: no_lock in 21-36 of 36 runs. The explained move is
+// now aligned to the grid's move by whole periods, and no_lock and slide judge the smaller of the plain and the adjusted
+// move.
+TEST_CASE("Phase lock rides out a fast wake step the leads report", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double share : {0.6, 0.75, -0.6, -0.75})
+        {
+            for (double tau : {0.01, 0.02})
+            {
+                for (int phase = 0; phase < 6; ++phase)
+                {
+                    Controller controller;
+                    const int64_t changeNs = static_cast<int64_t>(share * static_cast<double>(periodNs));
+                    const Result r = RunWakeChange(periodNs, changeNs, tau, 48.0, phase, true, controller);
+                    const auto stats = controller.TakeStats();
+                    INFO("period " << periodNs << " step " << changeNs << " tau " << tau << " phase " << phase
+                                   << ": gave up " << controller.GiveUps() << " ("
+                                   << GiveUpReasonName(stats.lastGiveUp) << "), explained " << stats.explainedMs
+                                   << " ms");
+                    CHECK(controller.GiveUps() == 0);
+                    CHECK(r.states.back() == State::Locked);
+                    // What stays explained is the step the short way, as the lock went.
+                    CHECK(std::fabs(stats.explainedMs) <= 0.5 * static_cast<double>(periodNs) / 1e6 + 1.0);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Phase lock with version 1 reports: a wake change costs a retry at most", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int phase = 0; phase < 6; ++phase)
+        {
+            Controller controller;
+            const Result r = RunWakeChange(periodNs, 7'000'000, 1.0, 48.0, phase, false, controller);
+            INFO("period " << periodNs << " phase " << phase);
+            CHECK(controller.GiveUps() <= 1);
+            CHECK(r.states.back() == State::Locked);
+        }
+    }
+}
+
+TEST_CASE("Phase lock rides out the start-up ramp with leads too", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int i = 0; i < 12; ++i)
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.firstQuestWake = periodNs * i / 12;
+            s.driftPpm = 150.0;
+            s.wakeRampNs = 8'000'000;
+            s.seed = static_cast<uint32_t>(i + 1);
+            s.seconds = 40.0;
+            s.jitterMs = 0.6;
+            s.pipelineStepNs = 500'000;
+            s.reportWakeLead = true;
+            Controller controller;
+            const Result r = Simulate(s, controller, 15.0);
+            INFO("period " << periodNs << " phase " << i);
+            CHECK(controller.GiveUps() == 0);
+            CHECK(r.states.back() == State::Locked);
+        }
+    }
+}
+
+// A peer that lies about its lead gains at most one period over the bound, and still gives up.
+TEST_CASE("Phase lock keeps its bound against lying wake leads", "[phase-lock]")
+{
+    for (int64_t stuck : {6'000'000LL, 1'900'000LL, -500'000LL})
+    {
+        for (int64_t lie : {5'000'000LL, 30'000'000LL})
+        {
+            Scenario s;
+            s.stuckReportNs = stuck;
+            s.reportWakeLead = true;
+            s.lyingLeadNs = lie;
+            s.seconds = 600.0;
+            Controller controller;
+            const Result r = Simulate(s, controller);
+            INFO("stuck at " << stuck << " lead swinging by " << lie << ": offset " << controller.OffsetNs()
+                             << ", gave up " << controller.GiveUps());
+            for (size_t i = 0; i < r.offsets.size(); ++i)
+            {
+                const double allowed = AllowedMoveNs(r.frameTimes[i], kPeriod) + static_cast<double>(kPeriod);
+                REQUIRE(std::fabs(static_cast<double>(r.offsets[i])) <= allowed + 100'000);
+            }
+            if (stuck > 0)
+            {
+                CHECK(controller.GiveUps() >= 2);
+            }
+            CHECK(std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6 < 120.0);
+        }
+    }
+    // Pushing as hard as the step allows, the rules off, the lead swinging: only the budget (with its one period for
+    // the lead) is left, and it holds.
+    Settings settings;
+    settings.noLockPeriods = 1e9;
+    settings.slideLimitNs = 1'000'000'000'000;
+    settings.fastSlideLimitNs = 1'000'000'000'000;
+    Controller controller(settings);
+    int64_t t = 1'000'000'000;
+    for (int frame = 0; frame < 90 * 120; ++frame)
+    {
+        Report report{t - 4 * kPeriod > 0 ? t - 4 * kPeriod : 1, 5'000'000, kPeriod};
+        report.wakeLeadNs = 27'000'000 - (frame / 450 % 2) * 20'000'000;
+        controller.Push(report);
+        controller.OnFrame(t, kPeriod);
+        const double allowed = AllowedMoveNs(t - 1'000'000'000, kPeriod) + static_cast<double>(kPeriod);
+        REQUIRE(std::fabs(static_cast<double>(controller.OffsetNs())) <= allowed + 100'000);
+        t += kPeriod;
+    }
+    CHECK(controller.GiveUps() >= 1);
+}
+
+// v3, D: locked, the loop is slower (0.03 of the error up to 1 ms): the grid wobbles less with a Mac pipeline that has a
+// tail, at no cost in repeats, and a noisier pipeline no longer looks like a slide.
+TEST_CASE("Phase lock wobbles less when locked", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (uint32_t seed = 1; seed <= 3; ++seed)
+        {
+            Scenario s;
+            s.seed = seed;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            MacPipelineTail(s);
+            s.seconds = 300.0;
+            Controller fast(Settings{.fineGain = 0.1});
+            const Result before = Simulate(s, fast, 30.0);
+            Controller slow;
+            const Result after = Simulate(s, slow, 30.0);
+            const double wobbleBefore = OffsetWobbleNs(before, 30'000'000'000, periodNs);
+            const double wobbleAfter = OffsetWobbleNs(after, 30'000'000'000, periodNs);
+            // Latency counting a repeat as a period: the same (8 seeds: 3.10 -> 3.14 ms at 90 Hz, 2.81 -> 2.79 at 120).
+            const auto latency = [&](const Result& r) {
+                return Median(After(r, 30'000'000'000, r.pickupWaits)) +
+                       static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince) *
+                           static_cast<double>(periodNs);
+            };
+            INFO("period " << periodNs << " seed " << seed << ": wobble " << wobbleBefore << " -> " << wobbleAfter
+                           << " ns, latency " << latency(before) << " -> " << latency(after));
+            CHECK(wobbleAfter < 0.8 * wobbleBefore);
+            CHECK(latency(after) < latency(before) + 150'000);
+            CHECK(slow.GiveUps() == 0);
+            CHECK(LockFlips(after, 30'000'000'000) <= 8);
+        }
+    }
+}
+
+TEST_CASE("Phase lock does not take a noisy Mac pipeline for a slide", "[phase-lock]")
+{
+    // Noisier than the runs of 18 December (sd 1.6 ms, median steps every 0.5 s): with the fast loop and the hysteresis
+    // the grid's wobble tripped slide 10 times in these runs, and before v3 the flicker ended in a false no_lock.
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double ppm : {48.0, 150.0, -150.0})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.driftPpm = ppm;
+            MacPipelineTail(s);
+            s.jitterMs = 1.6;
+            s.pipelineStepEverySeconds = 0.5;
+            s.seconds = 1200.0;
+            Controller controller;
+            Simulate(s, controller, 30.0);
+            INFO("period " << periodNs << " drift " << ppm);
+            CHECK(controller.GiveUps() == 0);
+        }
+    }
+}
+
+TEST_CASE("Phase lock's step: slower near the target when locked", "[phase-lock]")
+{
+    // The same reports (0.3 ms early) to a controller with and without the slower locked loop: locked, the step is 0.3
+    // of the other one's.
+    const auto lastStep = [](Settings settings) {
+        Controller controller(settings);
+        int64_t t = 1'000'000'000;
+        int64_t step = 0;
+        for (int i = 0; i < 9; ++i)
+        {
+            controller.Push({t, 1'500'000 + 300'000, kPeriod});
+            step = controller.OnFrame(t, kPeriod);
+            t += kPeriod;
+        }
+        REQUIRE(controller.CurrentState() == State::Locked);
+        return step;
+    };
+    const int64_t fine = lastStep(Settings{});
+    const int64_t full = lastStep(Settings{.fineGain = 0.1});
+    INFO("steps " << fine << " and " << full);
+    CHECK(full > 20'000);
+    CHECK(std::llabs(fine * 10 - full * 3) <= 2'000);
+    // Acquiring, the full gain: "Phase lock waits for enough reports before the first move" (0.1 ms at 4.5 ms).
+}
+
+// Review of v3, nit: a new connection during the start-up hold. Its headset wakes at another phase, and its app's wake
+// ramp goes on: the hold's phase rule must count from the new connection's phase, not the old one's.
+TEST_CASE("Phase lock's start-up hold tracks the new connection's phase", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t jump : {periodNs * 2 / 5, -periodNs * 2 / 5})
+        {
+            Scenario s;
+            s.macPeriod = periodNs;
+            s.questPeriod = periodNs;
+            s.wakeRampNs = 8'000'000;
+            s.reconnectAtSeconds = 1.0;
+            s.reconnectPhaseJumpNs = jump;
+            s.seconds = 40.0;
+            s.jitterMs = 0.6;
+            Controller controller;
+            const Result r = Simulate(s, controller, 20.0);
+            INFO("period " << periodNs << " jump " << jump);
+            CHECK(controller.GiveUps() == 0);
+            CHECK(r.states.back() == State::Locked);
+        }
+    }
+}
+
+// Review of v3, SF3: the lead changes by a whole period (the runtime aims at another refresh) while the wake stays: the
+// change explains nothing, and the lock stays as it is.
+TEST_CASE("Phase lock takes lead changes modulo the period", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int sign : {1, -1})
+        {
+            Controller controller;
+            int64_t t = 1'000'000'000;
+            std::deque<std::pair<int64_t, int64_t>> frames;
+            int64_t lead = 20'000'000;
+            for (int i = 0; i < static_cast<int>(120e9 / static_cast<double>(periodNs)); ++i)
+            {
+                if (static_cast<double>(t - 1'000'000'000) / 1e9 >= 40.0)
+                {
+                    lead = 20'000'000 + sign * periodNs;
+                }
+                if (frames.size() >= 4)
+                {
+                    const auto [frameNs, offsetNs] = frames[frames.size() - 4];
+                    Report report{frameNs + 2'000'000, Wrap(5'000'000 - offsetNs, periodNs), periodNs};
+                    report.wakeLeadNs = lead;
+                    controller.Push(report);
+                }
+                frames.push_back({t, controller.OffsetNs()});
+                if (frames.size() > 8)
+                {
+                    frames.pop_front();
+                }
+                t += periodNs + controller.OnFrame(t, periodNs);
+            }
+            const auto stats = controller.TakeStats();
+            INFO("period " << periodNs << " sign " << sign << " explained " << stats.explainedMs);
+            CHECK(std::fabs(stats.explainedMs) < 0.5);
+            CHECK(controller.GiveUps() == 0);
+            CHECK(controller.CurrentState() == State::Locked);
+        }
+    }
+}
+
+// Review of v3, SF2: a peer that flips its lead gets a lead hold at most once per 15 s (longer than the slide window
+// and its 2 s), and the end of a lead hold renews neither the budget's anchor nor the no_lock reference.
+TEST_CASE("Phase lock: lead holds are rare and renew nothing", "[phase-lock]")
+{
+    Controller controller;
+    int64_t t = 1'000'000'000;
+    std::deque<std::pair<int64_t, int64_t>> frames;
+    int holds = 0;
+    bool wasHold = false;
+    int64_t holdEnd = 0, minGap = INT64_MAX;
+    int checkedEnds = 0;
+    Controller::GuardReferences before;
+    for (int i = 0; i < 90 * 180; ++i)
+    {
+        before = controller.References();
+        const int64_t lead = (i / 90) % 2 == 0 ? 27'000'000 : 24'000'000; // flips every second
+        if (frames.size() >= 4)
+        {
+            const auto [frameNs, offsetNs] = frames[frames.size() - 4];
+            Report report{frameNs + 2'000'000, Wrap(5'000'000 - offsetNs, kPeriod), kPeriod};
+            report.wakeLeadNs = lead;
+            controller.Push(report);
+        }
+        frames.push_back({t, controller.OffsetNs()});
+        if (frames.size() > 8)
+        {
+            frames.pop_front();
+        }
+        t += kPeriod + controller.OnFrame(t, kPeriod);
+        const bool hold = controller.InHold();
+        if (hold && !wasHold)
+        {
+            ++holds;
+            if (holdEnd != 0)
+            {
+                minGap = std::min(minGap, t - holdEnd);
+            }
+        }
+        if (!hold && wasHold)
+        {
+            holdEnd = t;
+            // The end of the hold (a lead hold: the start-up hold ends before the first flip) takes no new anchor and
+            // no new no_lock reference.
+            const auto after = controller.References();
+            if (holds >= 2 && controller.CurrentState() != State::GaveUp)
+            {
+                ++checkedEnds;
+                CHECK(after.anchorNs == before.anchorNs);
+                CHECK(after.anchorOffsetNs == before.anchorOffsetNs);
+                CHECK(after.noLockValid == before.noLockValid);
+                CHECK(after.noLockOffsetNs == before.noLockOffsetNs);
+            }
+        }
+        wasHold = hold;
+    }
+    INFO("holds " << holds << " shortest gap " << minGap);
+    CHECK(holds >= 2);
+    CHECK(checkedEnds >= 1);
+    CHECK(minGap >= Settings{}.leadHoldGapNs);
+}
+
+// Not run by default: the figures of phase lock v3 (start-up ramp, Mac pipeline tail, long drift), before and after.
+TEST_CASE("Phase lock v3 figures", "[.][phase-lock-v3-report]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (int64_t rampNs : {6'000'000LL, 7'000'000LL, 8'000'000LL})
+        {
+            for (double ppm : {-150.0, 40.0, 150.0})
+            {
+                int runs = 0, gaveUp = 0, locked = 0;
+                std::string perPhase;
+                for (int i = 0; i < 24; ++i)
+                {
+                    const int64_t first = periodNs * i / 24;
+                    const RampOutcome o = RunStartRamp(first, ppm, rampNs, periodNs, static_cast<uint32_t>(i + 1));
+                    ++runs;
+                    gaveUp += o.giveUps > 0 ? 1 : 0;
+                    locked += o.lockedBy15 ? 1 : 0;
+                    perPhase += o.giveUps > 0 ? 'G' : (o.lockedBy15 ? '.' : 'u');
+                }
+                printf("%3.0f Hz ramp %+.0f ms drift %+4.0f ppm: gave up %2d/%d, locked by 15 s %2d/%d  [%s]\n",
+                       1e9 / static_cast<double>(periodNs), static_cast<double>(rampNs) / 1e6, ppm, gaveUp, runs,
+                       locked, runs, perPhase.c_str());
+            }
+        }
+    }
+    // A Mac pipeline with a tail (app p95 +2 ms, encode tail) and median steps of 0.5 ms: lock flips and wobble, with
+    // the fast loop when locked (gain 0.1, as before D) and the slower one.
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        for (double fineGain : {0.1, Settings{}.fineGain})
+        {
+            for (uint32_t seed = 1; seed <= 3; ++seed)
+            {
+                Scenario s;
+                s.seed = seed;
+                s.macPeriod = periodNs;
+                s.questPeriod = periodNs;
+                MacPipelineTail(s);
+                s.seconds = 300.0;
+                Controller controller(Settings{.fineGain = fineGain});
+                const Result r = Simulate(s, controller, 30.0);
+                const auto waits = After(r, 30'000'000'000, r.pickupWaits);
+                const double repeats = static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince);
+                printf("pipeline tail %3.0f Hz locked gain %.2f seed %u: lock flips %zu in 270 s, wobble %.3f ms, "
+                       "pickup_wait median %.2f p95 %.2f, repeats %.2f %%, wait + repeats x period %.2f ms, "
+                       "gave up %u\n",
+                       1e9 / static_cast<double>(periodNs), fineGain, seed, LockFlips(r, 30'000'000'000),
+                       OffsetWobbleNs(r, 30'000'000'000, periodNs) / 1e6, Median(waits) / 1e6,
+                       Quantile(waits, 0.95) / 1e6, 100.0 * repeats,
+                       (Median(waits) + repeats * static_cast<double>(periodNs)) / 1e6, controller.GiveUps());
+            }
+        }
+    }
+    // A wake change in the session (at 60 s), with and without leads in the reports.
+    for (bool lead : {false, true})
+    {
+        for (int64_t periodNs : {kPeriod, kPeriod120})
+        {
+            for (int64_t changeNs : {7'000'000LL, -7'000'000LL, 11'000'000LL})
+            {
+                for (double tau : {1.0, 3.0})
+                {
+                    int runs = 0, gaveUp = 0;
+                    for (double ppm : {-150.0, 48.0, 150.0})
+                    {
+                        for (int phase = 0; phase < 6; ++phase)
+                        {
+                            Controller controller;
+                            RunWakeChange(periodNs, changeNs, tau, ppm, phase, lead, controller);
+                            ++runs;
+                            gaveUp += controller.GiveUps() > 0 ? 1 : 0;
+                        }
+                    }
+                    printf("wake change %+5.1f ms (tau %.0f s) at %3.0f Hz, %s: gave up %2d/%d\n",
+                           static_cast<double>(changeNs) / 1e6, tau, 1e9 / static_cast<double>(periodNs),
+                           lead ? "leads (v2)" : "no leads (v1)", gaveUp, runs);
+                }
+            }
+        }
+    }
+    // 20 minutes at the drift of the runs (48 ppm) and at +-150 ppm, with the pipeline tail: no false give-up.
+    for (double ppm : {48.0, 150.0, -150.0})
+    {
+        Scenario s;
+        s.driftPpm = ppm;
+        MacPipelineTail(s);
+        s.seconds = 1200.0;
+        Controller controller;
+        const Result r = Simulate(s, controller, 30.0);
+        const auto stats = controller.TakeStats();
+        printf("20 min drift %+4.0f ppm: gave up %u (%s), lock flips %zu\n", ppm, controller.GiveUps(),
+               GiveUpReasonName(stats.lastGiveUp), LockFlips(r, 30'000'000'000));
+    }
 }

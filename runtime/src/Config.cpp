@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Config.h"
+#include "RefreshRate.h"
 #include "RuntimePlatform.h"
 
 #include <Protocol.h>
@@ -335,11 +336,6 @@ static bool ParseFloat(const std::string& value, float& val)
     return true;
 }
 
-static bool IsSupportedRefreshRate(uint32_t value)
-{
-    return value == 60 || value == 72 || value == 80 || value == 90 || value == 120;
-}
-
 static constexpr int kMinCustomRenderDimension = 512;
 static constexpr int kMaxCustomRenderDimension = 4096;
 
@@ -445,7 +441,7 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         else if (key == "refresh_rate_hz")
         {
             int val;
-            if (ParseInteger(value, val) && val > 0 && IsSupportedRefreshRate(static_cast<uint32_t>(val)))
+            if (ParseInteger(value, val) && val > 0 && oxrsys::IsSupportedRefreshRate(static_cast<uint32_t>(val)))
             {
                 values.refreshRateHz = static_cast<uint32_t>(val);
             }
