@@ -118,7 +118,8 @@ struct SchedulerSettings
     int64_t staleNs = 500'000'000;    // even spacing again when the newest report is older
     int64_t minGapNs = 300'000;       // the phased sample keeps this far from both ends of the refresh
     int64_t backupNs = 1'000'000;     // the other extra samples go this far apart before the phased one
-    double periodTolerance = 0.005;   // relative difference of the Mac's frame period and the display period
+    double periodTolerance = 0.005;   // relative difference of the Mac's frame period and the display period, and of
+                                      // display periods that count as the same refresh rate
     size_t costWindow = 31;           // extra samples in the median of their send cost (due -> sent)
 };
 
@@ -168,9 +169,11 @@ public:
             ++stats_.reportsUnknownSample;
             return false;
         }
-        if (periodNs != periodNs_)
+        // The display period that the client has (xrWaitFrame's predictedDisplayPeriod on the Quest) differs by a few
+        // hundred ns from frame to frame. Only another refresh rate makes the phases of no use.
+        if (!SamePeriod(periodNs))
         {
-            phases_.clear(); // phases of another period are of no use
+            phases_.clear();
             periodNs_ = periodNs;
         }
         const int64_t wanted = sent->sentNs + report.readAfterArrivalNs - report.marginNs - sent->anchorNs;
@@ -181,10 +184,10 @@ public:
     }
 
     // Where a sample should go, as a phase from the anchor in [0, period); -1 when not known (too few or stale reports,
-    // another period).
+    // another period: one more than periodTolerance away from that of the reports).
     int64_t PhaseNs(int64_t periodNs, int64_t nowNs) const
     {
-        if (periodNs != periodNs_ || phases_.size() < settings_.minReports || nowNs - lastReportNs_ > settings_.staleNs)
+        if (!SamePeriod(periodNs) || phases_.size() < settings_.minReports || nowNs - lastReportNs_ > settings_.staleNs)
         {
             return -1;
         }
@@ -281,6 +284,13 @@ private:
             }
         }
         return nullptr;
+    }
+
+    // Within periodTolerance of the period of the phases (the first of their run, kept while the period stays near it).
+    bool SamePeriod(int64_t periodNs) const
+    {
+        return periodNs_ > 0 && std::fabs(static_cast<double>(periodNs - periodNs_)) <=
+                                    settings_.periodTolerance * static_cast<double>(periodNs_);
     }
 
     static void Push(std::vector<int64_t>& values, int64_t value, size_t window)

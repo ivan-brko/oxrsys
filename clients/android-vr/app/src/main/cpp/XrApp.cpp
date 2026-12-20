@@ -7530,9 +7530,16 @@ void XrApp::TrackingThreadMain()
             if (nowNs >= samplePhaseLogNs)
             {
                 const oxr::sample_phase::SchedulerStats& stats = samplePhase_.Stats();
-                LOGI("LAB samplephase phase_us=%lld send_cost_us=%lld offsets_us=%lld,%lld reports_used=%u "
+                // -1 (not known yet: too few, stale or other-period reports) as a word, not as 0 us.
+                const int64_t phaseNs = samplePhase_.PhaseNs(refresh.periodNs, nowNs);
+                char phaseText[24] = "unknown";
+                if (phaseNs >= 0)
+                {
+                    std::snprintf(phaseText, sizeof(phaseText), "%lld", static_cast<long long>(phaseNs / 1000));
+                }
+                LOGI("LAB samplephase phase_us=%s send_cost_us=%lld offsets_us=%lld,%lld reports_used=%u "
                      "unknown=%u refused=%u phased_refreshes=%u even_refreshes=%u",
-                     static_cast<long long>(samplePhase_.PhaseNs(refresh.periodNs, nowNs) / 1000),
+                     phaseText,
                      static_cast<long long>(samplePhase_.SendCostNs() / 1000),
                      static_cast<long long>(offsets[0] / 1000), static_cast<long long>(offsets[1] / 1000),
                      stats.reportsUsed, stats.reportsUnknownSample, stats.reportsRefused, phasedRefreshes,
