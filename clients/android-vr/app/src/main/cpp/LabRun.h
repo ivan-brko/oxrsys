@@ -191,9 +191,13 @@ private:
     // After the stop was armed: re-bases startHead_ after a correction of the tracking, and ends the run if there are
     // too many of them.
     void FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHead);
-    // allow3dof: the first tracked position in a run that was 3DOF from its start. After arming the run ends as
-    // TrackingLost; before, the run goes on as without the word.
-    void EndThreeDof(uint32_t viewStateFlags);
+    // allow3dof: the first tracked position in a run that was 3DOF from its start. Before arming the run goes on as
+    // without the word. After arming it ends as HeadsetMoved if the position is more than 5 cm from the armed pose's
+    // (in 3DOF the runtime holds the last position), else the movement stop is armed again (Rearm).
+    void EndThreeDof(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead);
+    // allow3dof, armed in 3DOF, from the first refresh with 6DOF until the stop is armed again: the rules of the time
+    // before arming, with the turn from the armed pose still a stop. order.md, "6DOF after arming in 3DOF".
+    void Rearm(int64_t displayNs, const Pose& realHead);
     // allow3dof: "LAB tracking 3DOF|6DOF: view_state_flags n, changes k", at most once a second.
     void LogTrackingMode(int64_t displayNs, uint32_t viewStateFlags);
     // allow3dof, armed in 3DOF: the turn from the armed pose every 10 s, to measure the drift of the IMU.
@@ -224,6 +228,14 @@ private:
     int modeChanges_ = 0;
     int64_t modeLoggedNs_ = 0;
     int64_t driftLoggedNs_ = 0;
+    bool rearming_ = false;          // allow3dof: 6DOF came after arming in 3DOF, and the stop is not armed again yet
+    int64_t rearmSinceNs_ = 0;       // display time of the first refresh with 6DOF, the RearmStart event
+    int64_t rearmSteadySinceNs_ = 0; // display time at the beginning of the present steady 6DOF. 0: not steady
+    Pose rearmSteadyHead_;           // the real headset then
+    Pose rearmFirstHead_;            // the real headset in the first refresh with 6DOF, or the first tracked after a
+                                     // change of the reference space without its pose
+    bool rearmFirstKnown_ = false;
+    int rearmMovements_ = 0;         // how often movement has started the 10 s again
     bool spaceChangePending_ = false;
     int64_t spaceChangeNs_ = 0;
     bool spaceChangePoseValid_ = false;
