@@ -95,6 +95,13 @@ pacing_thread = "default"
 # misses, and the lock gives up (log: gave_up) where it does worse than no lock. Off: phase_sync = false.
 phase_sync = true
 phase_sync_target_ms = 1.5
+# Lab: keep the target at phase_sync_target_ms for the whole stream (no raise or lower); the lock still gives up where
+# it costs more than no lock. The log's phase_sync line shows target_fixed=1.
+phase_sync_target_fixed = false
+# Lab: aim phase_margin_extra_us (0-5000) above that adapted target. Pictures are decoded that much earlier, so a Mac
+# hiccup shorter than it no longer costs a repeated refresh; the Mac renders that much earlier (its pose read too), so
+# the latency grows by as much. The log's phase_sync line shows target_extra=. 0 = off.
+phase_margin_extra_us = 0
 
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before

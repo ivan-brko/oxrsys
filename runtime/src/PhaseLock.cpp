@@ -72,6 +72,13 @@ Controller::Controller(Settings settings) : settings_(settings)
     settings_.maxStepNs = std::max<int64_t>(settings_.maxStepNs, 0);
     settings_.minTargetNs = std::min(settings_.minTargetNs, settings_.maxTargetNs);
     targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
+    if (settings_.targetFixed)
+    {
+        // No room to adapt: a raise (also the two-step one and its trial) needs targetNs_ < max, a lower ends at min,
+        // and a repeats give-up resets the target to this same value.
+        settings_.minTargetNs = settings_.maxTargetNs = targetNs_;
+    }
+    settings_.targetExtraNs = std::clamp<int64_t>(settings_.targetExtraNs, 0, Settings::maxTargetExtraNs);
     phases_.reserve(settings_.window);
     leads_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
@@ -661,7 +668,7 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     newestArrivalNs_ = nowNs;
 
     // Late: decoded after the wake-up it was aimed at, so it was shown one refresh later than planned.
-    const bool late = targetNs_ + Wrap(report.decodedBeforeWakeNs - targetNs_, periodNs) < 0;
+    const bool late = AimNs() + Wrap(report.decodedBeforeWakeNs - AimNs(), periodNs) < 0;
     stats_.lateReports += late ? 1 : 0;
     // Repeated refreshes: a late picture is usually overtaken by the next one and never reported, so only the
     // headset's count of refreshes without a new picture shows the misses.
@@ -961,7 +968,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     const size_t count = std::min(phases_.size(), errors.size());
     for (size_t i = 0; i < count; ++i)
     {
-        errors[i] = Wrap(phases_[i].valueNs - offsetNs_ - targetNs_, periodNs);
+        errors[i] = Wrap(phases_[i].valueNs - offsetNs_ - AimNs(), periodNs);
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
@@ -984,7 +991,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     if (holdActive_)
     {
         // The median phase of the reports without the moves: errors are taken against offset + target.
-        if (TrackHold(frameNs, errorNs + offsetNs_ + targetNs_, periodNs))
+        if (TrackHold(frameNs, errorNs + offsetNs_ + AimNs(), periodNs))
         {
             return 0;
         }
@@ -1057,6 +1064,8 @@ Stats Controller::TakeStats()
     Stats out = stats_;
     out.state = state_;
     out.targetMs = Ms(targetNs_);
+    out.targetExtraMs = Ms(settings_.targetExtraNs);
+    out.targetFixed = settings_.targetFixed;
     out.offsetMs = Ms(offsetNs_);
     out.lastGiveUp = lastGiveUp_;
     out.retryAtNs = gaveUpUntilNs_;
