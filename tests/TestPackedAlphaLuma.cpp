@@ -150,21 +150,6 @@ glsl::Picture SelfTestPicture()
     return picture;
 }
 
-// What the self-test's draw reads back: the read at every pixel centre, as 8-bit red.
-std::vector<uint8_t> SelfTestReadback(const ShaderRead& read)
-{
-    std::vector<uint8_t> rgba(kSelfTestWidth * kSelfTestHeight * 4, 0);
-    for (uint32_t y = 0; y < kSelfTestHeight; ++y)
-    {
-        for (uint32_t x = 0; x < kSelfTestWidth; ++x)
-        {
-            const float alpha = read((x + 0.5f) / kSelfTestWidth, (y + 0.5f) / kSelfTestHeight);
-            rgba[(y * kSelfTestWidth + x) * 4] = static_cast<uint8_t>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
-        }
-    }
-    return rgba;
-}
-
 // ─── A decoder model for the noise sweep ─────────────────────────────────────
 struct Matrix
 {
@@ -240,6 +225,69 @@ std::string CodeOnly(const std::string& source)
     std::string code = std::regex_replace(source, std::regex(R"(/\*[\s\S]*?\*/)"), " ");
     code = std::regex_replace(code, std::regex(R"(//[^\n]*)"), " ");
     return std::regex_replace(code, std::regex(R"(\s+)"), " ");
+}
+
+// The blit quad of XrApp.cpp, read from its source: x, y (NDC) and u, v per vertex, two triangles.
+std::vector<float> BlitQuadVertices()
+{
+    const std::string code = CodeOnly(ReadFile(OXRSYS_QUEST_XRAPP_SOURCE));
+    const std::string start = "float quadVertices[] = {";
+    const size_t begin = code.find(start);
+    REQUIRE(begin != std::string::npos);
+    const size_t end = code.find("};", begin);
+    REQUIRE(end != std::string::npos);
+    std::stringstream list(code.substr(begin + start.size(), end - begin - start.size()));
+    std::vector<float> values;
+    for (std::string item; std::getline(list, item, ',');)
+    {
+        if (item.find_first_not_of(' ') != std::string::npos)
+        {
+            values.push_back(std::stof(item));
+        }
+    }
+    REQUIRE(values.size() == 24);
+    return values;
+}
+
+// What the self-test's draw reads back, as XrApp::MeasurePackedAlphaRead does it: the blit quad drawn over a
+// kSelfTestWidth x kSelfTestHeight viewport at (0, 0), the read at every pixel centre at the uv the quad
+// interpolates there, then glReadPixels from (0, 0) as 8-bit red, so the first row is the bottom one.
+std::vector<uint8_t> SelfTestReadback(const ShaderRead& read)
+{
+    const std::vector<float> quad = BlitQuadVertices();
+    std::vector<uint8_t> rgba(kSelfTestWidth * kSelfTestHeight * 4, 0);
+    for (uint32_t row = 0; row < kSelfTestHeight; ++row)
+    {
+        for (uint32_t x = 0; x < kSelfTestWidth; ++x)
+        {
+            // Window coordinates have y up from the bottom row, as glReadPixels returns them.
+            const float px = 2.0f * (x + 0.5f) / kSelfTestWidth - 1.0f;
+            const float py = 2.0f * (row + 0.5f) / kSelfTestHeight - 1.0f;
+            bool covered = false;
+            for (int t = 0; t < 2 && !covered; ++t)
+            {
+                const float* a = &quad[t * 12];
+                const float* b = a + 4;
+                const float* c = a + 8;
+                const float area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                const float wb = ((px - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (py - a[1])) / area;
+                const float wc = ((b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1])) / area;
+                const float wa = 1.0f - wb - wc;
+                if (wa < 0.0f || wb < 0.0f || wc < 0.0f)
+                {
+                    continue;
+                }
+                covered = true;
+                const float u = wa * a[2] + wb * b[2] + wc * c[2];
+                const float v = wa * a[3] + wb * b[3] + wc * c[3];
+                const float alpha = read(u, v);
+                rgba[(row * kSelfTestWidth + x) * 4] =
+                    static_cast<uint8_t>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
+            }
+            REQUIRE(covered);
+        }
+    }
+    return rgba;
 }
 
 } // namespace
@@ -331,6 +379,10 @@ TEST_CASE("The self-test passes the shader's Y-plane read and fails broken reads
              return picture.y[at(int(u * picture.width), int(v * picture.height))] / 255.0f;
          }},
         {"red", [&](float u, float v) { return glsl::texture(glsl::uTexture, glsl::vec2(u, v)).r; }},
+        {"upside down", [&](float u, float v) {
+             return PackedAlphaAtY(picture.y.data(), picture.width, picture.width, picture.height, u, 1.0f - v,
+                                   1.0f / picture.width, 1.0f / picture.height);
+         }},
     };
     for (const auto& [name, read] : broken)
     {
@@ -426,6 +478,18 @@ TEST_CASE("XrApp wires the packed-alpha read as the tests assume", "[quest][pass
     CHECK(shader.find("return packedAlphaAt(uAlphaOrigin + packedPosition * uContentTexelSize);") != std::string::npos);
     CHECK(shader.find("uniform __samplerExternal2DY2YEXT uAlphaTexture;") != std::string::npos);
     CHECK(shader.find("if (uAlphaSelfTest != 0) { fragColor = vec4(packedAlphaAt(vUV), 0.0, 0.0, 1.0); return; }") !=
+          std::string::npos);
+    // The self-test's draw and readback, as SelfTestReadback models them.
+    CHECK(code.find("glViewport(0, 0, kSelfTestWidth, kSelfTestHeight);") != std::string::npos);
+    CHECK(code.find("glBindVertexArray(blitVao_); glDrawArrays(GL_TRIANGLES, 0, 6); glBindVertexArray(0); "
+                    "glUniform1i(blitAlphaSelfTestUniform_, 0); std::vector<uint8_t> pixels(kSelfTestWidth * kSelfTestHeight * 4); "
+                    "glReadPixels(0, 0, kSelfTestWidth, kSelfTestHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data()); "
+                    "maxError = SelfTestMaxError(pixels.data(), kSelfTestWidth, kSelfTestHeight);") != std::string::npos);
+    CHECK(code.find("vUV = aUV; gl_Position = vec4(aPos, 0.0, 1.0);") != std::string::npos);
+    CHECK(code.find("glBindVertexArray(blitVao_); glBindBuffer(GL_ARRAY_BUFFER, blitVbo_); "
+                    "glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);") != std::string::npos);
+    CHECK(code.find("glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);") != std::string::npos);
+    CHECK(code.find("glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));") !=
           std::string::npos);
     // The Y-plane sampler's unit, and the picture bound to it.
     CHECK(code.find("glUniform1i(blitAlphaTextureUniform_, packed_alpha::kAlphaTextureUnit);") != std::string::npos);

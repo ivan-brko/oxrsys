@@ -158,14 +158,17 @@ inline float SelfTestExpectedAlpha(uint32_t x, uint32_t y)
 }
 
 // The largest |alpha error| of a kSelfTestWidth x kSelfTestHeight RGBA8 readback (alpha in red).
+// glReadPixels gives the rows bottom-up, and the blit quad puts v = 0 (picture row 0) at the top, so
+// readback row r holds picture row height - 1 - r.
 inline float SelfTestMaxError(const uint8_t* rgba, uint32_t width, uint32_t height)
 {
     float maxError = 0.0f;
-    for (uint32_t y = 0; y < height; ++y)
+    for (uint32_t r = 0; r < height; ++r)
     {
+        const uint32_t y = height - 1 - r;
         for (uint32_t x = 0; x < width; ++x)
         {
-            maxError = std::max(maxError, std::abs(rgba[(y * width + x) * 4] / 255.0f - SelfTestExpectedAlpha(x, y)));
+            maxError = std::max(maxError, std::abs(rgba[(r * width + x) * 4] / 255.0f - SelfTestExpectedAlpha(x, y)));
         }
     }
     return maxError;
