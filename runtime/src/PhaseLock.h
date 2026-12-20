@@ -83,6 +83,14 @@ struct Settings
     int64_t maxTargetNs = 5'000'000; // as far as phase_sync_target_ms goes: a picture that is usable only some time
                                      // after its output stamp needs that much more
 
+    // Lab (phase_margin_extra_us): the lock aims at targetNs_ + this, the adapted target plus a fixed extra, so pictures
+    // are decoded this much earlier before the headset's wake. The grid, and with it the Mac's pose read, render and
+    // send, moves this much earlier: every picture waits this much longer on the headset (latency + extra), and a Mac
+    // hiccup shorter than the margin no longer costs a repeat. The adaptation (raise, lower, its costs and limits) works
+    // on the base target as before. 0: the lock of before, frame by frame. Clamped to [0, maxTargetExtraNs].
+    int64_t targetExtraNs = 0;
+    static constexpr int64_t maxTargetExtraNs = 5'000'000;
+
     int64_t targetStepNs = 250'000;
     double gain = 0.1;               // share of the estimated error corrected in one frame
     // Locked (v3), the loop is slower: fineGain for an error up to fineErrorNs, and gain for the part above it (the step
@@ -233,7 +241,8 @@ struct Stats
     bool errorKnown = false;
     double errorMs = 0.0;          // last median error: positive = decoded earlier than the target
     double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
-    double targetMs = 0.0;
+    double targetMs = 0.0;         // the adapted target (without the extra)
+    double targetExtraMs = 0.0;    // Settings::targetExtraNs: the lock aims at targetMs + this
     double usableMs = 0.0;         // what a picture needs after its stamp, as the target's adaptation estimates it
     double lockedCostMs = 0.0;     // the repeats give-up's two sides (see AdaptTarget): wait + repeats x period
     double freeCostMs = 0.0;
@@ -282,6 +291,8 @@ public:
     Stats TakeStats();
     State CurrentState() const { return state_; }
     int64_t TargetNs() const { return targetNs_; }
+    // What the median decodedBeforeWake is steered to: the adapted target plus Settings::targetExtraNs.
+    int64_t AimNs() const { return targetNs_ + settings_.targetExtraNs; }
     // The guard's references, for tests: the budget's anchor and the no_lock reference (both less the explained move).
     struct GuardReferences
     {

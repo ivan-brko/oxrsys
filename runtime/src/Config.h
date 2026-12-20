@@ -57,6 +57,11 @@ struct ConfigValues
     // the start (0.5-5). The lock then adapts it between 1 and 5 ms by the misses (repeats, skipped wakes).
     // Read when streaming starts.
     float phaseSyncTargetMs = 1.5f;
+    // phase_margin_extra_us (lab): the lock aims at its adapted target plus this (0-5000 us), so every picture is decoded
+    // this much earlier before the headset's wake: the Mac's frame grid (wake, pose read, render, encode, send) moves
+    // this much earlier, and the motion-to-photon latency grows by as much. A Mac hiccup shorter than the extra no longer
+    // costs a repeat. 0 = the lock of before. Read when streaming starts.
+    int phaseMarginExtraUs = 0;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

@@ -2108,3 +2108,227 @@ TEST_CASE("Phase lock does not chase a short jump of a locked lock", "[phase-loc
         }
     }
 }
+
+// phase_margin_extra_us (lab/margin-target): the lock aims the median decodedBeforeWake at its adapted target plus a fixed
+// extra, so that pictures are decoded that much earlier on the headset and a hiccup of the Mac's pipeline shorter than
+// the extra no longer costs a repeat. The adaptation itself (raise, lower, the costs) keeps working on the base target.
+namespace
+{
+
+struct TraceHash
+{
+    uint64_t h = 1469598103934665603ULL; // FNV-1a
+    void Add(int64_t v)
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            h ^= static_cast<uint64_t>(v >> (8 * i)) & 0xff;
+            h *= 1099511628211ULL;
+        }
+    }
+};
+
+// Scenarios that exercise every path the target takes part in: acquiring and locking, raising and lowering, late
+// reports, the start-up hold and lead holds (the hold's phase is taken against the target), and a give-up.
+std::vector<Scenario> MarginScenarios()
+{
+    std::vector<Scenario> out;
+    {
+        Scenario s; // 90 Hz, decoder tail: the target adapts; the start-up ramp with leads
+        s.seconds = 90.0;
+        s.jitterMs = 0.6;
+        s.tailShare = 0.15;
+        s.tailMeanMs = 1.5;
+        s.wakeRampNs = 7'000'000;
+        s.reportWakeLead = true;
+        s.noteSent = true;
+        out.push_back(s);
+    }
+    {
+        Scenario s; // 120 Hz, a Mac pipeline whose median wanders, a lead change later on
+        s.macPeriod = kPeriod120;
+        s.questPeriod = kPeriod120;
+        s.seconds = 90.0;
+        s.jitterMs = 0.5;
+        s.tailShare = 0.05;
+        s.tailMeanMs = 2.0;
+        s.pipelineStepNs = 500'000;
+        s.reportWakeLead = true;
+        s.wakeChangeNs = 3'000'000;
+        s.wakeChangeAtSeconds = 50.0;
+        s.seed = 7;
+        out.push_back(s);
+    }
+    {
+        Scenario s; // 120 Hz, a picture usable only 3 ms after its stamp: raises to a high target
+        s.macPeriod = kPeriod120;
+        s.questPeriod = kPeriod120;
+        s.seconds = 90.0;
+        s.jitterMs = 0.6;
+        s.usableAfterOutputNs = 3'000'000;
+        s.seed = 3;
+        out.push_back(s);
+    }
+    {
+        Scenario s; // a stuck stamp near the target: gives up (slide)
+        s.macPeriod = kPeriod120;
+        s.questPeriod = kPeriod120;
+        s.seconds = 120.0;
+        s.stuckReportNs = 1'900'000;
+        s.seed = 5;
+        out.push_back(s);
+    }
+    return out;
+}
+
+uint64_t TraceOf(const Scenario& s, Controller& controller)
+{
+    const Result r = Simulate(s, controller);
+    TraceHash hash;
+    for (size_t i = 0; i < r.steps.size(); ++i)
+    {
+        hash.Add(r.steps[i]);
+        hash.Add(r.offsets[i]);
+        hash.Add(static_cast<int64_t>(r.states[i]));
+    }
+    const auto stats = controller.TakeStats();
+    hash.Add(controller.TargetNs());
+    hash.Add(controller.GiveUps());
+    hash.Add(stats.lateReports);
+    hash.Add(stats.skippedWakes);
+    hash.Add(stats.repeatedRefreshes);
+    hash.Add(r.repeatsSince);
+    return hash.h;
+}
+
+} // namespace
+
+// The traces of the default settings, taken at lab/sample-phase dd81b66 (before the setting existed): with the extra at
+// its default of 0 the lock does exactly what it did, frame by frame.
+TEST_CASE("Phase lock margin extra: the default is today's lock, frame by frame", "[phase-lock][margin-extra]")
+{
+#if !defined(_LIBCPP_VERSION)
+    SKIP("the traces were taken with libc++'s random distributions");
+#endif
+    const std::vector<uint64_t> expected = {0x458acb46390df6aaULL, 0x8940deb4331bdfcaULL, 0xea596caec19a729aULL,
+                                            0x05143380dc2ae8e8ULL};
+    const std::vector<Scenario> scenarios = MarginScenarios();
+    REQUIRE(scenarios.size() == expected.size());
+    for (size_t i = 0; i < scenarios.size(); ++i)
+    {
+        Controller controller;
+        const uint64_t trace = TraceOf(scenarios[i], controller);
+        INFO("scenario " << i << " trace 0x" << std::hex << trace);
+        printf("margin-extra golden scenario %zu 0x%016llx\n", i, static_cast<unsigned long long>(trace));
+        CHECK(trace == expected[i]);
+    }
+}
+
+// The extra is a shift of the target, nothing else: a lock with extra E behaves frame by frame like a lock whose target
+// and its limits are all E higher (the adaptation's steps, the late reports, the holds, the give-ups).
+TEST_CASE("Phase lock margin extra: the same lock as a target higher by the extra", "[phase-lock][margin-extra]")
+{
+    for (int64_t extraNs : {250'000LL, 1'000'000LL, 1'750'000LL})
+    {
+        const std::vector<Scenario> scenarios = MarginScenarios();
+        for (size_t i = 0; i < scenarios.size(); ++i)
+        {
+            const Settings base;
+            Controller withExtra(Settings{.targetExtraNs = extraNs});
+            Controller shifted(Settings{.targetNs = base.targetNs + extraNs,
+                                        .minTargetNs = base.minTargetNs + extraNs,
+                                        .maxTargetNs = base.maxTargetNs + extraNs});
+            const Result a = Simulate(scenarios[i], withExtra);
+            const Result b = Simulate(scenarios[i], shifted);
+            INFO("extra " << extraNs << " scenario " << i);
+            CHECK(a.steps == b.steps);
+            CHECK(a.offsets == b.offsets);
+            CHECK(a.states == b.states);
+            CHECK(withExtra.AimNs() == shifted.AimNs());
+            CHECK(withExtra.TargetNs() + extraNs == shifted.TargetNs());
+            CHECK(withExtra.GiveUps() == shifted.GiveUps());
+            const auto statsA = withExtra.TakeStats();
+            const auto statsB = shifted.TakeStats();
+            CHECK(statsA.lateReports == statsB.lateReports);
+            CHECK(statsA.targetExtraMs == static_cast<double>(extraNs) / 1e6);
+            CHECK(statsB.targetExtraMs == 0.0);
+        }
+    }
+}
+
+TEST_CASE("Phase lock margin extra: clamped to 0-5 ms", "[phase-lock][margin-extra]")
+{
+    CHECK(Controller(Settings{}).AimNs() == Settings{}.targetNs);
+    CHECK(Controller(Settings{.targetExtraNs = 700'000}).AimNs() == Settings{}.targetNs + 700'000);
+    CHECK(Controller(Settings{.targetExtraNs = -700'000}).AimNs() == Settings{}.targetNs);
+    CHECK(Controller(Settings{.targetExtraNs = 60'000'000}).AimNs() == Settings{}.targetNs + 5'000'000);
+}
+
+// Against the simulated headset, with the target held at 1.5 ms (no adaptation): the pictures are decoded the extra
+// earlier before the wake, and wait that much longer for the pick-up. That wait is the latency the extra costs: the
+// headset's refreshes do not move, the Mac's frame (and its pose read) moves earlier by the extra.
+TEST_CASE("Phase lock margin extra: pictures decoded that much earlier, the wait longer by as much",
+          "[phase-lock][margin-extra]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        Scenario s;
+        s.macPeriod = periodNs;
+        s.questPeriod = periodNs;
+        s.jitterMs = 0.3;
+        s.seconds = 90.0;
+        const int64_t fixed = 1'500'000;
+        std::vector<double> medians;
+        std::vector<double> waits;
+        for (int64_t extraNs : {0LL, 500'000LL, 1'000'000LL, 2'000'000LL})
+        {
+            Controller controller(Settings{.minTargetNs = fixed, .maxTargetNs = fixed, .targetExtraNs = extraNs});
+            const Result r = Simulate(s, controller, 30.0);
+            medians.push_back(Median(After(r, 30'000'000'000, r.decodedBeforeWake)));
+            waits.push_back(Median(After(r, 30'000'000'000, r.pickupWaits)));
+            INFO("period " << periodNs << " extra " << extraNs << ": median decodedBeforeWake " << medians.back()
+                           << " pickup wait " << waits.back() << " gave up " << controller.GiveUps());
+            CHECK(controller.GiveUps() == 0);
+            CHECK(controller.CurrentState() == State::Locked);
+            CHECK(std::abs(medians.back() - static_cast<double>(fixed + extraNs)) < 200'000.0);
+            CHECK(std::abs((waits.back() - waits.front()) - static_cast<double>(extraNs)) < 200'000.0);
+        }
+    }
+}
+
+// What it is for: the Mac's GPU hiccups now and then (1-2.5 ms, a few % of the frames). At the adapted target such a
+// frame misses its refresh; with an extra above the hiccups it does not. With the default adaptation on, at 120 Hz.
+TEST_CASE("Phase lock margin extra: Mac hiccups shorter than the extra cost no repeats", "[phase-lock][margin-extra]")
+{
+    Scenario s;
+    s.macPeriod = kPeriod120;
+    s.questPeriod = kPeriod120;
+    s.jitterMs = 0.25;
+    s.tailShare = 0.05;
+    s.tailMeanMs = 1.2;
+    s.seconds = 150.0;
+    s.noteSent = true;
+    double previousShare = 1.0;
+    double previousWait = 0.0;
+    for (int64_t extraNs : {0LL, 1'000'000LL, 2'500'000LL})
+    {
+        Controller controller(Settings{.targetExtraNs = extraNs});
+        const Result r = Simulate(s, controller, 60.0);
+        const double share = static_cast<double>(r.repeatsSince) / static_cast<double>(r.refreshesSince);
+        const double wait = Median(After(r, 60'000'000'000, r.pickupWaits));
+        printf("margin-extra 120 Hz, 5 %% hiccups of 1.2 ms: extra %.2f ms  repeated %.2f %%  median wait %.2f ms  "
+               "target %.2f aim %.2f ms\n",
+               static_cast<double>(extraNs) / 1e6, 100.0 * share, wait / 1e6,
+               static_cast<double>(controller.TargetNs()) / 1e6, static_cast<double>(controller.AimNs()) / 1e6);
+        INFO("extra " << extraNs << " repeated " << share << " wait " << wait);
+        CHECK(controller.GiveUps() == 0);
+        if (extraNs > 0)
+        {
+            CHECK(share < previousShare);
+            CHECK(wait > previousWait);
+        }
+        previousShare = share;
+        previousWait = wait;
+    }
+    CHECK(previousShare < 0.005);
+}
