@@ -250,6 +250,11 @@ FAULTS = [
     ("rearm: the turn from the armed pose no stop in the window", "motion.Motion.test_stops_while_arming_again", "LabRun.cpp",
      "else if (pathOn_ && tracked && HasMoved(startHead_, realHead, positionTracked_ && !rearming_))",
      "else if (pathOn_ && tracked && !rearming_ && HasMoved(startHead_, realHead, positionTracked_))"),
+    # A put-on in the window with no step at the return of 6DOF (fake three_dof_hold=2): only the window's rules stop it.
+    # Each put-on there trips more than one of them, so a single rule left out is found by the tests above and below.
+    ("rearm: put-on without a step, only the step check", "motion.Motion.test_put_on_in_the_window_without_a_step", "LabRun.cpp",
+     '        Rearm(displayNs, realHead);\n    }\n    if (pathOn_ && !stopOnMovement_)\n    {\n        // Not before the headset was steady: its tracking may correct itself after the app has started.\n        CheckMovementBeforeArmed(movementsBefore, tracked, realHead);\n        stopOnMovement_ = startClock_.WasSteady();\n        startHead_ = realHead;\n    }\n    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, positionTracked_ && !rearming_))\n',
+     '    }\n    if (pathOn_ && !stopOnMovement_)\n    {\n        // Not before the headset was steady: its tracking may correct itself after the app has started.\n        CheckMovementBeforeArmed(movementsBefore, tracked, realHead);\n        stopOnMovement_ = startClock_.WasSteady();\n        startHead_ = realHead;\n    }\n    else if (pathOn_ && tracked && !rearming_ && HasMoved(startHead_, realHead, positionTracked_))\n'),
     ("rearm: never armed again", "motion.Motion.test_moved_after_arming_again_stops", "LabRun.cpp", "    rearming_ = false;\n", ""),
     ("rearm: armed again at the pose armed in 3DOF", "motion.Motion.test_3dof_then_6dof_after_arming_arms_again", "LabRun.cpp",
      "    startHead_ = realHead;\n    movedSinceNs_ = 0;\n    recorder_.Event(EventType::RearmEnd",

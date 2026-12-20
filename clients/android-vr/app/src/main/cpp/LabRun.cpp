@@ -536,10 +536,12 @@ void Run::EndThreeDof(int64_t displayNs, uint32_t viewStateFlags, const Pose& re
     }
     if (pathOn_ && stopOnMovement_)
     {
-        // Armed with turns only. In 3DOF the runtime holds the last position (20 Dec: within 0.1 mm for 278 s), and the
-        // first 6DOF position came within 0.4 and 1.6 cm of it. Someone who lifted the headset in 3DOF shows here as a
-        // step: over 5 cm the run ends at once. Otherwise the turn from the armed pose stays a stop, and the position
-        // is armed again after 10 s of steady 6DOF (Rearm). order.md, "6DOF after arming in 3DOF".
+        // Armed with turns only. In 3DOF the runtime held the last position (20 Dec: within 0.1 mm for 278 s), and the
+        // first 6DOF position came within 0.4 and 1.6 cm of it. A step of over 5 cm here ends the run at once, but that
+        // is only an extra check: no recording shows a known lift followed by 6DOF, and the tracker may go on from the
+        // held pose, so a lift in 3DOF need not show as a step. The guard is the window (Rearm): the turn from the armed
+        // pose (10 degrees for 300 ms), 20 cm or 30 degrees from the first 6DOF pose, the third movement, and 45 s.
+        // order.md, "6DOF after arming in 3DOF".
         const Change change = ChangeOf(startHead_, realHead);
         const bool far = !(change.metres <= kMovedMetres);
         if (endReason_.load() == ExitReason::Unknown)

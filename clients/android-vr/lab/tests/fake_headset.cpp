@@ -84,7 +84,8 @@ struct Options
     long recenter_deg = 20;     // and turned about y
     long three_dof_at = 0;      // the position is not tracked (view state flags 5, as a Quest after a sleep), and the
     long three_dof_for = 1000000; // position the runtime gives wanders off by 15 cm
-    long three_dof_hold = 0;    // 1: instead the runtime holds the position of the refresh before, as a Quest 3 on 20 Dec
+    long three_dof_hold = 0;    // 1: instead the runtime holds the position of the refresh before, as a Quest 3 on 20 Dec.
+                                // 2: the same, and 6DOF then goes on from the held position: a lift in 3DOF is no step
     long settle_at = 0;         // the 6DOF position slides along x by settle_mm within settle_ms, with no turn, then stays
     long settle_mm = 75;        // (20 Dec: 7.5 cm, under 1 degree, soon after 6DOF came back)
     long settle_ms = 2000;
@@ -1862,8 +1863,15 @@ static void PhysicalHead(long r, lab::Pose* head)
 static void RealHead(lab::Pose* head)
 {
     PhysicalHead(refresh, head);
-    if (options.three_dof_at != 0 && refresh >= options.three_dof_at &&
-        refresh < options.three_dof_at + options.three_dof_for)
+    const long back = options.three_dof_at + options.three_dof_for; // the first refresh with 6DOF again
+    if (options.three_dof_at != 0 && options.three_dof_hold == 2 && refresh >= back)
+    {
+        lab::Pose held, then;
+        PhysicalHead(options.three_dof_at - 1, &held);
+        PhysicalHead(back, &then);
+        head->p = {held.p.x + head->p.x - then.p.x, held.p.y + head->p.y - then.p.y, held.p.z + head->p.z - then.p.z};
+    }
+    if (options.three_dof_at != 0 && refresh >= options.three_dof_at && refresh < back)
     {
         if (options.three_dof_hold)
         {
