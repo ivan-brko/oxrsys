@@ -485,7 +485,8 @@ TEST_CASE("XrApp wires the packed-alpha read as the tests assume", "[quest][pass
                     "glUniform1i(blitAlphaSelfTestUniform_, 0); std::vector<uint8_t> pixels(kSelfTestWidth * kSelfTestHeight * 4); "
                     "glReadPixels(0, 0, kSelfTestWidth, kSelfTestHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data()); "
                     "maxError = SelfTestMaxError(pixels.data(), kSelfTestWidth, kSelfTestHeight);") != std::string::npos);
-    CHECK(code.find("vUV = aUV; gl_Position = vec4(aPos, 0.0, 1.0);") != std::string::npos);
+    CHECK(code.find("layout(location = 0) in vec2 aPos; layout(location = 1) in vec2 aUV; out vec2 vUV; "
+                    "void main() { vUV = aUV; gl_Position = vec4(aPos, 0.0, 1.0); }") != std::string::npos);
     CHECK(code.find("glBindVertexArray(blitVao_); glBindBuffer(GL_ARRAY_BUFFER, blitVbo_); "
                     "glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);") != std::string::npos);
     CHECK(code.find("glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);") != std::string::npos);
