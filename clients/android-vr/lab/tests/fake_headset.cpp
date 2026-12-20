@@ -126,6 +126,8 @@ struct Options
     long answer_keyframes = 0;  // 1: the Mac answers keyframe requests, unless it sent one in the last 200 ms
     long start_mid_gop = 0;     // 1: a new video connection does not start with a keyframe
     long hz = 90;               // the rate that the fake Mac announces and draws at, and the display's without `rates`
+    long period_jitter_ns = 0;  // xrWaitFrame's predictedDisplayPeriod differs from the period by up to so many ns, a
+                                // new value each refresh, as on a Quest (display times still go one period apart)
     long xr_lead_us = 0;        // XrTime runs with the clock, as xrConvertTimespecTimeToTimeKHR has it (CLOCK_MONOTONIC
                                 // + kXrMinusMonotonic): xrWaitFrame returns so long before the predicted display time.
                                 // 0: XrTime counts refreshes from kXrBase
@@ -2066,6 +2068,15 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     }
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
+    if (options.period_jitter_ns > 0)
+    {
+        static uint32_t jitterState = 0x9e3779b9u; // xorshift32: the same values in every run
+        jitterState ^= jitterState << 13;
+        jitterState ^= jitterState >> 17;
+        jitterState ^= jitterState << 5;
+        state->predictedDisplayPeriod +=
+            (int64_t)(jitterState % (uint32_t)(2 * options.period_jitter_ns + 1)) - options.period_jitter_ns;
+    }
     state->shouldRender = IsDrawn(refresh) ? XR_TRUE : XR_FALSE;
     viewsLocated = spacesLocated = jointsLocated = 0;
     if (options.xr_lead_us != 0)
@@ -2280,7 +2291,7 @@ int main(int count, char** arguments)
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
         OPTION(no_render_for), OPTION(codec_start_ms), OPTION(codec_limit), OPTION(cut_first_keyframe),
         OPTION(codec_stop_ms), OPTION(h264_from), OPTION(switch_codec_on_rebuild), OPTION(rebuild_mid_keyframe),
-        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(mac_sample_phase_us), OPTION(hz),
+        OPTION(answer_keyframes), OPTION(start_mid_gop), OPTION(codec_start_fails), OPTION(mac_late_us), OPTION(mac_sample_phase_us), OPTION(hz), OPTION(period_jitter_ns),
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
