@@ -24,6 +24,7 @@
 #include <jni.h>
 #include <openxr/openxr_platform.h>
 
+#include "LabClocks.h"
 #include "LabPerf.h"
 #include <SamplePhase.h>
 #include "LabRun.h"

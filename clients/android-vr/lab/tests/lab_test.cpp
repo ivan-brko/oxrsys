@@ -2,6 +2,7 @@
 // Tests of the lab code that needs no headset and no other file of the Quest client.
 
 #include "DecoderHealth.h"
+#include "LabClocks.h"
 #include "LabMotion.h"
 #include "LabOrder.h"
 #include "LabPerf.h"
@@ -654,15 +655,36 @@ static void TestPerf()
     CHECK(Described("lead=-1") == "refused: unknown word 'lead=-1'");
     CHECK(Described("lead=100") == "refused: unknown word 'lead=100'");
     CHECK(Described("lead=8ms") == "refused: unknown word 'lead=8ms'");
+    CHECK(Described("nowatch") == "nowatch");
+    CHECK(Described("nowatch p1") == "cpu=high gpu=high nowatch");
+    CHECK(Described("watch nowatch") == "nowatch"); // the later word counts
+    CHECK(Described("nowatch watch") == "watch");
+    CHECK(Described("NoWatch") == "refused: unknown word 'NoWatch'");
+    CHECK(Described("cpu=boost,gpu=save") == "cpu=boost gpu=save");
+    CHECK(Described("cpu=sustained_high") == "refused: unknown word 'cpu=sustained_high'");
 
     PerfOptions options;
     options.cache = true;
     std::string reason;
     CHECK(!ParsePerfOptions("fence nonsense", &options, &reason) && options.cache && !options.fence);
+    // The extension in every lab run, for its notices (LabClocks.h); nowatch leaves it out unless a level is asked for.
+    CHECK(options.UsesPerfSettings());
+    options.nowatch = true;
     CHECK(!options.UsesPerfSettings());
     options.watch = true;
     CHECK(options.UsesPerfSettings());
-    CHECK(PerfOptions{25, -1}.UsesPerfSettings() && PerfOptions{-1, 0}.UsesPerfSettings());
+    PerfOptions quiet;
+    quiet.nowatch = true;
+    quiet.cpuLevel = 25;
+    CHECK(quiet.UsesPerfSettings());
+    quiet.cpuLevel = -1;
+    quiet.gpuLevel = 0;
+    CHECK(quiet.UsesPerfSettings());
+    quiet.gpuLevel = -1;
+    CHECK(!quiet.UsesPerfSettings());
+    CHECK(ParsePerfOptions("nowatch", &options, &reason) && !options.UsesPerfSettings());
+    CHECK(ParsePerfOptions("nowatch cpu=low", &options, &reason) && options.UsesPerfSettings());
+    CHECK(ParsePerfOptions("", &options, &reason) && options.UsesPerfSettings());
 
     const std::string file = folder + "/lab-perf.txt";
     CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::None);
@@ -920,6 +942,86 @@ static void TestSurface()
     CHECK(latch.PlanRelease(50, 2 * kMs, &ts) && ts == 2 * kMs);
 }
 
+// --- Clock log of LabClocks.h ---------------------------------------------------------------------------------------
+
+static void WriteFile(const std::string& path, const std::string& text)
+{
+    std::string dir = path.substr(0, path.rfind('/'));
+    for (size_t at = folder.size() + 1; at != std::string::npos; at = dir.find('/', at + 1))
+    {
+        mkdir(dir.substr(0, at).c_str(), 0755);
+    }
+    mkdir(dir.c_str(), 0755);
+    std::ofstream(path) << text;
+}
+
+static void TestClocks()
+{
+    const std::string root = folder + "/sysroot";
+    const std::string cpufreq = root + "/sys/devices/system/cpu/cpufreq";
+    const std::string kgsl = root + "/sys/class/kgsl/kgsl-3d0";
+    {
+        // Nothing there, as on the Mac or when SELinux refuses everything: every value "-".
+        ClockLog log(root);
+        const std::string sources = log.Probe();
+        CHECK(sources == "none unreadable: /sys/class/kgsl/kgsl-3d0/gpuclk:ENOENT "
+                         "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq:ENOENT "
+                         "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage:ENOENT /sys/devices/system/cpu/cpufreq:ENOENT");
+        CHECK(log.Line(1234567890) == "steady_ms=1234 ext=off cpu_level=unset gpu_level=unset notices=0 "
+                                      "cpu_notice=-/-/- gpu_notice=-/-/- gpu_hz=- gpu_busy_pct=-");
+    }
+    WriteFile(kgsl + "/devfreq/cur_freq", "492000000\n");
+    WriteFile(kgsl + "/gpu_busy_percentage", "37 %\n");
+    WriteFile(cpufreq + "/policy0/scaling_cur_freq", "1785600\n");
+    WriteFile(cpufreq + "/policy10/scaling_cur_freq", ""); // empty: unreadable
+    WriteFile(cpufreq + "/policy4/scaling_cur_freq", "2419200\n");
+    WriteFile(cpufreq + "/policyx/scaling_cur_freq", "1\n"); // not a policy
+    WriteFile(cpufreq + "/policy7/other", "1\n");             // no scaling_cur_freq
+    ClockLog log(root);
+    CHECK(log.Probe() ==
+          "gpu_hz=/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq gpu_busy_pct=/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage "
+          "cpu0_khz=/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq "
+          "cpu4_khz=/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq "
+          "unreadable: /sys/class/kgsl/kgsl-3d0/gpuclk:ENOENT "
+          "/sys/devices/system/cpu/cpufreq/policy7/scaling_cur_freq:ENOENT "
+          "/sys/devices/system/cpu/cpufreq/policy10/scaling_cur_freq:EIO");
+    CHECK(log.Probe().empty()); // once
+    log.SetExtension(true);
+    log.SetLevel(0, 50, 0);
+    log.SetLevel(1, 75, -9);
+    log.Notice(1, 3, 25);  // gpu thermal warning
+    log.Notice(0, 2, 75);  // cpu rendering impaired
+    log.Notice(0, 2, 0);   // and normal again
+    log.Notice(0, 4, 25);  // an unknown sub-domain: counted only
+    log.Notice(-1, 1, 25); // an unknown domain: counted only
+    CHECK(log.Line(5000000) == "steady_ms=5 ext=on cpu_level=high gpu_level=failed:-9 notices=5 cpu_notice=-/n/- "
+                               "gpu_notice=-/-/w gpu_hz=492000000 gpu_busy_pct=37 cpu0_khz=1785600 cpu4_khz=2419200 cpu7_khz=- "
+                               "cpu10_khz=-");
+    // Read again each time, not kept.
+    WriteFile(cpufreq + "/policy4/scaling_cur_freq", "300000\n");
+    WriteFile(kgsl + "/devfreq/cur_freq", "garbage\n");
+    const std::string again = log.Line(0);
+    CHECK(again.find(" cpu4_khz=300000") != std::string::npos && again.find(" gpu_hz=- ") != std::string::npos);
+    // The gpuclk file first when it is there.
+    WriteFile(kgsl + "/gpuclk", "285000000\n");
+    ClockLog second(root);
+    CHECK(second.Probe().rfind("gpu_hz=/sys/class/kgsl/kgsl-3d0/gpuclk ", 0) == 0);
+    CHECK(second.Line(0).find(" gpu_hz=285000000 ") != std::string::npos);
+    // The thread: starts, logs, stops at once, not at the end of its period; no start after a stop.
+    second.Start(2000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    second.Notice(0, 1, 25);
+    const auto stopAt = std::chrono::steady_clock::now();
+    second.Stop();
+    CHECK(std::chrono::steady_clock::now() - stopAt < std::chrono::milliseconds(500));
+    second.Stop();
+    second.Start(5);
+    ClockLog never(root);
+    never.Stop();
+    never.Start(5);
+    never.Stop();
+}
+
 int main()
 {
     char name[] = "/tmp/lab_test.XXXXXX";
@@ -936,6 +1038,7 @@ int main()
     TestAllow3dof();
     TestConstantPath();
     TestPerf();
+    TestClocks();
     TestSurface();
     std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
