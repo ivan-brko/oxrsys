@@ -160,6 +160,26 @@ class Tracking(client.ClientTest):
         ids = [s["id"] for s in out.records["samples"]]
         self.assertEqual(ids, sorted(set(ids)))
 
+    def test_sample_phase_with_a_display_period_that_jitters(self):
+        # On a Quest, xrWaitFrame's predictedDisplayPeriod differs by a few hundred ns from refresh to refresh (a 120 Hz
+        # run: 589 different values, never more than 4 equal in a row). That is one rate: the reports still place the
+        # phased sample, as with a constant period.
+        out = self.run_records(refreshes=1000, mac_sample_phase_us=6000, period_jitter_ns=500,
+                               prepare=perf("samplephase"))
+        self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        lines = re.findall(r"LAB samplephase phase_us=(\S+) .* phased_refreshes=(\d+)", out.log)
+        self.assertGreater(max([int(p) for _, p in lines], default=0), 0, out.log[-2000:])
+        known = [int(phase) for phase, _ in lines if phase != "unknown"]
+        self.assertTrue(known, lines)
+        self.assertLess(abs(statistics.median(known) - 6000), 700, known)
+        offsets = self.sent_offsets(out)
+        self.assertGreater(len(offsets[2]), 300)
+        self.assertLess(abs(statistics.median(offsets[2]) - 6_000_000), 700_000, statistics.median(offsets[2]))
+        ids = [s["id"] for s in out.records["samples"]]
+        self.assertEqual(ids, sorted(set(ids)))
+        # The first line comes before any report: the phase is not known, and the line says so (not 0).
+        self.assertEqual(lines[0][0], "unknown", lines[0])
+
     def test_sample_phase_without_reports_keeps_the_even_spacing(self):
         # An old Mac, or sample_phase off: the client asks, nothing comes, the samples stay a third of a refresh apart.
         out = self.run_records(refreshes=500, prepare=perf("samplephase"))

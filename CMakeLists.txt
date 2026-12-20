@@ -261,6 +261,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestQuestFoveation.cpp
     tests/TestQuestFrameReassembler.cpp
     tests/TestQuestStreamLink.cpp
+    tests/TestSamplePhaseJitter.cpp
     clients/android-vr/app/src/main/cpp/QuestFrameReassembler.cpp
     clients/android-vr/app/src/main/cpp/QuestPassthroughAlphaPolicy.cpp
     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
