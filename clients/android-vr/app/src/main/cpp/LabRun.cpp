@@ -56,6 +56,9 @@ constexpr int64_t kNeighbourNs = 20000000; // longer from one refresh to the nex
 #if OXRSYS_LAB_MOTION
 constexpr int64_t kModeLogNs = 1000000000;   // allow3dof: at most one line a second about 3DOF and 6DOF
 constexpr int64_t kDriftLogNs = 10000000000; // and one about the drift every 10 s
+// allow3dof, 6DOF after arming in 3DOF: the stop must be armed again within this time, else the run ends as TrackingLost.
+// Two movements that start the 10 s again, each just before they are over, and then 10 s, with room to spare.
+constexpr int64_t kRearmLimitNs = 45000000000;
 #endif
 
 int64_t ClockNs(clockid_t clock)
@@ -388,7 +391,7 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
     positionTracked_ = (viewStateFlags & kFullyTracked) == kFullyTracked;
     if (threeDofRun_ && positionTracked_)
     {
-        EndThreeDof(viewStateFlags);
+        EndThreeDof(displayNs, viewStateFlags, realHead);
     }
     // allow3dof, in a run that has been 3DOF from its start: a tracked orientation is enough, and only turns count.
     const bool tracked =
@@ -410,6 +413,10 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
     {
         FollowCorrections(displayNs, tracked, realHead);
     }
+    if (pathOn_ && rearming_)
+    {
+        Rearm(displayNs, realHead);
+    }
     if (pathOn_ && !stopOnMovement_)
     {
         // Not before the headset was steady: its tracking may correct itself after the app has started.
@@ -417,7 +424,7 @@ void Run::OnRefresh(int64_t displayNs, uint32_t viewStateFlags, const Pose& real
         stopOnMovement_ = startClock_.WasSteady();
         startHead_ = realHead;
     }
-    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, positionTracked_))
+    else if (pathOn_ && tracked && HasMoved(startHead_, realHead, positionTracked_ && !rearming_))
     {
         // Also before the path moves: a person who lifts the headset must not be wearing it when it starts.
         CheckLastingMovement(displayNs, realHead);
@@ -520,7 +527,7 @@ void Run::FollowCorrections(int64_t displayNs, bool tracked, const Pose& realHea
     }
 }
 
-void Run::EndThreeDof(uint32_t viewStateFlags)
+void Run::EndThreeDof(int64_t displayNs, uint32_t viewStateFlags, const Pose& realHead)
 {
     threeDofRun_ = false;
     if (!threeDofSeen_)
@@ -529,14 +536,33 @@ void Run::EndThreeDof(uint32_t viewStateFlags)
     }
     if (pathOn_ && stopOnMovement_)
     {
-        // Armed with turns only: the headset may already be in someone's hands, and the position now seen cannot say
-        // where it was. The run ends; the bench may try again after a sleep and a wake.
+        // Armed with turns only. In 3DOF the runtime held the last position (20 Dec: within 0.1 mm for 278 s), and the
+        // first 6DOF position came within 0.4 and 1.6 cm of it. A step of over 5 cm here ends the run at once, but that
+        // is only an extra check: no recording shows a known lift followed by 6DOF, and the tracker may go on from the
+        // held pose, so a lift in 3DOF need not show as a step. The guard is the window (Rearm): the turn from the armed
+        // pose (10 degrees for 300 ms), 20 cm or 30 degrees from the first 6DOF pose, the third movement, and 45 s.
+        // order.md, "6DOF after arming in 3DOF".
+        const Change change = ChangeOf(startHead_, realHead);
+        const bool far = !(change.metres <= kMovedMetres);
         if (endReason_.load() == ExitReason::Unknown)
         {
-            LOGE("LAB tracking changed 3DOF->6DOF after arming: view_state_flags %u",
-                 static_cast<unsigned>(viewStateFlags));
+            LOGI("LAB tracking changed 3DOF->6DOF after arming: view_state_flags %u, %.1f cm and %.1f degrees from the "
+                 "armed pose, %s", static_cast<unsigned>(viewStateFlags), change.metres * 100.0, change.degrees,
+                 far ? "the run ends" : "the movement stop is armed again after 10 s of steady 6DOF");
         }
-        RequestEnd(ExitReason::TrackingLost);
+        if (far)
+        {
+            EndAsMoved("position when 6DOF came back after arming in 3DOF", change);
+            return;
+        }
+        rearming_ = true;
+        rearmSinceNs_ = displayNs;
+        rearmSteadySinceNs_ = 0;
+        rearmFirstKnown_ = true;
+        rearmFirstHead_ = realHead;
+        rearmMovements_ = 0;
+        movedSinceNs_ = 0;
+        recorder_.Event(EventType::RearmStart, displayNs, std::llround(change.metres * 1e6));
     }
     else
     {
@@ -545,6 +571,70 @@ void Run::EndThreeDof(uint32_t viewStateFlags)
         LOGI("LAB tracking changed 3DOF->6DOF before arming: view_state_flags %u, the 10 s start again",
              static_cast<unsigned>(viewStateFlags));
     }
+}
+
+void Run::Rearm(int64_t displayNs, const Pose& realHead)
+{
+    if (endReason_.load() != ExitReason::Unknown)
+    {
+        return;
+    }
+    if (displayNs - rearmSinceNs_ >= kRearmLimitNs)
+    {
+        LOGE("LAB movement stop not armed again within %lld s of 6DOF after arming in 3DOF: %d movements",
+             static_cast<long long>(kRearmLimitNs / 1000000000), rearmMovements_);
+        RequestEnd(ExitReason::TrackingLost);
+        return;
+    }
+    if (!positionTracked_)
+    {
+        rearmSteadySinceNs_ = 0; // a lost position starts the 10 s again; after PathStart 0.5 s of it end the run
+        return;
+    }
+    if (!rearmFirstKnown_)
+    {
+        rearmFirstKnown_ = true; // after a change of the reference space without its pose
+        rearmFirstHead_ = realHead;
+    }
+    const Change sinceFirst = ChangeOf(rearmFirstHead_, realHead);
+    if (sinceFirst.IsMoreThan(kFarMetres, kFarDegrees))
+    {
+        EndAsMoved("change since the first 6DOF pose after arming in 3DOF", sinceFirst);
+        return;
+    }
+    if (rearmSteadySinceNs_ == 0)
+    {
+        rearmSteadySinceNs_ = displayNs;
+        rearmSteadyHead_ = realHead;
+        return;
+    }
+    if (HasMoved(rearmSteadyHead_, realHead))
+    {
+        const Change moved = ChangeOf(rearmSteadyHead_, realHead);
+        ++rearmMovements_;
+        LOGI("LAB movement %d while the stop is armed again: %.1f cm, %.1f degrees; since the first 6DOF pose %.1f cm, "
+             "%.1f degrees", rearmMovements_, moved.metres * 100.0, moved.degrees, sinceFirst.metres * 100.0,
+             sinceFirst.degrees);
+        if (rearmMovements_ >= kMovementsLimit)
+        {
+            EndAsMoved("third movement while the stop is armed again", moved);
+            return;
+        }
+        rearmSteadySinceNs_ = displayNs;
+        rearmSteadyHead_ = realHead;
+        return;
+    }
+    if (displayNs - rearmSteadySinceNs_ < kSteadyNs)
+    {
+        return;
+    }
+    rearming_ = false;
+    startHead_ = realHead;
+    movedSinceNs_ = 0;
+    recorder_.Event(EventType::RearmEnd, displayNs, rearmMovements_);
+    LOGI("LAB movement stop armed again after 10 s of steady 6DOF, %.1f s after 6DOF came back: %d movements; since "
+         "the first 6DOF pose %.1f cm, %.1f degrees", static_cast<double>(displayNs - rearmSinceNs_) / 1e9,
+         rearmMovements_, sinceFirst.metres * 100.0, sinceFirst.degrees);
 }
 
 void Run::LogTrackingMode(int64_t displayNs, uint32_t viewStateFlags)
@@ -592,7 +682,7 @@ void Run::LogThreeDofDrift(int64_t displayNs, const Pose& realHead)
 void Run::CheckLastingMovement(int64_t displayNs, const Pose& realHead)
 {
     Change change = ChangeOf(startHead_, realHead);
-    change.metres = positionTracked_ ? change.metres : 0.0; // 3DOF: turns only
+    change.metres = positionTracked_ && !rearming_ ? change.metres : 0.0; // 3DOF, and until armed again: turns only
     if (movedSinceNs_ == 0)
     {
         movedSinceNs_ = displayNs;
@@ -620,11 +710,13 @@ void Run::ApplySpaceChange(int64_t displayNs)
     spaceChangePending_ = false;
     jumps_.Break();
     movedSinceNs_ = 0;
+    rearmSteadySinceNs_ = 0; // re-arming: the 10 s start again, not counted as a movement
     if (spaceChangePoseValid_)
     {
         const Pose toNew = Inverse(spaceChangeOrigin_);
         startHead_ = Compose(toNew, startHead_);
         firstHead_ = Compose(toNew, firstHead_);
+        rearmFirstHead_ = Compose(toNew, rearmFirstHead_);
         startClock_.Rebase(&toNew);
         LOGI("LAB reference space changed: reference poses carried over");
     }
@@ -632,6 +724,7 @@ void Run::ApplySpaceChange(int64_t displayNs)
     {
         // Taken again from the next fully tracked pose: until then nothing to compare with.
         firstHeadKnown_ = false;
+        rearmFirstKnown_ = false;
         retakeStartHead_ = stopOnMovement_;
         startClock_.Rebase(nullptr);
         LOGI("LAB reference space changed: without its pose, reference poses taken again from the next tracked pose");

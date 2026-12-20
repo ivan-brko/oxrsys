@@ -84,6 +84,11 @@ struct Options
     long recenter_deg = 20;     // and turned about y
     long three_dof_at = 0;      // the position is not tracked (view state flags 5, as a Quest after a sleep), and the
     long three_dof_for = 1000000; // position the runtime gives wanders off by 15 cm
+    long three_dof_hold = 0;    // 1: instead the runtime holds the position of the refresh before, as a Quest 3 on 20 Dec.
+                                // 2: the same, and 6DOF then goes on from the held position: a lift in 3DOF is no step
+    long settle_at = 0;         // the 6DOF position slides along x by settle_mm within settle_ms, with no turn, then stays
+    long settle_mm = 75;        // (20 Dec: 7.5 cm, under 1 degree, soon after 6DOF came back)
+    long settle_ms = 2000;
     long orientation_lost_at = 0; // flags 1: not even the orientation is tracked
     long orientation_lost_for = 1;
     long flap_at = 0;           // the position is tracked in every other refresh only (flags 7 and 15)
@@ -1801,43 +1806,49 @@ static lab::Pose RecenterOrigin()
 }
 
 // On its stand, not quite still, and neither level nor in the middle of the room.
-static void RealHead(lab::Pose* head)
+// Where the headset really is in refresh r, as 6DOF tracking sees it.
+static void PhysicalHead(long r, lab::Pose* head)
 {
-    const double t = (double)refresh * 0.011;
+    const double t = (double)r * 0.011;
     double yaw = 25 + 0.2 * std::sin(t), x = 0.3 + 0.001 * std::sin(1.3 * t), z = 0.2;
     if (options.worn)
     {
         yaw += 40 * std::sin(t);
         x += 0.3 * std::sin(0.7 * t);
     }
-    if (options.move_at != 0 && refresh >= options.move_at) x += 0.001 * options.move_by;
-    if (options.move2_at != 0 && refresh >= options.move2_at) x += 0.001 * options.move_by;
-    if (options.move3_at != 0 && refresh >= options.move3_at) x += 0.001 * options.move_by;
-    if (options.turn_at != 0 && refresh >= options.turn_at) yaw += options.turn_by;
-    x += 1e-6 * (double)(options.creep * std::max(0L, refresh - options.creep_at));
-    if (options.lift_at != 0 && refresh >= options.lift_at)
+    if (options.move_at != 0 && r >= options.move_at) x += 0.001 * options.move_by;
+    if (options.move2_at != 0 && r >= options.move2_at) x += 0.001 * options.move_by;
+    if (options.move3_at != 0 && r >= options.move3_at) x += 0.001 * options.move_by;
+    if (options.turn_at != 0 && r >= options.turn_at) yaw += options.turn_by;
+    x += 1e-6 * (double)(options.creep * std::max(0L, r - options.creep_at));
+    if (options.lift_at != 0 && r >= options.lift_at)
     {
-        double part = std::min(1.0, (double)(refresh - options.lift_at) / 180);
+        double part = std::min(1.0, (double)(r - options.lift_at) / 180);
         part = part * part * (3 - 2 * part);
         x += part * (0.5 + 0.01 * std::sin(3.1 * t));
         yaw += part * (70 + 2 * std::sin(2.3 * t));
     }
-    if (options.shift_at != 0 && refresh >= options.shift_at) yaw += 5, z += 0.03;
+    if (options.shift_at != 0 && r >= options.shift_at) yaw += 5, z += 0.03;
     for (long k = 0; options.jump_at != 0 && k < options.jump_count; ++k)
     {
         const long start = options.jump_at + k * options.jump_every;
-        if (refresh >= start)
+        if (r >= start)
         {
-            const double part = std::min(1.0, (double)(refresh - start + 1) / (double)options.jump_frames);
+            const double part = std::min(1.0, (double)(r - start + 1) / (double)options.jump_frames);
             x += part * 0.001 * (double)options.jump_by;
             yaw += part * 0.15;
         }
     }
+    if (options.settle_at != 0 && r >= options.settle_at)
+    {
+        const double refreshes = std::max(1.0, (double)options.settle_ms * (double)options.hz / 1000);
+        x += 0.001 * (double)options.settle_mm * std::min(1.0, (double)(r - options.settle_at) / refreshes);
+    }
     double height = 1.1 + 0.0005 * std::cos(t);
-    if (options.pickup_at != 0 && refresh >= options.pickup_at)
+    if (options.pickup_at != 0 && r >= options.pickup_at)
     {
         const double refreshes = std::max(1.0, (double)options.pickup_ms * (double)options.hz / 1000);
-        double part = std::min(1.0, (double)(refresh - options.pickup_at) / refreshes);
+        double part = std::min(1.0, (double)(r - options.pickup_at) / refreshes);
         part = part * part * (3 - 2 * part);
         height += part * 0.001 * (double)options.pickup_mm;
         yaw += part * (double)options.pickup_deg;
@@ -1847,10 +1858,31 @@ static void RealHead(lab::Pose* head)
     const double y = yaw * M_PI / 360, p = -10 * M_PI / 360;
     head->q = lab::Multiply({0, std::sin(y), 0, std::cos(y)}, {std::sin(p), 0, 0, std::cos(p)});
     head->p = {x, height, z};
-    if (options.three_dof_at != 0 && refresh >= options.three_dof_at &&
-        refresh < options.three_dof_at + options.three_dof_for)
+}
+
+static void RealHead(lab::Pose* head)
+{
+    PhysicalHead(refresh, head);
+    const long back = options.three_dof_at + options.three_dof_for; // the first refresh with 6DOF again
+    if (options.three_dof_at != 0 && options.three_dof_hold == 2 && refresh >= back)
     {
-        head->p.x += 0.15 * std::min(1.0, (double)(refresh - options.three_dof_at) / 200);
+        lab::Pose held, then;
+        PhysicalHead(options.three_dof_at - 1, &held);
+        PhysicalHead(back, &then);
+        head->p = {held.p.x + head->p.x - then.p.x, held.p.y + head->p.y - then.p.y, held.p.z + head->p.z - then.p.z};
+    }
+    if (options.three_dof_at != 0 && refresh >= options.three_dof_at && refresh < back)
+    {
+        if (options.three_dof_hold)
+        {
+            lab::Pose held;
+            PhysicalHead(options.three_dof_at - 1, &held);
+            head->p = held.p;
+        }
+        else
+        {
+            head->p.x += 0.15 * std::min(1.0, (double)(refresh - options.three_dof_at) / 200);
+        }
     }
     if (recenterFrom != 0 && refresh >= recenterFrom)
     {
@@ -2373,7 +2405,7 @@ int main(int count, char** arguments)
         OPTION(refreshes), OPTION(worn), OPTION(move_at), OPTION(turn_at),
         OPTION(move2_at), OPTION(move3_at), OPTION(move_by), OPTION(turn_by), OPTION(creep), OPTION(lift_at), OPTION(shift_at), OPTION(untracked_at),
         OPTION(jump_at), OPTION(jump_by), OPTION(jump_frames), OPTION(jump_count), OPTION(jump_every), OPTION(pickup_at),
-        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
+        OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(three_dof_hold), OPTION(settle_at), OPTION(settle_mm), OPTION(settle_ms), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
         OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),

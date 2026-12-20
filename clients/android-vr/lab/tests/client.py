@@ -16,7 +16,8 @@ import lab_records  # noqa: E402
 PROGRAM = os.environ["FAKE_HEADSET"]
 DISPLAY_0, PERIOD = 9_000_000_000_000, 11_111_111
 XR_MINUS_MONOTONIC = 777_777_777
-EVENT = {1: "MeasureStart", 2: "ClockOffset", 3: "Exit", 4: "Connected", 5: "LocalOrigin", 6: "PathStart"}
+EVENT = {1: "MeasureStart", 2: "ClockOffset", 3: "Exit", 4: "Connected", 5: "LocalOrigin", 6: "PathStart", 7: "RearmStart",
+         8: "RearmEnd"}
 EXIT = {1: "EndTime", 2: "HeadsetMoved", 3: "TrackingLost", 4: "Other", 5: "StreamLost", 6: "SessionStopped", 7: "TrackingJump"}
 FILES = ("samples", "frames", "intervals", "events")
 

@@ -503,20 +503,137 @@ class Motion(ClientTest):
                                   r"stop was armed): 0.0 cm")
         self.assertNotIn("PathStart", [e[0] for e in out.events])
 
-    def test_3dof_then_6dof_after_arming_ends_the_run(self):
-        # Review of 19 Dec: armed with turns only, the headset may be in someone's hands when 6DOF comes back, and its
-        # position then says nothing. A lift of 30 cm with a 6 degree turn during 3DOF, then 6DOF: TrackingLost at once,
-        # never a run that goes on; the same without the lift, and before PathStart (armed, waiting for a picture).
+    # 6DOF after arming in 3DOF (order.md, "6DOF after arming in 3DOF"). On 20 Dec a Quest 3 held the last position in
+    # 3DOF to 0.1 mm for 278 s, and the first 6DOF position came within 0.4 and 1.6 cm of it: three_dof_hold=1.
+    REARMED = math.ceil(10e9 / PERIOD)  # refreshes from the first 6DOF refresh to the one that arms the stop again
+
+    def rearm_events(self, out):
+        return [(name, (time - DISPLAY_0) // PERIOD, value) for name, time, value in out.events
+                if name in ("RearmStart", "RearmEnd")]
+
+    def test_lifted_in_3dof_ends_the_run_when_6dof_comes_back(self):
+        # Review of 19 Dec: armed with turns only, the headset may be in someone's hands when 6DOF comes back. If a lift
+        # of 30 cm with a turn under 10 degrees during 3DOF comes back as a step of the position from the armed pose (not
+        # known for a Quest: the extra check), HeadsetMoved in the first 6DOF refresh, never a run that goes on. Without
+        # a step, test_put_on_in_the_window_without_a_step. The same for a runtime whose 3DOF position wandered off
+        # (three_dof_hold=0, 15 cm), and before PathStart (armed, waiting for a picture).
         at = PATH_START + 200
-        for options in ({"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 6},
-                        {"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 9, "pickup_ms": 1000}, {},
-                        {"drop_at": 500}):
+        lifts = ({"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 6},
+                 {"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 9, "pickup_ms": 1000},
+                 {"pickup_at": PATH_START + 100, "pickup_mm": 60, "pickup_deg": 0})
+        for options in [dict(o, three_dof_hold=h) for o in lifts for h in (0, 1)] + [{}, {"drop_at": 500}]:
             with self.subTest(options):
                 out = self.three_dof(at + 900, three_dof_for=at - 1, **options)
-                self.assertEqual(self.stop_refresh(out, "TrackingLost"), at)
-                self.assertEqual(len(re.findall(r"LAB tracking changed 3DOF->6DOF after arming: view_state_flags 15",
-                                                out.log)), 1)
+                self.assertEqual(self.stop_refresh(out, "HeadsetMoved"), at)
+                found = re.findall(r"LAB tracking changed 3DOF->6DOF after arming: view_state_flags 15, ([\d.]+) cm and "
+                                   r"[\d.]+ degrees from the armed pose, the run ends", out.log)
+                self.assertEqual(len(found), 1)
+                self.assertGreater(float(found[0]), 5.0)
+                self.assertIn("LAB headset moved, position when 6DOF came back after arming in 3DOF", out.log)
+                self.assertEqual(self.rearm_events(out), [])
+
+    def test_3dof_then_6dof_after_arming_arms_again(self):
+        # The headset lay still: the run goes on. The turn from the armed pose stays a stop; the position is armed again
+        # after 10 s of steady 6DOF, and the window between is in the records. Also before PathStart, and with a lift of
+        # 4 cm in 3DOF (under the 5 cm of a movement), held still.
+        at = PATH_START + 200
+        for options in ({}, {"drop_at": 500}, {"pickup_at": PATH_START + 100, "pickup_mm": 40, "pickup_deg": 0}):
+            with self.subTest(options):
+                out = self.three_dof(at + 1500, three_dof_for=at - 1, three_dof_hold=1, **options)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertEqual(len(out.ends), at + 1500)
                 self.assertNotIn("LAB headset moved", out.log)
+                (_, start, distance), (_, end, movements) = self.rearm_events(out)
+                self.assertEqual((start, end, movements), (at, at + self.REARMED, 0))
+                self.assertLess(distance, 50000)
+                self.assertRegex(out.log, r"LAB tracking changed 3DOF->6DOF after arming: view_state_flags 15, [\d.]+ cm "
+                                          r"and [\d.]+ degrees from the armed pose, the movement stop is armed again "
+                                          r"after 10 s of steady 6DOF")
+                self.assertIn("LAB movement stop armed again after 10 s of steady 6DOF, 10.0 s after 6DOF came back: "
+                              "0 movements", out.log)
+                if "drop_at" in options:  # armed, waiting for a picture: PathStart after the 10 s of steady 6DOF
+                    self.assertGreaterEqual(self.path_start(out), at + self.REARMED)
+                else:
+                    self.assertLess(self.path_start(out), at)
+        # 20 Dec, 17:27: soon after 6DOF came back its position slid by 7.5 cm with under 1 degree. In the window it is
+        # a movement that starts the 10 s again, not a stop.
+        out = self.three_dof(at + 2000, three_dof_for=at - 1, three_dof_hold=1, settle_at=at + 300)
+        self.assertEqual(self.exit_reason(out), "SessionStopped")
+        self.assertNotIn("LAB headset moved", out.log)
+        self.assertRegex(out.log, r"LAB movement 1 while the stop is armed again: 5\.\d cm")
+        (_, start, _), (_, end, movements) = self.rearm_events(out)
+        self.assertEqual((start, movements), (at, 1))
+        self.assertGreater(end, at + 300 + self.REARMED)
+        self.assertLess(end, at + 300 + 180 + self.REARMED)
+
+    def test_moved_after_arming_again_stops(self):
+        # Once armed again, the position counts as in any 6DOF run: a lift, a lift without a turn, a lasting step of
+        # 6 cm with a turn of 3 degrees.
+        at = PATH_START + 200
+        after = at + self.REARMED + 100
+        for options, within_ms in (({"pickup_at": after}, 450), ({"pickup_at": after, "pickup_deg": 0}, 500),
+                                   ({"move_at": after, "turn_at": after, "turn_by": 3}, 350)):
+            with self.subTest(options):
+                out = self.three_dof(after + 600, three_dof_for=at - 1, three_dof_hold=1, **options)
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                self.assertGreaterEqual(stop - after, self.LASTING)
+                self.assertLessEqual((stop - after) * PERIOD, within_ms * 1e6)
+                self.assertIn("LAB headset moved, change since the stop was armed", out.log)
+                self.assertEqual([name for name, _, _ in self.rearm_events(out)], ["RearmStart", "RearmEnd"])
+
+    def test_put_on_in_the_window_without_a_step(self):
+        # The tracker goes on from the held pose (three_dof_hold=2): a lift of 30 cm in 3DOF shows no step, and the
+        # window begins. Someone who then puts the headset on (50 cm, 70 degrees within 2 s), or lifts it 30 cm without
+        # a turn, is stopped by the rules of the window alone, within 2 s: the turn from the armed pose, the third
+        # movement (a fast lift is one movement every 5 cm), 20 cm from the first 6DOF pose.
+        at = PATH_START + 200
+        lift = {"pickup_at": PATH_START + 100, "pickup_mm": 300, "pickup_deg": 6}
+        for options in ({"lift_at": at + 300}, {"lift_at": at + 300, **lift},
+                        {"pickup_at": at + 300, "pickup_mm": 300, "pickup_deg": 0}):
+            with self.subTest(options):
+                out = self.three_dof(at + 1500, three_dof_for=at - 1, three_dof_hold=2, **options)
+                stop = self.stop_refresh(out, "HeadsetMoved")
+                self.assertLessEqual((stop - at - 300) * PERIOD, 2e9, stop - at - 300)
+                self.assertEqual(self.rearm_events(out)[0][:2], ("RearmStart", at))
+                self.assertEqual(len(self.rearm_events(out)), 1)
+                self.assertRegex(out.log, r"view_state_flags 15, [0-4]\.\d cm and [\d.]+ degrees from the armed pose, "
+                                          r"the movement stop is armed again")
+
+    def test_recentre_while_arming_again(self):
+        # The runtime moves the origin by 21 cm and 20 degrees in the window: carried over, or taken again without the
+        # event's pose. It is no movement and nothing far from the first 6DOF pose; the 10 s start again.
+        at = PATH_START + 200
+        for pose in (1, 0):
+            with self.subTest(pose=pose):
+                out = self.three_dof(at + 1800, three_dof_for=at - 1, three_dof_hold=1, recenter_at=at + 300,
+                                     recenter_mm=150, recenter_pose=pose)
+                self.assertEqual(self.exit_reason(out), "SessionStopped")
+                self.assertNotIn("while the stop is armed again", out.log)
+                self.assertNotIn("LAB headset moved", out.log)
+                (_, start, _), (_, end, movements) = self.rearm_events(out)
+                self.assertEqual((start, movements), (at, 0))
+                self.assertIn(end, range(at + 300 + self.REARMED, at + 303 + self.REARMED))
+
+    def test_stops_while_arming_again(self):
+        # In the window: a turn of 12 degrees from the armed pose (lasting 300 ms), the third movement, 25 cm from the
+        # first 6DOF pose, 0.5 s without the position after PathStart, and 45 s without 10 s of steady 6DOF.
+        at = PATH_START + 200
+        limit = math.ceil(45e9 / PERIOD)
+        for options, reason, stop, text in (
+                ({"turn_at": at + 300}, "HeadsetMoved", at + 300 + self.LASTING, "change since the stop was armed"),
+                ({"move_at": at + 100, "move2_at": at + 200, "move3_at": at + 300}, "HeadsetMoved", at + 300,
+                 "third movement while the stop is armed again"),
+                ({"move_at": at + 100, "move_by": 250}, "HeadsetMoved", at + 100,
+                 "change since the first 6DOF pose after arming in 3DOF"),
+                ({"untracked_at": at + 100, "untracked_for": 100}, "TrackingLost", at + 146, None),
+                ({"flap_at": at + 50, "flap_for": limit + 100}, "TrackingLost", at + limit,
+                 "LAB movement stop not armed again within 45 s of 6DOF after arming in 3DOF")):
+            with self.subTest(options):
+                out = self.three_dof(stop + 300, three_dof_for=at - 1, three_dof_hold=1, **options)
+                self.assertEqual(self.stop_refresh(out, reason), stop)
+                if text:
+                    self.assertIn(text, out.log)
+                self.assertEqual(self.rearm_events(out), [("RearmStart", at, self.rearm_events(out)[0][2])])
 
     def test_3dof_then_6dof_before_arming(self):
         # 6DOF before the stop is armed: the 10 s of steady tracking start again there, with the position, and from
@@ -546,6 +663,11 @@ class Motion(ClientTest):
         self.assertEqual(self.exit_reason(out), "SessionStopped")
         self.assertNotIn("LAB tracking changed", out.log)
         self.assertNotIn("LAB 3DOF drift", out.log)
+        self.assertEqual([e for e in out.events if e[0] in ("RearmStart", "RearmEnd")], [])
+        # A slide of 7.5 cm without a turn in steady 6DOF is still a moved headset, as on 20 Dec at 17:27.
+        out = self.client(motion_order(), prepare, refreshes=at + 600, settle_at=at)
+        self.assertLessEqual(self.stop_refresh(out, "HeadsetMoved"), at + 180 + self.LASTING)
+        self.assertNotIn("armed again", out.log)
         # Flags that change every refresh: at most one line a second, with the number of changes.
         out = self.client(motion_order(), prepare, refreshes=at + 600, flap_at=at, flap_for=300)
         self.assertEqual(self.exit_reason(out), "SessionStopped")
