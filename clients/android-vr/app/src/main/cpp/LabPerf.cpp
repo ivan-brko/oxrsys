@@ -65,8 +65,13 @@ bool TakeWord(const std::string& word, PerfOptions* options)
         options->fence = options->cache = true;
         return true;
     }
-    bool* flag = word == "watch"    ? &options->watch
-                 : word == "fence"  ? &options->fence
+    if (word == "watch" || word == "nowatch")
+    {
+        options->watch = word == "watch"; // the later word counts
+        options->nowatch = !options->watch;
+        return true;
+    }
+    bool* flag = word == "fence"  ? &options->fence
                  : word == "cache"  ? &options->cache
                  : word == "thread" ? &options->thread
                  : word == "surface" ? &options->surface
@@ -104,6 +109,7 @@ std::string PerfOptions::Describe() const
     if (cpuLevel >= 0) add(std::string("cpu=") + PerfLevelName(cpuLevel));
     if (gpuLevel >= 0) add(std::string("gpu=") + PerfLevelName(gpuLevel));
     if (watch) add("watch");
+    if (nowatch) add("nowatch");
     if (fence) add("fence");
     if (cache) add("cache");
     if (thread) add("thread");

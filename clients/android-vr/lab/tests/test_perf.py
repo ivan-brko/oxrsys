@@ -36,10 +36,13 @@ class Perf(ClientTest):
         self.assertNotIn("FAKE ERROR", out.log)
         return g
 
-    def assertAsBefore(self, out):
-        """What the client did before these options: glFinish before each picture goes back, an image per picture."""
+    def assertAsBefore(self, out, watching=True):
+        """What the client did before these options: glFinish before each picture goes back, an image per picture.
+        Every lab run enables XR_EXT_performance_settings for its notices (LabClocks.h), and sets no level with it;
+        watching=False: not enabled (nowatch, or no lab run)."""
         g = self.assertSafe(out)
-        self.assertIn("FAKE performance settings not enabled, thread settings not enabled", out.log)
+        self.assertIn(f"FAKE performance settings {'enabled' if watching else 'not enabled'}, thread settings not enabled",
+                      out.log)
         self.assertNotIn("FAKE performance level", out.log)
         self.assertNotIn("FAKE thread type", out.log)
         self.assertEqual(g["fences_made"], 0)
@@ -54,7 +57,19 @@ class Perf(ClientTest):
     def test_without_an_order_the_file_is_not_read(self):
         out = self.run_with("p1 p2 p3", order=False)
         self.assertNotIn("LAB", out.log)
-        self.assertAsBefore(out)
+        self.assertAsBefore(out, watching=False)
+
+    def test_nowatch_enables_the_extensions_as_before(self):
+        out = self.run_with("nowatch", perf_notice_at=100)
+        self.assertIn("LAB perf options: nowatch", out.log)
+        self.assertNotIn("LAB perf: runtime", out.log)
+        self.assertNotIn("LAB perf notice", out.log)
+        self.assertAsBefore(out, watching=False)
+        self.assertRegex(out.log, r"LAB clocks v1 steady_ms=\d+ ext=off cpu_level=unset gpu_level=unset notices=0 ")
+        # A level still enables it.
+        out = self.run_with("nowatch gpu=low", refreshes=300)
+        self.assertIn("FAKE performance settings enabled", out.log)
+        self.assertEqual(re.findall(r"^FAKE performance level (cpu|gpu) (\d+)$", out.log, re.M), [("gpu", "25")])
 
     def test_an_unknown_word_refuses_the_whole_file(self):
         out = self.run_with("p2 p1 turbo")
@@ -88,8 +103,43 @@ class Perf(ClientTest):
         self.assertIn("LAB perf notice: gpu thermal normal -> warning", out.log)
         self.assertIn("LAB perf notice: cpu rendering warning -> impaired", out.log)
         self.assertNotIn("FAKE performance level", out.log)
+        # Without a word too: every lab run watches.
         out = self.run_with(None, perf_notice_at=100)
+        self.assertIn("LAB perf: runtime has XR_EXT_performance_settings", out.log)
+        self.assertIn("LAB perf notice: gpu thermal normal -> warning", out.log)
+        self.assertIn("LAB perf notice: cpu rendering warning -> impaired", out.log)
+        self.assertNotIn("FAKE performance level", out.log)
+        out = self.run_with(None, perf_notice_at=100, order=False)
         self.assertNotIn("LAB perf notice", out.log)
+
+    def test_clock_lines(self):
+        """LabClocks.h: a line a second of real time, from the start of the lab run to its end, with the levels asked
+        for, the notices, and the clocks (none readable on this Mac: "-")."""
+        out = self.run_with("cpu=boost gpu=save", refreshes=450, real_time=1, perf_notice_at=100)
+        self.assertRegex(out.log, r"LAB clocks sources: none unreadable: /sys/class/kgsl/kgsl-3d0/gpuclk:ENOENT ")
+        lines = re.findall(r"^.*LAB clocks v1 (.*)$", out.log, re.M)
+        self.assertGreaterEqual(len(lines), 5)  # 5 s, and the line at the end
+        fields = [dict(word.split("=", 1) for word in line.split()) for line in lines]
+        for f in fields:
+            self.assertEqual(list(f)[:9], ["steady_ms", "ext", "cpu_level", "gpu_level", "notices", "cpu_notice",
+                                           "gpu_notice", "gpu_hz", "gpu_busy_pct"])
+            self.assertEqual((f["ext"], f["gpu_hz"], f["gpu_busy_pct"]), ("on", "-", "-"))
+        times = [int(f["steady_ms"]) for f in fields]
+        for before, after in zip(times[:-2], times[1:-1]):
+            self.assertTrue(900 <= after - before <= 1300, times)
+        self.assertLessEqual(times[-1] - times[-2], 1300)
+        last = fields[-1]
+        self.assertEqual((last["cpu_level"], last["gpu_level"], last["notices"], last["cpu_notice"], last["gpu_notice"]),
+                         ("boost", "save", "2", "-/i/-", "-/-/w"))
+        self.assertEqual((fields[0]["notices"], fields[0]["cpu_notice"]), ("0", "-/-/-"))
+        # The last line comes when the run ends: after it is asked to end, before the process goes.
+        self.assertLess(out.log.index("LAB run ends: reason"), out.log.rindex("LAB clocks v1 "))
+        self.assertLess(out.log.rindex("LAB clocks v1 "), out.log.index("LAB run ended"))
+        self.assertGreater(out.log.rindex("LAB clocks v1 "), out.log.rindex("LAB perf notice"))
+
+    def test_a_level_that_fails_is_shown(self):
+        out = self.run_with("gpu=high", perf_ext=0, refreshes=300)
+        self.assertRegex(out.log, r"LAB clocks v1 steady_ms=\d+ ext=off cpu_level=unset gpu_level=failed:-9 ")
 
     def test_fence_instead_of_glfinish(self):
         out = self.run_with("fence", refreshes=1200, drop_at=600)

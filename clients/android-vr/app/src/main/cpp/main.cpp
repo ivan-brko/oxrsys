@@ -6,6 +6,7 @@
 
 #include "XrApp.h"
 #if OXRSYS_LAB
+#include "LabClocks.h"
 #include "LabRun.h"
 #include <chrono>
 #include <unistd.h>
@@ -74,6 +75,7 @@ static void app_handle_cmd(struct android_app* app, int32_t cmd)
 {
     appState.xrApp.StopForLab();
     lab::TheRun().Finish();
+    lab::Clocks().Stop(); // its last line, after "LAB run ends"
 
     // The activity has to be finished first: Android may start it again if its process just disappears.
     ANativeActivity_finish(app->activity);
@@ -142,6 +144,13 @@ void android_main(struct android_app* app)
         }
         return;
     }
+
+#if OXRSYS_LAB
+    if (lab::TheRun().IsActive())
+    {
+        lab::Clocks().Start(); // LabClocks.h: levels, notices and clocks, once a second
+    }
+#endif
 
     // Set up app command handler AFTER OpenXR init (matching Meta SDK pattern)
     app->userData = &appState;

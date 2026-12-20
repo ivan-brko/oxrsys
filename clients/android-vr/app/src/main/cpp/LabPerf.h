@@ -7,7 +7,10 @@
 // One line of words, separated by spaces or commas:
 //   cpu=save|low|high|boost  XR_EXT_performance_settings: level of the CPU (power savings, sustained low/high, boost)
 //   gpu=save|low|high|boost  the same for the GPU
-//   watch                    XR_EXT_performance_settings only to log the runtime's notifications, no level
+//   watch                    XR_EXT_performance_settings only to log the runtime's notifications, no level. Now the
+//                            default of every lab run (LabClocks.h); the word stays accepted
+//   nowatch                  no XR_EXT_performance_settings unless cpu= or gpu= asks for a level: the extensions as
+//                            before the clock log (lab/quest-night-sp2 and older), to compare with
 //   fence                    the previous picture goes back to the decoder with a GPU fence, without glFinish
 //   cache                    one EGLImage per decoder buffer, kept, instead of one per picture
 //   thread                   XR_KHR_android_thread_settings: the frame loop's thread is the renderer's main thread
@@ -48,8 +51,10 @@ struct PerfOptions
     bool samplePhase = false;
     bool allow3dof = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
+    bool nowatch = false;
 
-    bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }
+    // XR_EXT_performance_settings is enabled: for the notifications unless nowatch, and always for a level.
+    bool UsesPerfSettings() const { return watch || !nowatch || cpuLevel >= 0 || gpuLevel >= 0; }
     // "cpu=high gpu=high fence cache", or "none".
     std::string Describe() const;
 };

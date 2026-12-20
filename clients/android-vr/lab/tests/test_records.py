@@ -527,7 +527,10 @@ class Records(ClientTest):
         with_it = self.client(order_text(), refreshes=600)
         enabled = [re.search("Enabled OpenXR extensions: (.*)", out.log).group(1).replace(",", " ").split() for out in
                    (without, with_it)]
-        self.assertEqual(enabled[0] + ["XR_KHR_convert_timespec_time"], enabled[1])
+        # (in the order of the client's list: XR_EXT_performance_settings, enabled in every lab run, comes after it)
+        self.assertEqual(enabled[1].count("XR_KHR_convert_timespec_time"), 1)
+        self.assertNotIn("XR_KHR_convert_timespec_time", enabled[0])
+        self.assertEqual(enabled[0], [name for name in enabled[1] if name != "XR_KHR_convert_timespec_time"])
         self.assertEqual(without.packets[:590], with_it.packets[:590])
         self.assertEqual(without.ends[:590], with_it.ends[:590])
 

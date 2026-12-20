@@ -1239,11 +1239,11 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
     }
-    // Lab options P1 and P3 (LabPerf.h): their extensions only when asked for, so that a run without options enables
-    // exactly what it did before.
-    const bool labPerfSettings = lab::Perf().UsesPerfSettings() &&
-                                 hasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
-    if (lab::Perf().UsesPerfSettings())
+    // XR_EXT_performance_settings in every lab run, for its notifications (LabClocks.h), unless lab-perf.txt says
+    // nowatch; then only for a level (P1). The thread settings of P3 only when asked for. Without an order, nothing.
+    const bool labUsesPerfSettings = lab::TheRun().IsActive() && lab::Perf().UsesPerfSettings();
+    const bool labPerfSettings = labUsesPerfSettings && hasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (labUsesPerfSettings)
     {
         LOGI("LAB perf: runtime %s XR_EXT_performance_settings", labPerfSettings ? "has" : "does not have");
     }
@@ -1318,6 +1318,7 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
     }
+    lab::Clocks().SetExtension(labPerfSettings);
     if (labThreadSettings &&
         XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetAndroidApplicationThreadKHR",
                                         reinterpret_cast<PFN_xrVoidFunction*>(&xrSetAndroidApplicationThreadKHR_))))
@@ -4957,7 +4958,8 @@ void XrApp::RunFrame()
         }
         case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT:
         {
-            // Only with the extension enabled (lab options). Warnings and impairments of CPU or GPU, also thermal.
+            // Only with the extension enabled (every lab run unless nowatch). Warnings and impairments of CPU or GPU,
+            // also thermal.
             const auto* perf = reinterpret_cast<const XrEventDataPerfSettingsEXT*>(&event);
             static const char* const kSubDomains[] = {"?", "compositing", "rendering", "thermal"};
             const auto level = [](XrPerfSettingsNotificationLevelEXT value) {
@@ -4967,6 +4969,10 @@ void XrApp::RunFrame()
                                                                             : "?";
             };
             const int subDomain = static_cast<int>(perf->subDomain);
+            lab::Clocks().Notice(perf->domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT   ? 0
+                                 : perf->domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT ? 1
+                                                                                   : -1,
+                                 subDomain, static_cast<int>(perf->toLevel));
             LOGI("LAB perf notice: %s %s %s -> %s",
                  perf->domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? "cpu"
                  : perf->domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT ? "gpu" : "?",
@@ -7732,14 +7738,17 @@ void XrApp::LabApplyPerfSettings()
         {
             return;
         }
+        const int clockDomain = domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? 0 : 1;
         if (xrPerfSettingsSetPerformanceLevelEXT_ == nullptr)
         {
             LOGE("LAB perf level %s=%s not set: no XR_EXT_performance_settings", name, lab::PerfLevelName(level));
+            lab::Clocks().SetLevel(clockDomain, level, XR_ERROR_EXTENSION_NOT_PRESENT);
             return;
         }
         const XrResult result =
             xrPerfSettingsSetPerformanceLevelEXT_(session_, domain, static_cast<XrPerfSettingsLevelEXT>(level));
         LOGI("LAB perf level %s=%s: result %d", name, lab::PerfLevelName(level), static_cast<int>(result));
+        lab::Clocks().SetLevel(clockDomain, level, static_cast<int>(result));
     };
     setLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT, "cpu", perf.cpuLevel);
     setLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT, "gpu", perf.gpuLevel);
