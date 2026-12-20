@@ -737,6 +737,26 @@ TEST_CASE("Config parser reads phase_margin_extra_us, 0 by default, and clamps i
     }
 }
 
+TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[config][pacing]")
+{
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_ms = 2.0\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncTargetFixed);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_fixed = true\n");
+        CHECK(ParseConfigToml(input).phaseSyncTargetFixed);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_fixed = false\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncTargetFixed);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_target_fixed = later\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncTargetFixed);
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {

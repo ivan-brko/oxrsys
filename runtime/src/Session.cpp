@@ -564,9 +564,10 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                          stats.targetMs, stats.movedMs, stats.offsetMs, stats.reports, stats.used,
                          stats.unmatched, stats.periodMismatches, stats.invalid,
                          stats.repeatedRefreshes, stats.refreshes, stats.lateReports, stats.skippedWakes,
-                         fmt::format("{}{}{}{}", stats.targetExtraMs > 0.0
-                                                     ? fmt::format(" target_extra={:.2f}ms", stats.targetExtraMs)
-                                                     : std::string(),
+                         fmt::format("{}{}{}{}{}", stats.targetExtraMs > 0.0
+                                                       ? fmt::format(" target_extra={:.2f}ms", stats.targetExtraMs)
+                                                       : std::string(),
+                                     stats.targetFixed ? " target_fixed=1" : "",
                                      stats.holding ? (stats.holdKind == oxrsys::phase_lock::HoldKind::Start
                                                                     ? " hold=start" : " hold=lead") : "",
                                      stats.leadKnown ? fmt::format(" wake_lead={:.2f}ms explained={:+.3f}ms",

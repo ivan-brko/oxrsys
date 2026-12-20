@@ -72,6 +72,12 @@ Controller::Controller(Settings settings) : settings_(settings)
     settings_.maxStepNs = std::max<int64_t>(settings_.maxStepNs, 0);
     settings_.minTargetNs = std::min(settings_.minTargetNs, settings_.maxTargetNs);
     targetNs_ = std::clamp(settings_.targetNs, settings_.minTargetNs, settings_.maxTargetNs);
+    if (settings_.targetFixed)
+    {
+        // No room to adapt: a raise (also the two-step one and its trial) needs targetNs_ < max, a lower ends at min,
+        // and a repeats give-up resets the target to this same value.
+        settings_.minTargetNs = settings_.maxTargetNs = targetNs_;
+    }
     settings_.targetExtraNs = std::clamp<int64_t>(settings_.targetExtraNs, 0, Settings::maxTargetExtraNs);
     phases_.reserve(settings_.window);
     leads_.reserve(settings_.window);
@@ -1059,6 +1065,7 @@ Stats Controller::TakeStats()
     out.state = state_;
     out.targetMs = Ms(targetNs_);
     out.targetExtraMs = Ms(settings_.targetExtraNs);
+    out.targetFixed = settings_.targetFixed;
     out.offsetMs = Ms(offsetNs_);
     out.lastGiveUp = lastGiveUp_;
     out.retryAtNs = gaveUpUntilNs_;

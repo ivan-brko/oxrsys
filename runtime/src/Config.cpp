@@ -571,6 +571,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseSyncTargetMs = std::clamp(val, 0.5f, 5.0f);
             }
         }
+        else if (key == "phase_sync_target_fixed")
+        {
+            values.phaseSyncTargetFixed = ParseBool(value);
+        }
         else if (key == "phase_margin_extra_us")
         {
             int val;

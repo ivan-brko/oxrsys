@@ -90,6 +90,7 @@ struct Result
     std::vector<State> states;
     std::vector<int64_t> offsets;         // the controller's offset after each frame
     std::vector<bool> adaptationIdle;     // the controller's AdaptationIdle() after each frame
+    std::vector<int64_t> targets;         // the controller's TargetNs() after each frame
     std::vector<int64_t> wakeShift;       // the headset's wake-up shift at each frame (ramp and change)
     Controller* controller = nullptr;
 };
@@ -281,6 +282,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         r.states.push_back(controller.CurrentState());
         r.offsets.push_back(controller.OffsetNs());
         r.adaptationIdle.push_back(controller.AdaptationIdle());
+        r.targets.push_back(controller.TargetNs());
         r.wakeShift.push_back(wakeShift(frameStart));
 
         if (nextPipelineStep >= 0 && frameStart >= nextPipelineStep)
@@ -2331,4 +2333,158 @@ TEST_CASE("Phase lock margin extra: Mac hiccups shorter than the extra cost no r
         previousWait = wait;
     }
     CHECK(previousShare < 0.005);
+}
+
+// phase_sync_target_fixed (lab/margin-target): the target stays where it starts for the whole stream, so that an A/B of
+// phase_margin_extra_us shifts the aim by the extra and nothing else. Off by default: the traces above are unchanged.
+namespace
+{
+
+bool TargetNeverMoved(const Result& r, int64_t targetNs)
+{
+    return std::all_of(r.targets.begin(), r.targets.end(), [targetNs](int64_t t) { return t == targetNs; });
+}
+
+bool TargetMoved(const Result& r, int64_t targetNs, bool up)
+{
+    return std::any_of(r.targets.begin(), r.targets.end(),
+                       [targetNs, up](int64_t t) { return up ? t > targetNs : t < targetNs; });
+}
+
+} // namespace
+
+// Scenarios in which the adaptive target goes up (a decoder tail at 90 Hz; a picture usable 3 ms after its stamp at
+// 120 Hz, with the two-step raise) and down (a quiet decoder from 2.5 ms): fixed, it stays where it started, every frame.
+// A fixed 1.5 ms against a picture usable 3 ms after its stamp misses most refreshes: the repeats give-up still ends it.
+TEST_CASE("Phase lock target fixed: no raise and no lower", "[phase-lock][margin-extra]")
+{
+    struct Case
+    {
+        Scenario s;
+        int64_t targetNs;
+        bool up;         // the adaptive target goes up (else down)
+        bool tooShort;   // the fixed target is far too short: the lock costs more than no lock and gives up (repeats)
+    };
+    std::vector<Case> cases;
+    {
+        Case c{.targetNs = 1'500'000, .up = true, .tooShort = false};
+        c.s.jitterMs = 0.6;
+        c.s.tailShare = 0.15;
+        c.s.tailMeanMs = 1.5;
+        c.s.seconds = 90.0;
+        cases.push_back(c);
+    }
+    {
+        Case c{.targetNs = 1'500'000, .up = true, .tooShort = true};
+        c.s.macPeriod = kPeriod120;
+        c.s.questPeriod = kPeriod120;
+        c.s.jitterMs = 0.6;
+        c.s.usableAfterOutputNs = 3'000'000;
+        c.s.seconds = 90.0;
+        c.s.seed = 3;
+        cases.push_back(c);
+    }
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        Case c{.targetNs = 2'500'000, .up = false, .tooShort = false};
+        c.s.macPeriod = periodNs;
+        c.s.questPeriod = periodNs;
+        c.s.jitterMs = 0.2;
+        c.s.seconds = 60.0;
+        cases.push_back(c);
+    }
+    for (size_t i = 0; i < cases.size(); ++i)
+    {
+        const Case& c = cases[i];
+        Controller adaptive(Settings{.targetNs = c.targetNs});
+        const Result a = Simulate(c.s, adaptive);
+        Controller fixed(Settings{.targetNs = c.targetNs, .targetFixed = true});
+        const Result f = Simulate(c.s, fixed);
+        INFO("case " << i << ": adaptive ends at " << adaptive.TargetNs() << ", fixed at " << fixed.TargetNs());
+        REQUIRE(TargetMoved(a, c.targetNs, c.up)); // the scenario does provoke it
+        CHECK(TargetNeverMoved(f, c.targetNs));
+        CHECK(!TargetMoved(f, c.targetNs, !c.up));
+        CHECK(fixed.TargetNs() == c.targetNs);
+        const auto stats = fixed.TakeStats();
+        if (c.tooShort)
+        {
+            CHECK(fixed.GiveUps() >= 1); // the safety: through the give-up and its retries the target stays
+            CHECK(stats.lastGiveUp == GiveUpReason::Repeats);
+        }
+        else
+        {
+            CHECK(fixed.GiveUps() == 0);
+        }
+        CHECK(stats.targetFixed);
+        CHECK(stats.targetMs == static_cast<double>(c.targetNs) / 1e6);
+        CHECK(!adaptive.TakeStats().targetFixed);
+    }
+}
+
+// Fixed, the aim is the configured target plus the extra, exactly, all stream long, also where the adaptive target
+// would have been raised; the pictures are decoded at that aim.
+TEST_CASE("Phase lock target fixed: the aim is the target plus the extra", "[phase-lock][margin-extra]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        Scenario s;
+        s.macPeriod = periodNs;
+        s.questPeriod = periodNs;
+        s.jitterMs = 0.3;
+        s.tailShare = 0.08;
+        s.tailMeanMs = 1.5;
+        s.seconds = 90.0;
+        for (int64_t targetNs : {1'000'000LL, 1'500'000LL, 2'000'000LL})
+        {
+            for (int64_t extraNs : {0LL, 500'000LL, 1'000'000LL})
+            {
+                Controller controller(Settings{.targetNs = targetNs, .targetExtraNs = extraNs, .targetFixed = true});
+                CHECK(controller.AimNs() == targetNs + extraNs);
+                const Result r = Simulate(s, controller, 30.0);
+                const double median = Median(After(r, 30'000'000'000, r.decodedBeforeWake));
+                INFO("period " << periodNs << " target " << targetNs << " extra " << extraNs << ": median "
+                               << median);
+                CHECK(TargetNeverMoved(r, targetNs));
+                CHECK(controller.AimNs() == targetNs + extraNs);
+                CHECK(controller.GiveUps() == 0);
+                CHECK(std::abs(median - static_cast<double>(targetNs + extraNs)) < 200'000.0);
+                const auto stats = controller.TakeStats();
+                CHECK(stats.targetMs == static_cast<double>(targetNs) / 1e6);
+                CHECK(stats.targetExtraMs == static_cast<double>(extraNs) / 1e6);
+            }
+        }
+    }
+}
+
+// Fixed is the lock with its limits pinned to the target, frame by frame: the repeats give-up stays as at the highest
+// target (it still gives up where the lock costs more than no lock, here a picture usable 7 ms after its stamp).
+TEST_CASE("Phase lock target fixed: the lock with min and max at the target, give-up included",
+          "[phase-lock][margin-extra]")
+{
+    std::vector<Scenario> scenarios = MarginScenarios();
+    {
+        Scenario s;
+        s.jitterMs = 0.6;
+        s.usableAfterOutputNs = 7'000'000;
+        s.seconds = 200.0;
+        scenarios.push_back(s);
+    }
+    for (size_t i = 0; i < scenarios.size(); ++i)
+    {
+        Controller fixed(Settings{.targetExtraNs = 750'000, .targetFixed = true});
+        Controller pinned(Settings{.minTargetNs = Settings{}.targetNs, .maxTargetNs = Settings{}.targetNs,
+                                   .targetExtraNs = 750'000});
+        const Result a = Simulate(scenarios[i], fixed);
+        const Result b = Simulate(scenarios[i], pinned);
+        INFO("scenario " << i);
+        CHECK(a.steps == b.steps);
+        CHECK(a.offsets == b.offsets);
+        CHECK(a.states == b.states);
+        CHECK(fixed.GiveUps() == pinned.GiveUps());
+        if (i == scenarios.size() - 1)
+        {
+            CHECK(fixed.GiveUps() >= 1);
+            CHECK(fixed.TakeStats().lastGiveUp == GiveUpReason::Repeats);
+        }
+    }
 }

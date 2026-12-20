@@ -580,6 +580,8 @@ StreamingServer::StreamingServer()
     phaseSettings.maxTargetNs = std::max<int64_t>(phaseSettings.maxTargetNs, phaseSettings.targetNs);
     // phase_margin_extra_us: aim that much above the adapted target (pictures decoded earlier, latency + as much).
     phaseSettings.targetExtraNs = static_cast<int64_t>(Config::Get().GetValues().phaseMarginExtraUs) * 1000;
+    // phase_sync_target_fixed: the target stays at phase_sync_target_ms (no adaptation).
+    phaseSettings.targetFixed = Config::Get().GetValues().phaseSyncTargetFixed;
     phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
 }
 

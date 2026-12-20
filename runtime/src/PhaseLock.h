@@ -90,6 +90,10 @@ struct Settings
     // on the base target as before. 0: the lock of before, frame by frame. Clamped to [0, maxTargetExtraNs].
     int64_t targetExtraNs = 0;
     static constexpr int64_t maxTargetExtraNs = 5'000'000;
+    // Lab (phase_sync_target_fixed): the target stays where it starts (targetNs, within min and max) for the whole
+    // stream: min and max are both set to it, so there is no raise, no lower and no raise on trial. The repeats give-up
+    // stays, as at the highest target: a lock that costs more than no lock still gives up. false: the adaptive target.
+    bool targetFixed = false;
 
     int64_t targetStepNs = 250'000;
     double gain = 0.1;               // share of the estimated error corrected in one frame
@@ -243,6 +247,7 @@ struct Stats
     double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
     double targetMs = 0.0;         // the adapted target (without the extra)
     double targetExtraMs = 0.0;    // Settings::targetExtraNs: the lock aims at targetMs + this
+    bool targetFixed = false;      // Settings::targetFixed: targetMs does not adapt
     double usableMs = 0.0;         // what a picture needs after its stamp, as the target's adaptation estimates it
     double lockedCostMs = 0.0;     // the repeats give-up's two sides (see AdaptTarget): wait + repeats x period
     double freeCostMs = 0.0;
