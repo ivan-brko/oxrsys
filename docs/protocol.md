@@ -306,6 +306,9 @@ reserved: over Wi-Fi the runtime neither sends sound nor advertises it.
 - The client connects while the application can be heard: the OpenXR session is `VISIBLE` or
   `FOCUSED`. It needs `adb reverse tcp:9947 tcp:9947`; without it only the sound is missing. It sends
   nothing on this connection and closes it to end the sound. A newer connection replaces an older one.
+- The client opens its output at the first sound and must close the connection within 0.8 s when the
+  output does not open or does not run. It tries again after 1, 2, 4 and then every 5 s. The runtime
+  takes a connection that has accepted a second of sound as one that plays.
 - Every record is a `TcpRecordHeader` of type `Audio`, a `TcpAudioHeader`, and interleaved samples.
   The only format is 48 kHz stereo `Float32`, 1 to 8192 frames per record (about 3.1 Mbit/s). The
   runtime converts other sample rates and mono.
@@ -315,10 +318,14 @@ reserved: over Wi-Fi the runtime neither sends sound nor advertises it.
 
 When the link does not keep up the runtime drops sound: whole blocks when nothing can be sent, blocks
 older than 100 ms, and the connection when nothing has gone through for a second. Audio has its own
-socket and threads on both sides, so it never delays video, tracking or control.
+socket and threads on both sides, so no thread of the video, tracking or control waits for it. It does
+share the USB link with them (about 3 Mbit/s of it). What that costs the video is not measured yet.
 
-The client holds back about 10 ms at the emptiest point of its buffer, raises that to at most 30 ms
-after a block came late, and plays up to 0.5 % faster or slower to follow the Mac's audio clock. Its log
+The client holds back about 10 ms at the emptiest point of its buffer. After a block came late it raises
+that, to at most 30 ms, and lowers it again by 1 ms for every 30 s in which nothing needed it. Pauses of
+the link that 30 ms do not cover make a gap and do not raise it. The client plays up to 0.5 % faster or
+slower to follow the Mac's audio clock. The sound comes up over half a second when a connection starts
+and after a stop of more than a second. The client uses AAudio's shared mode. Its log
 line `Headset audio: low_ms=...` (every 10 s) has the buffer level, clock drift, underruns, and how much
 later the sound is heard than the picture of the same moment is seen.
 
@@ -336,8 +343,8 @@ uint32_t oxrsysAudioSubmit(const float* samples, uint32_t frames, uint32_t chann
 `samples` are interleaved `Float32` with 1 or 2 channels at 16000 to 192000 Hz. Both functions return
 the same flags: `1` audio is enabled and streaming runs, `2` a headset listens, `4` the application
 should silence its own output (`streaming.headset_audio_mute_mac`, default `true`, while a headset
-listens). `oxrsysAudioSubmit` neither locks nor waits and is meant for the audio callback, one call at
-a time. The OpenXR loader opens the runtime without global symbols, so an application finds the loaded
+plays: from a second of sound after it connected until the connection ends). `oxrsysAudioSubmit`
+neither locks nor waits and is meant for the audio callback, one call at a time. The OpenXR loader opens the runtime without global symbols, so an application finds the loaded
 library first (its file name is `liboxrsys-runtime.dylib`) and looks the functions up in it. Unity does
 this from `OnAudioFilterRead` on the active `AudioListener`.
 

@@ -196,8 +196,9 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   alpha blending is a separate restart-bound opt-in; ordinary dark pixels are never transparent by
   default.
 - Headset audio (`headset_audio`, off by default) runs over USB ADB only; do not advertise the server
-  audio feature over UDP. Sound is dropped rather than queued: audio must never delay video, tracking,
-  or control, and `oxrsysAudioSubmit` must stay free of locks, allocation, and waiting.
+  audio feature over UDP. Sound is dropped rather than queued: no video, tracking, or control thread
+  may wait for audio (it does share the USB link with them), and `oxrsysAudioSubmit` must stay free of
+  locks, allocation, and waiting.
 - `xrLocateSpacesKHR` remains accepted as the alias of OpenXR 1.1 `xrLocateSpaces`.
 - Reference spaces currently enumerate `VIEW`, `LOCAL`, `LOCAL_FLOOR`, and `STAGE`.
 
