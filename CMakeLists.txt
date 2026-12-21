@@ -248,6 +248,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPhaseLock.cpp
     tests/TestAudioFraming.cpp
     tests/TestKeepWarm.cpp
+    tests/TestQuestAudioBuffer.cpp
     tests/TestSamplePhase.cpp
     tests/TestRefreshRate.cpp
     tests/TestPeerToPeerFraming.cpp
@@ -270,6 +271,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestQuestFrameReassembler.cpp
     tests/TestQuestStreamLink.cpp
     tests/TestSamplePhaseJitter.cpp
+    clients/android-vr/app/src/main/cpp/QuestAudioBuffer.cpp
     clients/android-vr/app/src/main/cpp/QuestFrameReassembler.cpp
     clients/android-vr/app/src/main/cpp/QuestPassthroughAlphaPolicy.cpp
     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
