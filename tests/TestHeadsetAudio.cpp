@@ -235,7 +235,6 @@ TEST_CASE("The headset gets the application's blocks with their times", "[audio]
 
     Headset headset(fixture.address);
     REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
-    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens | kMuteMac));
 
     std::map<int64_t, float> submitted;
     std::vector<float> block(2 * 512);
@@ -265,11 +264,42 @@ TEST_CASE("The headset gets the application's blocks with their times", "[audio]
     CHECK(fixture.server.GetTotals().sentFrames >= 50 * 512);
 }
 
+TEST_CASE("The Mac falls silent when the headset has taken a second of sound, not before", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens));
+
+    uint64_t longestWithout = 0;
+    REQUIRE(fixture.SubmitUntil([&] {
+        REQUIRE(headset.Receive());
+        const uint32_t state = fixture.queue->State();
+        const uint64_t sent = fixture.server.GetTotals().sentFrames;
+        longestWithout = std::max(longestWithout, sent);
+        CHECK((sent >= 48000 || (state & kMuteMac) == 0)); // the state is the older one of the two
+        return (state & kMuteMac) != 0;
+    }));
+    CHECK(longestWithout >= 48000);
+    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens | kMuteMac));
+
+    // The next connection has to show it again.
+    headset.Close();
+    REQUIRE(Eventually([&] { return fixture.queue->State() == kEnabled; }));
+    Headset next(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens));
+}
+
 TEST_CASE("Muting the Mac is an option", "[audio]")
 {
     Fixture fixture(false);
     Headset headset(fixture.address);
     REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    REQUIRE(fixture.SubmitUntil([&] {
+        REQUIRE(headset.Receive());
+        return fixture.server.GetTotals().sentFrames > 60000;
+    }));
     CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens));
 }
 

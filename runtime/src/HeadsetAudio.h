@@ -28,7 +28,9 @@ enum StateFlags : uint32_t
 {
     kEnabled = 1u << 0,        // headset_audio is on and streaming runs
     kHeadsetListens = 1u << 1, // blocks handed over now go to a headset
-    kMuteMac = 1u << 2,        // the application should silence its own output, because the headset plays it
+    kMuteMac = 1u << 2,        // the application should silence its own output, because the headset plays it: the
+                               // connection has taken a second of sound, and without an output that runs the
+                               // headset ends it sooner
 };
 
 // From the application's audio thread to the sending thread. Submit neither locks, allocates nor waits.
@@ -53,8 +55,9 @@ public:
     CaptureQueue(const CaptureQueue&) = delete;
     CaptureQueue& operator=(const CaptureQueue&) = delete;
 
-    // Application's audio thread. Interleaved samples with 1 or 2 channels. Returns the state; without kMuteMac when
-    // these samples do not reach the headset.
+    // Application's audio thread. Interleaved samples with 1 or 2 channels. Returns the state. Without kMuteMac for a
+    // format that cannot be sent, which the headset never plays. With it for a block that found no room: such a gap is
+    // short, and the Mac's speakers would only add to it.
     uint32_t Submit(const float* samples, uint32_t frames, uint32_t channels, uint32_t sampleRateHz,
                     int64_t captureNs);
     uint32_t State() const { return state_.load(std::memory_order_acquire); }
@@ -109,7 +112,7 @@ public:
 
 private:
     void Loop(bool muteMac);
-    void Serve(runtime_socket::SocketHandle client);
+    void Serve(runtime_socket::SocketHandle client, bool muteMac);
     bool ClientIsThere(runtime_socket::SocketHandle client) const;
     bool SendBlock(runtime_socket::SocketHandle client, const CaptureQueue::Block& block);
     bool SendRecord(runtime_socket::SocketHandle client, size_t size, uint32_t frames);

@@ -25,6 +25,9 @@ constexpr int kSendBufferBytes = 32 * 1024;
 constexpr int64_t kStaleBlockNs = 100'000'000;
 constexpr int kRecordTimeoutMs = 200;             // for the rest of a record that has been begun
 constexpr int64_t kBlockedClientNs = 1'000'000'000; // then the connection ends, and with it all that waits in the link
+// The headset opens its output at the first sound, and ends the connection within 0.8 s if it does not run. So after
+// this much sound the headset plays, and only then the Mac falls silent.
+constexpr uint64_t kFramesBeforeMute = oxr::audio::kSampleRateHz;
 
 int64_t SteadyClockNowNs()
 {
@@ -180,15 +183,15 @@ void Server::Loop(bool muteMac)
         runtime_socket::SetNonBlocking(client, true);
 
         spdlog::info("Headset audio: headset connected, the Mac's own output is {}",
-                     muteMac ? "muted meanwhile" : "left on");
+                     muteMac ? "muted when it plays" : "left on");
         const Totals before = GetTotals();
         const uint64_t droppedBefore = queue_.DroppedFrames();
         const uint64_t refusedBefore = queue_.RefusedBlocks();
         queue_.Clear();
         resamplerRateHz_ = 0;
         blockedSinceNs_ = 0;
-        queue_.SetState(kEnabled | kHeadsetListens | (muteMac ? kMuteMac : 0));
-        Serve(client);
+        queue_.SetState(kEnabled | kHeadsetListens);
+        Serve(client, muteMac);
         queue_.SetState(kEnabled);
         runtime_socket::ShutdownAndClose(client);
         const Totals after = GetTotals();
@@ -200,8 +203,9 @@ void Server::Loop(bool muteMac)
     }
 }
 
-void Server::Serve(runtime_socket::SocketHandle client)
+void Server::Serve(runtime_socket::SocketHandle client, bool muteMac)
 {
+    const uint64_t sentBefore = sentFrames_.load(std::memory_order_relaxed);
     while (!stopRequested_.load())
     {
         queue_.WaitForBlock(kBlockWait);
@@ -225,6 +229,10 @@ void Server::Serve(runtime_socket::SocketHandle client)
             if (!alive || stopRequested_.load())
             {
                 return;
+            }
+            if (muteMac && sentFrames_.load(std::memory_order_relaxed) - sentBefore >= kFramesBeforeMute)
+            {
+                queue_.SetState(kEnabled | kHeadsetListens | kMuteMac);
             }
         }
     }
