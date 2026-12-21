@@ -3,8 +3,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "QuestAudioBuffer.h"
+#include "QuestAudioRetry.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -401,6 +403,71 @@ TEST_CASE("A late block is one short gap, and the next as late one is none", "[a
     CHECK(link.latencyMaxS < 0.030 + 0.0055 + 0.004);
 }
 
+TEST_CASE("Pauses that no allowed margin covers do not raise it", "[audio][underrun]")
+{
+    // 50 ms every 2 s for ten minutes. Each makes a gap anyway; the sound in between must not be 20 ms later for it.
+    Link link;
+    link.Run(10.0);
+    REQUIRE(link.buffer->Stats().underruns == 0);
+    link.ForgetLatency();
+    float highestMarginMs = 0.0f;
+    for (int pause = 0; pause < 300; ++pause)
+    {
+        link.Run(2.0, 1.0, 0.050);
+        highestMarginMs = std::max(highestMarginMs, link.buffer->Stats().marginMs);
+    }
+    CAPTURE(link.MeanLatencyMs());
+    CHECK(link.buffer->Stats().underruns >= 250);
+    CHECK(highestMarginMs == 10.0f);
+    // The newest block at the end of a pause is itself up to a block late (21.3 ms, 10.7 on average), and the control
+    // needs longer than 2 s to take that back.
+    CHECK(link.MeanLatencyMs() < 15.5 + 10.7 + 0.5);
+}
+
+TEST_CASE("Pauses that the margin does cover raise it, and it stays", "[audio][underrun]")
+{
+    // 25 ms every 2 s for ten minutes.
+    Link link;
+    link.Run(10.0);
+    for (int pause = 0; pause < 30; ++pause)
+    {
+        link.Run(2.0, 1.0, 0.025);
+    }
+    const BufferStats early = link.buffer->Stats();
+    CHECK(early.underruns >= 1);
+    CHECK(early.underruns <= 6);
+    link.ForgetLatency();
+    for (int pause = 0; pause < 270; ++pause)
+    {
+        link.Run(2.0, 1.0, 0.025);
+    }
+    const BufferStats stats = link.buffer->Stats();
+    CAPTURE(early.underruns, stats.underruns, stats.marginMs);
+    CHECK(stats.marginMs > 15.0f);
+    CHECK(stats.marginMs <= 30.0f);
+    CHECK(stats.underruns <= early.underruns + 2);
+}
+
+TEST_CASE("One late block in ten minutes: the margin comes down again", "[audio][underrun]")
+{
+    Link link;
+    link.Run(10.0);
+    link.DelayNextBlock(0.025);
+    link.Run(20.0);
+    const float raisedMs = link.buffer->Stats().marginMs;
+    REQUIRE(raisedMs > 20.0f);
+    // Slowly: a millisecond in 30 s.
+    link.Run(60.0);
+    CHECK(link.buffer->Stats().marginMs <= raisedMs - 1.9f);
+    CHECK(link.buffer->Stats().marginMs >= raisedMs - 3.1f);
+    link.Run(510.0);
+    CHECK(link.buffer->Stats().marginMs == 10.0f);
+    CHECK(link.buffer->Stats().underruns == 1);
+    link.ForgetLatency();
+    link.Run(10.0);
+    CHECK(std::abs(link.MeanLatencyMs() - 15.5) < 1.0);
+}
+
 TEST_CASE("The gap of an underrun fades: no click", "[audio][underrun]")
 {
     Link link;
@@ -426,6 +493,67 @@ TEST_CASE("After a long stall the backlog is skipped, not played late", "[audio]
     CHECK(link.MeanLatencyMs() < 21.4 + 10.0 + 3.0 + 6.0);
     CHECK(link.gapFrames == 0);
     CHECK(link.buffer->Stats().underruns == stats.underruns);
+}
+
+TEST_CASE("Sound that was left out for a full buffer makes no click", "[audio][underrun]")
+{
+    // After a stall more comes at once than the buffer holds (341 ms), so frames are missing in the middle of the tone.
+    for (const double stallS : {0.4, 0.6, 1.0, 3.0})
+    {
+        for (const double toneHz : {440.0, 0.0})
+        {
+            Link link;
+            link.toneHz = toneHz;
+            link.Run(5.0);
+            link.ForgetLatency();
+            link.Run(1.0 + stallS + 1.0, 1.0, stallS);
+            const BufferStats stats = link.buffer->Stats();
+            CAPTURE(stallS, toneHz, stats.droppedFrames, link.largestStep);
+            CHECK(stats.droppedFrames > 0);
+            // The steepest step of the tone (0.029) and that of a fade (0.5 in 120 frames).
+            CHECK(link.largestStep < (toneHz > 0.0 ? 0.029f + 0.0045f : 0.0025f));
+            // A second later nothing old is heard: at most the 18 ms without a stall, and the up to 21.3 ms by which
+            // the newest block at its end was late.
+            link.ForgetLatency();
+            link.Run(2.0);
+            CHECK(link.latencyMaxS * 1000.0 < 18.0 + 21.4);
+        }
+    }
+}
+
+TEST_CASE("The sound comes up slowly at a connection and after a long stop, and at once after a gap", "[audio]")
+{
+    // From silence to 90 % of full volume, in ms.
+    const auto rise = [](Link& link, double seconds) {
+        link.played.clear();
+        link.keepPlayed = true;
+        link.Run(seconds);
+        link.keepPlayed = false;
+        const auto loud = std::find_if(link.played.rbegin(), link.played.rend(), [](float s) { return s < 0.225f; });
+        const auto quiet = std::find_if(loud, link.played.rend(), [](float s) { return s == 0.0f; });
+        return static_cast<double>(quiet - loud) / 48.0;
+    };
+    Link link;
+    CHECK(std::abs(rise(link, 3.0) - 450.0) < 25.0);
+    // Of the ramp, and of the 2.5 ms fade that runs at its foot.
+    CHECK(link.largestStep < 2.1f * 0.25f / 24000.0f);
+
+    link.DelayNextBlock(0.025);
+    CHECK(rise(link, 3.0) < 5.0);
+
+    link.macSilent = true;
+    link.Run(0.8);
+    link.macSilent = false;
+    CHECK(rise(link, 3.0) < 5.0);
+
+    link.macSilent = true;
+    link.Run(1.6);
+    link.macSilent = false;
+    CHECK(std::abs(rise(link, 3.0) - 450.0) < 25.0);
+
+    // A new connection, with the same buffer.
+    link.buffer->Reset();
+    CHECK(std::abs(rise(link, 3.0) - 450.0) < 25.0);
 }
 
 TEST_CASE("A backlog without an underrun is skipped within two seconds", "[audio][underrun]")
@@ -550,13 +678,17 @@ TEST_CASE("The buffer takes no more than it holds, and starts anew after Reset",
         buffer->Write(block.data(), 1024, 1);
     }
     CHECK(buffer->Stats().droppedFrames == 24 * 1024);
+    // What it holds is old, and the sound that would follow on it is missing: silence until new sound comes.
     std::vector<float> out(2 * 256);
+    float loudest = 0.0f;
     for (int read = 0; read < 1000; ++read)
     {
         buffer->Read(out.data(), 256);
+        loudest = std::max(loudest, *std::max_element(out.begin(), out.end()));
     }
-    CHECK(buffer->Stats().underruns == 1);
-    CHECK(out[0] == 0.0f);
+    CHECK(loudest == 0.0f);
+    CHECK(buffer->Stats().skippedFrames == 16 * 1024);
+    CHECK(buffer->Stats().underruns == 0);
 
     buffer->Reset();
     const BufferStats stats = buffer->Stats();
@@ -564,9 +696,26 @@ TEST_CASE("The buffer takes no more than it holds, and starts anew after Reset",
     CHECK(stats.droppedFrames == 0);
     CHECK(buffer->LastPlayedCaptureNs() == 0);
     buffer->Write(block.data(), 1024, 1);
-    buffer->Write(block.data(), 1024, 1);
-    buffer->Read(out.data(), 256);
+    for (int round = 0; round < 25; ++round) // 0.53 s: the ramp, and the first block's wait
+    {
+        buffer->Write(block.data(), 1024, 1);
+        for (int read = 0; read < 4; ++read)
+        {
+            buffer->Read(out.data(), 256);
+        }
+    }
     CHECK(out[2 * 255] == 0.25f);
+}
+
+TEST_CASE("The waits between tries are 1, 2, 4 and then always 5 s", "[audio]")
+{
+    using namespace std::chrono_literals;
+    std::chrono::milliseconds wait{0};
+    for (const std::chrono::milliseconds expected : {1000ms, 2000ms, 4000ms, 5000ms, 5000ms, 5000ms})
+    {
+        wait = oxr::quest_audio::NextRetry(wait);
+        CHECK(wait == expected);
+    }
 }
 
 TEST_CASE("Writing and reading at the same time from two threads", "[audio]")

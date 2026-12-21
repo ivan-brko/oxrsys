@@ -14,11 +14,14 @@ namespace
 {
 
 constexpr size_t kFadeFrames = 120; // 2.5 ms: short, but no click
+constexpr size_t kRampFrames = audio::kSampleRateHz / 2;
+constexpr int64_t kLongStop = FramesFromMs(1000);
+// A block up to this late is a pause of the link. Later, it was a stall, or the app was silent.
+constexpr int64_t kLongestPause = FramesFromMs(100);
+constexpr int kMostHelps = 3;
 constexpr size_t kBucketFrames = audio::kSampleRateHz / 10;
 constexpr size_t kBucketsToControl = 5; // half a second has several blocks of any size
 constexpr int64_t kStaleFrames = FramesFromMs(200);
-// An underrun up to this long is a block that came late. A longer one is a stall or a pause: no margin helps there.
-constexpr int64_t kLongestLateBlock = FramesFromMs(100);
 constexpr int64_t kSmallestRaise = FramesFromMs(2);
 
 // The level answers to the speed as an integrator of 48000 frames/s: this gain gives a time constant of 5 s, and the
@@ -49,6 +52,7 @@ void JitterBuffer::Reset()
 {
     written_.store(0);
     readUpTo_.store(0);
+    brokenAt_.store(0);
     lastBlockFrames_.store(0);
     captureNsAtZero_.store(0);
     muted_.store(false);
@@ -57,14 +61,18 @@ void JitterBuffer::Reset()
     marginFrames_ = settings_.marginFrames;
     playing_ = false;
     gain_ = 0.0f;
+    ramp_ = 0.0f;
     backlogToSkip_ = 0;
     lastFrame_ = {};
     tailFrames_ = 0;
     ranDry_ = false;
     waitedFrames_ = 0;
-    sinceArrivalFrames_ = 0;
     writtenSeen_ = 0;
+    sinceBlockFrames_ = 0;
     ForgetLevels();
+    marginHelps_ = 0;
+    quietFrames_ = 0;
+    belowReserve_ = false;
     drift_ = 0.0;
     speed_ = 0.0;
     lowMs_.store(0.0f);
@@ -113,6 +121,7 @@ void JitterBuffer::Write(const float* samples, size_t frames, int64_t captureNs)
     if (taken < frames)
     {
         droppedFrames_.fetch_add(frames - taken, std::memory_order_relaxed);
+        brokenAt_.store(written + taken, std::memory_order_relaxed); // the next frame does not follow on this one
     }
     captureNsAtZero_.store(captureNs - NsFromFrames(written), std::memory_order_relaxed);
     lastBlockFrames_.store(static_cast<int64_t>(frames), std::memory_order_relaxed);
@@ -133,8 +142,25 @@ void JitterBuffer::Read(float* out, size_t frames)
     readUpTo_.store(read_, std::memory_order_release);
 }
 
+void JitterBuffer::NoteArrivals(uint64_t written)
+{
+    if (written == writtenSeen_)
+    {
+        return;
+    }
+    if (ranDry_)
+    {
+        RaiseMargin(sinceBlockFrames_ - lastBlockFrames_.load(std::memory_order_relaxed));
+        ranDry_ = false;
+    }
+    writtenSeen_ = written;
+    sinceBlockFrames_ = 0;
+}
+
 void JitterBuffer::ReadChunk(float* out, size_t frames)
 {
+    NoteArrivals(written_.load(std::memory_order_acquire));
+    sinceBlockFrames_ += static_cast<int64_t>(frames);
     if (!playing_ && !TryStart(frames))
     {
         PlayTail(out, frames);
@@ -143,24 +169,32 @@ void JitterBuffer::ReadChunk(float* out, size_t frames)
 
     const double step = 1.0 + speed_;
     const uint64_t written = written_.load(std::memory_order_acquire);
-    const auto level = static_cast<size_t>(written - read_);
+    uint64_t broken = 0;
+    const bool breakAhead = BreakAhead(written, broken);
+    const auto level = static_cast<size_t>((breakAhead ? broken : written) - read_);
     if (resampler_.InputFramesFor(frames, step) <= level)
     {
         Play(out, frames, step);
-        ApplyGain(out, frames);
-        Control(frames);
+        ApplyGain(out, frames, breakAhead);
+        if (!breakAhead)
+        {
+            Control(frames);
+        }
+        else if (gain_ == 0.0f)
+        {
+            JumpToBreak(broken); // all before it is old: a whole ring full
+        }
         return;
     }
 
     // Underrun: what is left, and its last sample fades out.
     const size_t rest = std::min(frames, resampler_.OutputFramesFrom(level, step));
     Play(out, rest, step);
-    ApplyGain(out, rest);
+    ApplyGain(out, rest, breakAhead);
     playing_ = false;
     ranDry_ = true;
+    belowReserve_ = false;
     waitedFrames_ = 0;
-    writtenSeen_ = written;
-    sinceArrivalFrames_ = 0;
     tailFrames_ = kFadeFrames;
     underruns_.fetch_add(1, std::memory_order_relaxed);
     PlayTail(out + rest * audio::kChannels, frames - rest);
@@ -170,22 +204,12 @@ void JitterBuffer::ReadChunk(float* out, size_t frames)
 bool JitterBuffer::TryStart(size_t frames)
 {
     const uint64_t written = written_.load(std::memory_order_acquire);
-    if (written != writtenSeen_)
+    if (uint64_t broken = 0; BreakAhead(written, broken))
     {
-        writtenSeen_ = written;
-        sinceArrivalFrames_ = 0;
-        if (ranDry_ && waitedFrames_ <= kLongestLateBlock)
-        {
-            // With this much more margin the block would have been in time.
-            marginFrames_ = std::min(settings_.maxMarginFrames,
-                                     marginFrames_ + std::max(waitedFrames_, kSmallestRaise));
-            marginMs_.store(MsFromFrames(marginFrames_), std::memory_order_relaxed);
-        }
-        ranDry_ = false;
+        JumpToBreak(broken);
     }
     waitedFrames_ += static_cast<int64_t>(frames);
-    sinceArrivalFrames_ += static_cast<int64_t>(frames);
-    if (sinceArrivalFrames_ > kStaleFrames)
+    if (sinceBlockFrames_ > kStaleFrames)
     {
         read_ = written; // the end of a sound that stopped: not to be heard when the next one starts
     }
@@ -198,6 +222,10 @@ bool JitterBuffer::TryStart(size_t frames)
         return false;
     }
     SkipTo(written - static_cast<uint64_t>(wanted));
+    if (waitedFrames_ > kLongStop)
+    {
+        ramp_ = 0.0f;
+    }
     playing_ = true;
     tailFrames_ = 0;
     return true;
@@ -245,18 +273,19 @@ void JitterBuffer::PlayTail(float* out, size_t frames)
     silentFrames_.fetch_add(frames, std::memory_order_relaxed);
 }
 
-void JitterBuffer::ApplyGain(float* out, size_t frames)
+void JitterBuffer::ApplyGain(float* out, size_t frames, bool fadeOut)
 {
-    const float target = muted_.load(std::memory_order_relaxed) || backlogToSkip_ > 0 ? 0.0f : 1.0f;
-    if (gain_ != 1.0f || target != 1.0f)
+    const float target = fadeOut || backlogToSkip_ > 0 || muted_.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+    if (gain_ != 1.0f || target != 1.0f || ramp_ != 1.0f)
     {
         for (size_t frame = 0; frame < frames; ++frame)
         {
             gain_ = target > gain_ ? std::min(target, gain_ + 1.0f / kFadeFrames)
                                    : std::max(target, gain_ - 1.0f / kFadeFrames);
+            ramp_ = std::min(1.0f, ramp_ + 1.0f / kRampFrames);
             for (size_t channel = 0; channel < audio::kChannels; ++channel)
             {
-                out[frame * audio::kChannels + channel] *= gain_;
+                out[frame * audio::kChannels + channel] *= gain_ * ramp_;
             }
         }
     }
@@ -264,7 +293,7 @@ void JitterBuffer::ApplyGain(float* out, size_t frames)
     {
         std::copy_n(out + (frames - 1) * audio::kChannels, audio::kChannels, lastFrame_.begin());
     }
-    if (backlogToSkip_ > 0 && gain_ == 0.0f)
+    if (backlogToSkip_ > 0 && gain_ == 0.0f && !fadeOut)
     {
         if (const int64_t excess = LevelFrames() - marginFrames_; excess > 0)
         {
@@ -275,8 +304,52 @@ void JitterBuffer::ApplyGain(float* out, size_t frames)
     }
 }
 
+// After an underrun, when the late block has come. A margin of this size would have covered it.
+void JitterBuffer::RaiseMargin(int64_t lateFrames)
+{
+    if (lateFrames > kLongestPause)
+    {
+        return;
+    }
+    const bool helps = lateFrames <= settings_.maxMarginFrames;
+    marginHelps_ = std::clamp(marginHelps_ + (helps ? 1 : -1), -kMostHelps, kMostHelps);
+    if (!helps || marginHelps_ <= 0)
+    {
+        return;
+    }
+    marginFrames_ = std::min(settings_.maxMarginFrames, std::max(lateFrames, marginFrames_ + kSmallestRaise));
+    marginMs_.store(MsFromFrames(marginFrames_), std::memory_order_relaxed);
+    quietFrames_ = 0;
+}
+
+void JitterBuffer::LowerMargin(size_t frames)
+{
+    if (marginFrames_ <= settings_.marginFrames)
+    {
+        return;
+    }
+    if (LevelFrames() < settings_.reserveFrames)
+    {
+        belowReserve_ = true;
+        return;
+    }
+    if (belowReserve_)
+    {
+        belowReserve_ = false;
+        quietFrames_ = 0; // a late block came in time only because of the margin
+    }
+    quietFrames_ += static_cast<int64_t>(frames);
+    if (quietFrames_ >= settings_.quietFrames)
+    {
+        quietFrames_ = 0;
+        marginFrames_ = std::max(settings_.marginFrames, marginFrames_ - settings_.lowerStepFrames);
+        marginMs_.store(MsFromFrames(marginFrames_), std::memory_order_relaxed);
+    }
+}
+
 void JitterBuffer::Control(size_t frames)
 {
+    LowerMargin(frames);
     bucketLow_ = std::min(bucketLow_, LevelFrames());
     bucketFrames_ += frames;
     if (bucketFrames_ < kBucketFrames)
@@ -317,6 +390,21 @@ void JitterBuffer::ForgetLevels()
     nextBucket_ = 0;
     bucketLow_ = std::numeric_limits<int64_t>::max();
     bucketFrames_ = 0;
+}
+
+// Leaves out all before it. TryStart goes on when enough has come after it, faded in.
+void JitterBuffer::JumpToBreak(uint64_t position)
+{
+    skippedFrames_.fetch_add(position - read_, std::memory_order_relaxed);
+    read_ = position;
+    if (playing_)
+    {
+        playing_ = false;
+        ranDry_ = false;
+        waitedFrames_ = 0;
+        tailFrames_ = 0;
+    }
+    backlogToSkip_ = 0;
 }
 
 // Goes on from there, faded in. At least the margin must be left after it.
