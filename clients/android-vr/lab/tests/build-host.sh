@@ -10,9 +10,9 @@ OUT="$1"; shift
 SOURCES="${SOURCES:-$CPP_DIR}"
 mkdir -p "$OUT/ndk" "$OUT/gen"
 NDK_INCLUDE="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
-cp -R "$NDK_INCLUDE"/{android,media,EGL,GLES2,GLES3,KHR,jni.h} "$OUT/ndk/"
+cp -R "$NDK_INCLUDE"/{aaudio,android,media,EGL,GLES2,GLES3,KHR,jni.h} "$OUT/ndk/"
 printf '#define OXRSYS_LAB_COMMIT "0123456789012345678901234567890123456789"\n' >"$OUT/gen/LabCommit.h"
-FILES=(main XrApp QuestFrameReassembler NetworkReceiver VideoDecoder TrackingSender UsbNetworkLink QuestPassthroughAlphaPolicy QuestShellInteraction)
+FILES=(main XrApp QuestAudioBuffer QuestAudioPlayer QuestFrameReassembler NetworkReceiver VideoDecoder TrackingSender UsbNetworkLink QuestPassthroughAlphaPolicy QuestShellInteraction)
 for file in "$SOURCES"/Lab*.cpp; do
   [ -e "$file" ] && [ "$(basename "$file")" != LabMotion.cpp ] && FILES+=("$(basename "$file" .cpp)")
 done

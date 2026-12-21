@@ -109,6 +109,7 @@ struct Options
     long real_time = 0;         // one refresh per period of real time, for the timers of the client
     long stop_at = 0;           // the OpenXR session stops
     long pause_at = 0;          // Android pauses the app
+    long destroy_ms = 0;        // and destroys it so long after the start, also when no session draws
     long boot_jump_at = 0;      // the headset sleeps for an hour: only CLOCK_BOOTTIME goes on
     long no_render_at = 0;      // one refresh with shouldRender = false
     long no_render_for = 1;     // or more. The app then takes no pictures: the image reader fills up, the decoder
@@ -158,6 +159,7 @@ struct Options
     long xr_lead_us = 0;        // XrTime runs with the clock, as xrConvertTimespecTimeToTimeKHR has it (CLOCK_MONOTONIC
                                 // + kXrMinusMonotonic): xrWaitFrame returns so long before the predicted display time.
                                 // 0: XrTime counts refreshes from kXrBase
+    long xr_is_steady = 0;      // with xr_lead_us, 1: the display times count steady_clock, as the Quest's do
     long mac_reads_v1 = 0;      // 1: the fake Mac reads FrameTiming as a Mac of version 1 does, the first 24 bytes
     long perf_ext = 1;          // the runtime has XR_EXT_performance_settings
     long thread_ext = 1;        // the runtime has XR_KHR_android_thread_settings
@@ -179,6 +181,17 @@ struct Options
     long id_ahead_us = 0;       // the Mac draws for a display time this much later than the sample's
     long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
+    // Sound (fake_audio.h). Its times are real ones: use real_time=1.
+    long audio = 0;             // 1: the Mac announces sound
+    long audio_reverse = 1;     // 0: adb reverse does not know the port, 2: it does, but nothing listens on the Mac
+    long audio_silent = 0;      // 1: the connection stands, but the application gives no sound
+    long audio_ends_ms = 0;     // the Mac ends the first audio connection after that long
+    long audio_bad_ms = 0;      // or sends bytes that are no record
+    long audio_lost_ms = 0;     // the first output of the headset goes away (headphones)
+    long audio_open_fails = 0;  // 1: the headset has no output for the client
+    long audio_xruns = 0;       // the output runs dry while its buffer has fewer bursts than this
+    long off_at = 0;            // the headset is taken off: the session goes to SYNCHRONIZED
+    long on_at = 0;             // and put on again
 } options;
 
 static std::string folder;
@@ -268,6 +281,11 @@ extern "C" int clock_gettime(clockid_t clock, struct timespec* time)
     return 0;
 }
 
+namespace fake_audio
+{
+static void Summary();
+}
+
 // --- Android --------------------------------------------------------------------------------------------------------
 
 // What the fake Mac learns from the client's log, to time its faults: a new decoder was asked for, and it is there.
@@ -319,12 +337,18 @@ extern "C" int ALooper_pollOnce(int timeoutMs, int*, int*, void** data)
         *data = &source;
         return LOOPER_ID_MAIN;
     }
+    if (options.destroy_ms != 0 && SteadyNs() - startNs >= options.destroy_ms * 1000000)
+    {
+        options.destroy_ms = 0;
+        commands.push_back(APP_CMD_DESTROY);
+    }
     if (++pass == options.boot_jump_pass)
     {
         bootJumpNs += options.boot_jump_s * 1000000000;
     }
     if (timeoutMs < 0)
     {
+        fake_audio::Summary();
         Log("FAKE the main loop sleeps without limit");
         FlushFiles();
         _exit(0);
@@ -392,6 +416,8 @@ extern "C" int close(int fd)
 
 extern "C" int android_setsocknetwork(net_handle_t, int) { return 0; }
 
+#include "fake_audio.h"
+
 // --- The Mac's end of the connections -------------------------------------------------------------------------------
 
 static std::vector<uint8_t> trackingBytes;
@@ -424,6 +450,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
         errno = ECONNREFUSED;
         return -1;
     }
+    if (port == protocol::AUDIO_PORT) return fake_audio::Connect(client);
     int pair[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
     const int buffer = 4 << 20;
@@ -449,6 +476,7 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
         announce.encodedHeight = 1760;
         announce.refreshRateHz = (uint32_t)options.hz;
         strcpy(announce.serverName, "fake Mac");
+        if (options.audio != 0) announce.serverFeatures |= protocol::SERVER_FEATURE_HEADSET_AUDIO;
         SendRecord(port, protocol::TcpRecordType::ServerAnnounce, &announce, sizeof(announce));
     }
     return 0;
@@ -2039,6 +2067,12 @@ XrResult xrCreateSession(XrInstance, const XrSessionCreateInfo*, XrSession* sess
 {
     *session = (XrSession)1;
     if (options.session) sessionStates.push_back(XR_SESSION_STATE_READY);
+    if (options.audio)
+    {
+        sessionStates.push_back(XR_SESSION_STATE_SYNCHRONIZED);
+        sessionStates.push_back(XR_SESSION_STATE_VISIBLE);
+        sessionStates.push_back(XR_SESSION_STATE_FOCUSED);
+    }
     return XR_SUCCESS;
 }
 XrResult xrDestroySession(XrSession) { return XR_SUCCESS; }
@@ -2156,6 +2190,16 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
     if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
     if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
+    if (refresh == options.off_at)
+    {
+        sessionStates.push_back(XR_SESSION_STATE_VISIBLE);
+        sessionStates.push_back(XR_SESSION_STATE_SYNCHRONIZED);
+    }
+    if (refresh == options.on_at)
+    {
+        sessionStates.push_back(XR_SESSION_STATE_VISIBLE);
+        sessionStates.push_back(XR_SESSION_STATE_FOCUSED);
+    }
     if (refresh == options.boot_jump_at) bootJumpNs += options.boot_jump_s * 1000000000;
     if (IsSilent()) usleep(1000);
     if (options.rates)
@@ -2171,7 +2215,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (options.boot_follows) bootJumpNs += periodNs;
     if (options.xr_lead_us != 0)
     {
-        displayTime = XrNow() + options.xr_lead_us * 1000;
+        displayTime = (options.xr_is_steady ? ClientNs() : XrNow()) + options.xr_lead_us * 1000;
     }
     state->predictedDisplayTime = DisplayTime();
     state->predictedDisplayPeriod = periodNs;
@@ -2408,7 +2452,7 @@ int main(int count, char** arguments)
         OPTION(pickup_mm), OPTION(pickup_deg), OPTION(pickup_ms), OPTION(recenter_at), OPTION(recenter_pose), OPTION(recenter_mm), OPTION(recenter_deg), OPTION(recenter_event), OPTION(three_dof_at), OPTION(three_dof_for), OPTION(three_dof_hold), OPTION(settle_at), OPTION(settle_mm), OPTION(settle_ms), OPTION(orientation_lost_at), OPTION(orientation_lost_for), OPTION(flap_at), OPTION(flap_for), OPTION(creep_at),
         OPTION(locate_fails_at), OPTION(invalid_at), OPTION(untracked_for), OPTION(point_at),
         OPTION(drop_at), OPTION(drop2_at), OPTION(silent_at),
-        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at),
+        OPTION(silent_until), OPTION(boot_follows), OPTION(rates), OPTION(rate_after_ms), OPTION(mac_from_ms), OPTION(real_time), OPTION(stop_at), OPTION(pause_at), OPTION(destroy_ms), OPTION(xr_is_steady),
         OPTION(boot_jump_at), OPTION(no_render_at), OPTION(no_pose_every), OPTION(no_id_every), OPTION(lose_every), OPTION(keyframe_every),
         OPTION(hold_at), OPTION(hands), OPTION(session), OPTION(resume), OPTION(timespec), OPTION(offset_jump_at), OPTION(boot_jump_s), OPTION(boot_jump_pass), OPTION(low_latency),
         OPTION(codec_error_at), OPTION(codec_stuck_at), OPTION(codec_stuck_takes), OPTION(strict_parameters), OPTION(first_input_after_us),
@@ -2418,7 +2462,9 @@ int main(int count, char** arguments)
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
-        OPTION(meta_metrics)};
+        OPTION(meta_metrics),
+        OPTION(audio), OPTION(audio_reverse), OPTION(audio_silent), OPTION(audio_ends_ms), OPTION(audio_bad_ms), OPTION(audio_lost_ms),
+        OPTION(audio_open_fails), OPTION(audio_xruns), OPTION(off_at), OPTION(on_at)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
@@ -2440,6 +2486,7 @@ int main(int count, char** arguments)
     app.activity = &activity;
     if (options.resume) commands.push_back(APP_CMD_RESUME);
     android_main(&app);
+    fake_audio::Summary();
     Log("FAKE android_main returned");
     FlushFiles();
     _exit(0);

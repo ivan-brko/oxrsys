@@ -2694,6 +2694,7 @@ void XrApp::ResetConnection(const char* reason)
         networkReceiver_.reset();
     }
     clientConnectPending_.store(false);
+    audioPlayer_.Stop();
     StopControlReceiver();
     StopStreamConfigWorker();
     CloseControlSocket();
@@ -2732,6 +2733,7 @@ void XrApp::ResetConnection(const char* reason)
     serverVideoPort_ = 0;
     serverTrackingPort_ = 0;
     serverSpatialPort_ = 0;
+    serverAudioPort_ = 0;
     connectionTime_ = {};
     lastUsbAdbRetryTime_ = {};
     usbAdbRetryAttempts_ = 0;
@@ -3272,6 +3274,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     serverSpatialPort_ = (server.spatialPort != 0 && server.spatialPort <= 65535)
         ? static_cast<uint16_t>(server.spatialPort)
         : protocol::SPATIAL_PORT;
+    serverAudioPort_ = transportMode == TransportMode::UsbAdbTcp &&
+            (server.serverFeatures & protocol::SERVER_FEATURE_HEADSET_AUDIO) != 0 &&
+            server.audioPort != 0 && server.audioPort <= 65535
+        ? static_cast<uint16_t>(server.audioPort)
+        : 0;
     videoWidth_.store(server.renderWidth);
     videoHeight_.store(server.renderHeight);
     strncpy(serverIp_, serverIp, sizeof(serverIp_) - 1);
@@ -3502,6 +3509,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         serverVideoPort_ = 0;
         serverTrackingPort_ = 0;
         serverSpatialPort_ = 0;
+        serverAudioPort_ = 0;
         videoWidth_.store(0);
         videoHeight_.store(0);
         blitWidth_ = 0;
@@ -3592,6 +3600,10 @@ void XrApp::CompleteServerConnectionIfReady()
     SendClientConnect(serverIp_);
     connectionTime_ = std::chrono::steady_clock::now();
     StartControlReceiver();
+    if (serverAudioPort_ != 0)
+    {
+        audioPlayer_.Start(serverAudioPort_);
+    }
     ConnectionState expectedConnecting = ConnectionState::Connecting;
     if (connectionState_.compare_exchange_strong(expectedConnecting, ConnectionState::Connected))
     {
@@ -3644,6 +3656,10 @@ void XrApp::SendClientConnect(const char* serverIp)
     {
         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH |
             protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA;
+    }
+    if (usbAdb)
+    {
+        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_AUDIO_OUTPUT;
     }
 #if OXRSYS_LAB
     if (lab::Perf().samplePhase)
@@ -5734,6 +5750,8 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                                 if (frameWakeLeadNs_ >= 1000000 && frameWakeLeadNs_ <= 200000000)
                                 {
                                     pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(frameWakeLeadNs_);
+                                    audioPlayer_.NotePicture(pendingFrameTiming_.presentationTimeNs,
+                                                             frameWakeNs_ + frameWakeLeadNs_);
                                 }
                                 else if (!frameWakeLeadWarned_)
                                 {
@@ -7619,6 +7637,7 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
 {
     LOGI("Session state: %d -> %d", (int)sessionState_, (int)newState);
     sessionState_ = newState;
+    audioPlayer_.SetAudible(newState == XR_SESSION_STATE_VISIBLE || newState == XR_SESSION_STATE_FOCUSED);
 
     switch (newState)
     {
@@ -8309,6 +8328,7 @@ bool XrApp::LabSurfaceFrame(XrTime displayTime)
             if (timing.wakeLeadNs >= 1000000 && timing.wakeLeadNs <= 200000000)
             {
                 pendingFrameTiming_.wakeLeadNs = static_cast<int32_t>(timing.wakeLeadNs);
+                audioPlayer_.NotePicture(pendingFrameTiming_.presentationTimeNs, timing.wakeNs + timing.wakeLeadNs);
             }
             frameTimingPending_ = true;
         }
@@ -8448,6 +8468,7 @@ void XrApp::Shutdown()
 {
     StopTrackingThread();
     StopNetworking();
+    audioPlayer_.Shutdown();
     ShutdownPassthrough();
     ShutdownHandTracking();
     DestroySwapchains();

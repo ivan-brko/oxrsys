@@ -34,6 +34,7 @@
 #endif
 
 #include "NetworkReceiver.h"
+#include "QuestAudioPlayer.h"
 #include "QuestPassthroughAlphaPolicy.h"
 #include "QuestShellInteraction.h"
 #include "QuestStreamLink.h"
@@ -386,6 +387,8 @@ private:
     uint16_t serverVideoPort_ = 0;
     uint16_t serverTrackingPort_ = 0;
     uint16_t serverSpatialPort_ = 0;
+    uint16_t serverAudioPort_ = 0; // 0: this server sends no sound
+    quest_audio::AudioPlayer audioPlayer_;
     uint32_t decoderEncodedWidth_ = 0;
     uint32_t decoderEncodedHeight_ = 0;
     std::atomic<protocol::VideoCodec> activeVideoCodec_{protocol::VideoCodec::H265};
