@@ -443,7 +443,9 @@ extern "C" int connect(int client, const struct sockaddr* address, socklen_t)
 {
     const int port = ntohs(((const sockaddr_in*)address)->sin_port);
     const uint32_t ip = ntohl(((const sockaddr_in*)address)->sin_addr.s_addr);
-    Log("FAKE connect %s port %d at refresh %ld", ip == INADDR_LOOPBACK ? "loopback" : "ELSEWHERE", port, refresh);
+    // The client's audio thread must not read `refresh`, which belongs to the main thread.
+    Log("FAKE connect %s port %d at refresh %ld", ip == INADDR_LOOPBACK ? "loopback" : "ELSEWHERE", port,
+        port == protocol::AUDIO_PORT ? -1 : refresh);
     if (ip != INADDR_LOOPBACK || port == protocol::SPATIAL_PORT ||
         SteadyNs() - startNs < options.mac_from_ms * 1000000)
     {
