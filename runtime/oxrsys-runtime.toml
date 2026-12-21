@@ -115,6 +115,9 @@ keep_cpu_warm_pct = 0
 # log shows "LAB gpu_priority queue=... before= after=" and, while either is set, "LAB process_role" every 10 s.
 gpu_priority_copy_queue = -1
 gpu_priority_app_queue = -1
+# Lab: the two options above apply only on an Apple M3-family GPU on macOS 26, where the private API was probed; elsewhere
+# the log says "LAB gpu_priority skipped" and no queue is touched. true = apply on any GPU and macOS (at your own risk).
+gpu_priority_any_gpu = false
 
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before

@@ -592,6 +592,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.keepCpuWarmPct = std::clamp(val, 0, 100);
             }
         }
+        else if (key == "gpu_priority_any_gpu")
+        {
+            values.gpuPriorityAnyGpu = ParseBool(value);
+        }
         else if (key == "gpu_priority_copy_queue" || key == "gpu_priority_app_queue")
         {
             // Lab, private API (GpuPriority.h): -1 = off, else 0-2. Anything else would abort the process in the GPU

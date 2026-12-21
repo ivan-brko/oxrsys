@@ -144,13 +144,32 @@ Session::Session(Instance* instance, void* metalDevice, void* metalCommandQueue)
     TransitionState(XR_SESSION_STATE_READY);
 
     spdlog::info("OXRSys: Metal session created");
-    // gpu_priority_app_queue (lab, PRIVATE APPLE API): the app's queue, so its priority is put back in ~Session.
-    const int appQueuePriority = Config::Get().GetValues().gpuPriorityAppQueue;
-    if (appQueuePriority != oxrsys::gpu_priority::kOff && metalCommandQueue != nullptr)
+    // gpu_priority_app_queue (lab, PRIVATE APPLE API): the app's queue, so its priority is put back in ~Session. Only
+    // on the probed platform (Apple M3*, macOS 26) unless gpu_priority_any_gpu.
+    CacheGpuPriorityOptions();
+    if (gpuPriorityApp_ != oxrsys::gpu_priority::kOff && metalCommandQueue != nullptr)
     {
-        const oxrsys::gpu_priority::QueueResult result = appQueuePriority_.Apply(metalCommandQueue, appQueuePriority);
-        spdlog::info("{}", oxrsys::gpu_priority::DescribeQueueResult("app", appQueuePriority, result));
+        const oxrsys::gpu_priority::PlatformGate gate = oxrsys::gpu_priority::CheckPlatform(
+            metalDevice, oxrsys::gpu_priority::CurrentMacOsMajor(), gpuPriorityAnyGpu_);
+        if (!gate.allowed)
+        {
+            spdlog::info("{}", oxrsys::gpu_priority::DescribeSkip("app", gate));
+        }
+        else
+        {
+            const oxrsys::gpu_priority::QueueResult result = appQueuePriority_.Apply(metalCommandQueue, gpuPriorityApp_);
+            spdlog::info("{}", oxrsys::gpu_priority::DescribeQueueResult("app", gpuPriorityApp_, result));
+        }
     }
+}
+
+// gpu_priority_* (lab): read once at session create, so the frame loop never reads the config for them.
+void Session::CacheGpuPriorityOptions()
+{
+    const ConfigValues config = Config::Get().GetValues();
+    gpuPriorityCopy_ = config.gpuPriorityCopyQueue;
+    gpuPriorityApp_ = config.gpuPriorityAppQueue;
+    gpuPriorityAnyGpu_ = config.gpuPriorityAnyGpu;
 }
 
 Session::Session(Instance* instance, const GraphicsContext& graphicsContext)
@@ -191,6 +210,7 @@ Session::Session(Instance* instance, const GraphicsContext& graphicsContext)
             break;
     }
     spdlog::info("OXRSys: {} session created", apiName);
+    CacheGpuPriorityOptions();
 }
 
 Session::~Session()
@@ -1749,23 +1769,21 @@ XrResult Session::DestroySpace(Space* space)
 }
 
 // gpu_priority_* (lab): the process's Darwin role (and GPU role where readable) at stream start (force) and then every
-// 10 s from the frame loop (checked once a second), so a run shows whether the app was the focal UI app while its queues were raised. Only
+// 10 s from the frame loop (checked once a second, on the values cached at session create), so a run shows whether the app was the focal UI app while its queues were raised. Only
 // while one of the options is set; otherwise nothing is read or logged.
 void Session::MaybeLogProcessRole(bool force)
 {
-    // The clock first, so that with the options off the config is read once per 10 s, not once per frame.
+    // The options were cached at session create (CacheGpuPriorityOptions): no config read here.
+    if (gpuPriorityCopy_ == oxrsys::gpu_priority::kOff && gpuPriorityApp_ == oxrsys::gpu_priority::kOff)
+    {
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (!force && now - lastProcessRoleLog_ < std::chrono::seconds(10))
     {
         return;
     }
     lastProcessRoleLog_ = now;
-    const ConfigValues config = Config::Get().GetValues();
-    if (config.gpuPriorityCopyQueue == oxrsys::gpu_priority::kOff &&
-        config.gpuPriorityAppQueue == oxrsys::gpu_priority::kOff)
-    {
-        return;
-    }
     spdlog::info("{}", oxrsys::gpu_priority::DescribeProcessRole(oxrsys::gpu_priority::ReadProcessRole()));
 }
 

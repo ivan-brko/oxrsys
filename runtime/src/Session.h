@@ -293,6 +293,10 @@ private:
     oxrsys::gpu_priority::BorrowedQueuePriority appQueuePriority_;
     // While a gpu_priority option is set: the last LAB process_role line (every 10 s while streaming).
     std::chrono::steady_clock::time_point lastProcessRoleLog_{};
+    // gpu_priority_* options, cached at session create (CacheGpuPriorityOptions).
+    int gpuPriorityCopy_ = -1;
+    int gpuPriorityApp_ = -1;
+    bool gpuPriorityAnyGpu_ = false;
     std::unique_ptr<InputManager> inputManager_;
     std::unique_ptr<StreamingBackend> streamingServer_;
     // Frame, space and haptics calls hold this shared for their short, non-blocking use of
@@ -358,6 +362,7 @@ private:
     // Streaming state
     bool streamingStarted_ = false;
     void MaybeLogProcessRole(bool force);
+    void CacheGpuPriorityOptions();
     void StartStreamingIfNeeded();
     // Caller holds streamingServerMutex_ shared.
     void CheckStreamingConnection();

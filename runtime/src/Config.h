@@ -77,6 +77,9 @@ struct ConfigValues
     // create.
     int gpuPriorityCopyQueue = -1;
     int gpuPriorityAppQueue = -1;
+    // gpu_priority_any_gpu (lab): apply the two options above on any GPU and macOS. Off: only on an Apple M3-family
+    // GPU on macOS 26, where the private API was probed; elsewhere they log a skip and touch nothing.
+    bool gpuPriorityAnyGpu = false;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

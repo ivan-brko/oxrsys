@@ -102,7 +102,7 @@ namespace gp = oxrsys::gpu_priority;
 }
 @end
 
-// A getter that reports a value outside 0-2 (as if the OS changed the scale): may be set, but never "restored" to it.
+// A getter that reports a value outside 0-2 (as if the OS changed the scale): the app's queue is then left alone.
 @interface OxrFakeQueueOddOriginal : OxrFakeGpuQueue
 @end
 @implementation OxrFakeQueueOddOriginal
@@ -115,6 +115,71 @@ namespace gp = oxrsys::gpu_priority;
     return self;
 }
 @end
+
+// A device with -name, like id<MTLDevice>.
+@interface OxrFakeDevice : NSObject
+{
+@public
+    NSString* deviceName;
+}
+- (NSString*)name;
+@end
+@implementation OxrFakeDevice
+- (NSString*)name
+{
+    return deviceName;
+}
+@end
+
+TEST_CASE("gpu_priority applies only on an Apple M3-family GPU on macOS 26 unless any_gpu", "[gpupriority]")
+{
+    STATIC_REQUIRE(gp::kKnownMacOsMajor == 26);
+    for (const char* known : {"Apple M3", "Apple M3 Pro", "Apple M3 Max", "Apple M3 Ultra"})
+    {
+        CAPTURE(known);
+        CHECK(gp::IsKnownPlatform(known, 26));
+        CHECK_FALSE(gp::IsKnownPlatform(known, 25));
+        CHECK_FALSE(gp::IsKnownPlatform(known, 27));
+    }
+    for (const char* other : {"Apple M1", "Apple M2 Pro", "Apple M4 Max", "Apple M30", "Apple M3Pro", "apple m3",
+                              "AMD Radeon Pro 5500M", "Intel(R) UHD Graphics 630", "", " Apple M3"})
+    {
+        CAPTURE(other);
+        CHECK_FALSE(gp::IsKnownPlatform(other, 26));
+    }
+
+    @autoreleasepool
+    {
+        OxrFakeDevice* m3 = [[OxrFakeDevice alloc] init];
+        m3->deviceName = @"Apple M3 Pro";
+        OxrFakeDevice* m4 = [[OxrFakeDevice alloc] init];
+        m4->deviceName = @"Apple M4";
+        OxrFakeQueueWithoutPriority* nameless = [[OxrFakeQueueWithoutPriority alloc] init];
+
+        gp::PlatformGate gate = gp::CheckPlatform((void*)m3, 26, false);
+        CHECK(gate.allowed);
+        CHECK(gate.deviceName == "Apple M3 Pro");
+        CHECK(gate.macOsMajor == 26);
+        CHECK_FALSE(gp::CheckPlatform((void*)m3, 27, false).allowed);
+        CHECK_FALSE(gp::CheckPlatform((void*)m4, 26, false).allowed);
+        CHECK_FALSE(gp::CheckPlatform((void*)nameless, 26, false).allowed);
+        CHECK_FALSE(gp::CheckPlatform(nullptr, 26, false).allowed);
+        // gpu_priority_any_gpu overrides the gate.
+        CHECK(gp::CheckPlatform((void*)m4, 26, true).allowed);
+        CHECK(gp::CheckPlatform((void*)m3, 27, true).allowed);
+        CHECK(gp::CheckPlatform(nullptr, 15, true).allowed);
+
+        gate = gp::CheckPlatform((void*)m4, 26, false);
+        CHECK(gp::DescribeSkip("copy", gate) ==
+              "LAB gpu_priority skipped queue=copy: device=\"Apple M4\" macos=26 is not Apple M3* on macOS 26 "
+              "(set gpu_priority_any_gpu = true to apply anyway; private API)");
+        CHECK(gp::CurrentMacOsMajor() >= 14);
+
+        [m3 release];
+        [m4 release];
+        [nameless release];
+    }
+}
 
 TEST_CASE("gpu_priority settable values are 0-2 only; config accepts -1 too", "[gpupriority]")
 {
@@ -262,13 +327,19 @@ TEST_CASE("gpu_priority on the app's queue holds it and puts the original priori
             CHECK_FALSE(borrowed.Apply((void*)queue, 0).applied);
             CHECK_FALSE(borrowed.Holding());
         }
+        // An app queue whose original is outside 0-2 could not be put back, so it is not touched at all.
         OxrFakeQueueOddOriginal* odd = [[OxrFakeQueueOddOriginal alloc] init];
         {
             gp::BorrowedQueuePriority borrowed;
-            CHECK(borrowed.Apply((void*)odd, 0).applied);
+            const gp::QueueResult result = borrowed.Apply((void*)odd, 0);
+            CHECK(result.supported);
+            CHECK_FALSE(result.applied);
+            CHECK(result.before == 7);
+            CHECK(result.after == 7);
             CHECK_FALSE(borrowed.Holding());
         }
-        CHECK(odd->sets == std::vector<unsigned long long>{0});
+        CHECK(odd->sets.empty());
+        CHECK(odd->priority == 7);
         CHECK(odd->invalidSets == 0);
         [odd release];
         [queue release];

@@ -36,6 +36,25 @@ constexpr bool IsAcceptedConfigValue(long long value)
     return value == kOff || IsSettable(value);
 }
 
+// The platforms the private API was probed on: an Apple M3-family GPU ("Apple M3", "Apple M3 Pro", ...) on macOS 26.
+// Elsewhere nothing is set unless the lab option gpu_priority_any_gpu overrides it.
+constexpr int kKnownMacOsMajor = 26;
+bool IsKnownPlatform(const std::string& deviceName, int macOsMajor);
+
+struct PlatformGate
+{
+    bool allowed = false;
+    std::string deviceName; // -name of the MTLDevice, "" where unreadable
+    int macOsMajor = 0;
+};
+
+// Whether priorities may be set on queues of `device` (an id<MTLDevice> passed as void*): IsKnownPlatform, or anyGpu.
+PlatformGate CheckPlatform(void* device, int macOsMajor, bool anyGpu);
+// NSProcessInfo's operatingSystemVersion.majorVersion.
+int CurrentMacOsMajor();
+// "LAB gpu_priority skipped queue=copy: device=\"...\" macos=NN is not Apple M3* on macOS 26 ..."
+std::string DescribeSkip(const char* queueName, const PlatformGate& gate);
+
 struct QueueResult
 {
     // The queue has setGPUPriority: and getGPUPriority with integer types. False = nothing was called.
@@ -69,8 +88,9 @@ public:
     BorrowedQueuePriority(const BorrowedQueuePriority&) = delete;
     BorrowedQueuePriority& operator=(const BorrowedQueuePriority&) = delete;
 
-    // Applies `priority` (see ApplyToQueue). The queue is held only where the call was applied and the original
-    // priority was read and is settable, so that Restore can put it back.
+    // Applies `priority` (see ApplyToQueue), but only where the original priority reads back as settable (0-2), so
+    // that Restore can always put it back; otherwise nothing is called (supported, applied = false, before = the
+    // original). The queue is held only where the call was applied.
     QueueResult Apply(void* queue, int priority);
     // Puts the original priority back and lets go of the queue. No-op where nothing is held. Logs a LAB line.
     void Restore();

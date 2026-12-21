@@ -176,6 +176,16 @@ BorrowedQueuePriority::~BorrowedQueuePriority()
 QueueResult BorrowedQueuePriority::Apply(void* queue, int priority)
 {
     Restore();
+    long long original = -1;
+    if (ReadQueuePriority(queue, original) && !IsSettable(original))
+    {
+        // Not ours, and its priority could not be put back: leave it alone.
+        QueueResult untouched;
+        untouched.supported = true;
+        untouched.before = original;
+        untouched.after = original;
+        return untouched;
+    }
     QueueResult result = ApplyToQueue(queue, priority);
     if (result.applied && IsSettable(result.before))
     {
@@ -199,6 +209,53 @@ void BorrowedQueuePriority::Restore()
                  original_, result.supported ? 1 : 0, result.applied ? 1 : 0, result.before, result.after);
     CFRelease(queue);
     original_ = -1;
+}
+
+bool IsKnownPlatform(const std::string& deviceName, int macOsMajor)
+{
+    if (macOsMajor != kKnownMacOsMajor)
+    {
+        return false;
+    }
+    // "Apple M3", "Apple M3 Pro", "Apple M3 Max", "Apple M3 Ultra"; not "Apple M30" should one ever exist.
+    static const std::string kPrefix = "Apple M3";
+    if (deviceName.compare(0, kPrefix.size(), kPrefix) != 0)
+    {
+        return false;
+    }
+    return deviceName.size() == kPrefix.size() || deviceName[kPrefix.size()] == ' ';
+}
+
+PlatformGate CheckPlatform(void* device, int macOsMajor, bool anyGpu)
+{
+    PlatformGate gate;
+    gate.macOsMajor = macOsMajor;
+    @autoreleasepool
+    {
+        id object = (__bridge id)device;
+        if (object != nil && [object respondsToSelector:@selector(name)])
+        {
+            id name = ((id (*)(id, SEL))objc_msgSend)(object, @selector(name));
+            if ([name isKindOfClass:[NSString class]])
+            {
+                gate.deviceName = [(NSString*)name UTF8String] ?: "";
+            }
+        }
+    }
+    gate.allowed = anyGpu || IsKnownPlatform(gate.deviceName, macOsMajor);
+    return gate;
+}
+
+int CurrentMacOsMajor()
+{
+    return static_cast<int>([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion);
+}
+
+std::string DescribeSkip(const char* queueName, const PlatformGate& gate)
+{
+    return fmt::format("LAB gpu_priority skipped queue={}: device=\"{}\" macos={} is not Apple M3* on macOS {} "
+                       "(set gpu_priority_any_gpu = true to apply anyway; private API)",
+                       queueName, gate.deviceName, gate.macOsMajor, kKnownMacOsMajor);
 }
 
 ProcessRole ReadProcessRole()

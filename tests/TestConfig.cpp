@@ -822,6 +822,20 @@ TEST_CASE("Config parser reads gpu_priority_copy_queue and gpu_priority_app_queu
         CHECK(values.gpuPriorityAppQueue == -1);
     }
     {
+        std::istringstream input("[streaming]\ngpu_priority_copy_queue = 0\n");
+        CHECK_FALSE(ParseConfigToml(input).gpuPriorityAnyGpu);
+    }
+    {
+        std::istringstream input("[streaming]\ngpu_priority_any_gpu = true\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityAnyGpu);
+        CHECK(values.gpuPriorityCopyQueue == -1);
+    }
+    {
+        std::istringstream input("[streaming]\ngpu_priority_any_gpu = false\n");
+        CHECK_FALSE(ParseConfigToml(input).gpuPriorityAnyGpu);
+    }
+    {
         // A refused value later in the file turns an earlier accepted one off.
         std::istringstream input("[streaming]\ngpu_priority_app_queue = 0\ngpu_priority_app_queue = 3\n");
         CHECK(ParseConfigToml(input).gpuPriorityAppQueue == -1);
