@@ -55,9 +55,12 @@ class Audio(client.ClientTest):
         for reverse in (0, 2):
             with self.subTest(reverse=reverse):
                 out = self.run_client(5, audio=1, audio_reverse=reverse)
-                # At once, after 1 s and after 2 s more.
-                self.assertGreaterEqual(out.audio["connections"], 2)
-                self.assertLessEqual(out.audio["connections"], 3)
+                # At once, then after 1, 2, 4 and always 5 s more. The run has 5 s or, on a busy Mac, more.
+                asked = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ asked for at (\d+) ms", out.log)]
+                self.assertGreaterEqual(len(asked), 3)
+                for n, waited in enumerate(b - a for a, b in zip(asked, asked[1:])):
+                    self.assertGreaterEqual(waited, min(1000 * 2 ** n, 5000) - 1, asked)
+                    self.assertLess(waited, min(1000 * 2 ** n, 5000) + 500, asked)
                 self.assertEqual(out.audio["streams"], 0)
                 self.assertEqual(out.log.count("no sound from the Mac"), 1)
                 # The picture goes on as with sound: the frame loop never waits for the audio connection.
@@ -87,8 +90,10 @@ class Audio(client.ClientTest):
     def test_a_headset_that_is_taken_off_ends_the_sound(self):
         out = self.run_client(6, audio=1, off_at=2 * HZ, on_at=4 * HZ)
         self.assertEqual((out.audio["connections"], out.audio["streams"]), (2, 2))
-        stood = int(re.search(r"FAKE audio connection 1 over after (\d+) ms", out.log)[1])
-        self.assertLess(stood, 3000)
+        off = int(re.search(r"FAKE the headset is taken off at (\d+) ms", out.log)[1])
+        over = int(re.search(r"FAKE audio connection 1 over after \d+ ms, at (\d+) ms", out.log)[1])
+        self.assertGreaterEqual(over, off)
+        self.assertLess(over - off, 1000)
 
     def test_a_new_connection_to_the_mac_brings_the_sound_back(self):
         out = self.run_client(6, audio=1, drop_at=2 * HZ)

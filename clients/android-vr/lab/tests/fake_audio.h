@@ -17,6 +17,9 @@ constexpr int32_t kCapacityFrames = 1920;
 constexpr int64_t kHardwareFrames = 480; // 10 ms behind the buffer
 static std::atomic<long> connections{0};
 
+// Since the start of the program. A run lasts longer than its refreshes say when the Mac is busy.
+static long NowMs() { return (long)((SteadyNs() - startNs) / 1000000); }
+
 // ─── The Mac ─────────────────────────────────────────────────────────────────
 
 static void SendSound(int socket, long number)
@@ -46,7 +49,7 @@ static void SendSound(int socket, long number)
         uint8_t byte;
         if (recv(socket, &byte, 1, MSG_DONTWAIT) == 0) break;
     }
-    Log("FAKE audio connection %ld over after %ld ms", number, (long)((SteadyNs() - start) / 1000000));
+    Log("FAKE audio connection %ld over after %ld ms, at %ld ms", number, (long)((SteadyNs() - start) / 1000000), NowMs());
     close(socket);
 }
 
@@ -54,6 +57,7 @@ static void SendSound(int socket, long number)
 static int Connect(int client)
 {
     const long number = ++connections;
+    Log("FAKE audio connection %ld asked for at %ld ms", number, NowMs());
     if (options.audio_reverse == 0)
     {
         errno = ECONNREFUSED; // no adb reverse for this port

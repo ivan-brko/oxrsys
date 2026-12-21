@@ -2192,6 +2192,7 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
     if (refresh == options.off_at)
     {
+        Log("FAKE the headset is taken off at %ld ms", fake_audio::NowMs());
         sessionStates.push_back(XR_SESSION_STATE_VISIBLE);
         sessionStates.push_back(XR_SESSION_STATE_SYNCHRONIZED);
     }
