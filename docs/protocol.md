@@ -18,7 +18,7 @@ The WiFi transport uses UDP with dedicated ports:
 - Video: `9944`
 - Tracking: `9945`
 - Control: `9946`
-- Audio: `9947` (reserved for headset speaker audio; not advertised until an audio stream is active)
+- Audio: `9947` (reserved for headset speaker audio, which is only sent over USB ADB so far)
 - Spatial: `9948` (reserved reliable channel for anchors, scene capture, meshes, and larger async spatial results)
 
 Discovery announces the server and its stream settings. The control port also accepts the optional
@@ -32,6 +32,7 @@ The Quest USB path uses ADB reverse TCP on localhost ports:
 - Video TCP: `9944`
 - Tracking TCP: `9945`
 - Control TCP: `9946`
+- Audio TCP: `9947` (only with `streaming.headset_audio = true`)
 - Spatial TCP: `9948`
 
 The runtime supports three `streaming.transport` modes (`wifi`, `usb_adb`, and `usb_ncm`; legacy `auto` values fall back to `wifi`). WiFi remains enabled in all three modes so USB sessions keep WiFi discovery and failover active. `wifi` disables the USB ADB TCP listeners; `usb_adb` enables them alongside WiFi; and `usb_ncm` runs the WiFi UDP path over the USB network (CDC-NCM) link between the Mac at `192.168.42.1` and the headset at `192.168.42.2` while keeping both USB ADB and WiFi failover active. A Vision Pro connecting over a wired USB-Ethernet subnet (such as the Developer Strap) is classified and reported as `avp_usb`.
@@ -79,14 +80,14 @@ The handshake exposes:
   `ClientConnect.deviceName`
 - preferred codec, supported codec mask, and bitrate limits
 - server feature flags for foveated encoding, client foveation override, client upscaling, stream
-  reconfiguration, passthrough, occlusion, spatial/scene support, and reserved headset audio
+  reconfiguration, passthrough, occlusion, spatial/scene support, and headset audio
 - client capability flags for foveated encoding, client foveation, client upscaling, stream
   reconfiguration, passthrough, occlusion, spatial/scene support, and audio output
 - foveated encoding preset and aligned AADT parameters
 - client foveation override preset and client upscaling mode
 - client reprojection mode
 - headset contrast-adaptive sharpening strength (`ServerAnnounce.clientSharpeningPercent`, 0–100, `0` = off; protocol v1.2 trailing field)
-- audio port and sample rate fields reserved for headset speaker audio
+- audio port and sample rate fields for headset speaker audio
 
 `ServerAnnounce` is versioned as a 92-byte v1.0 base followed by v1.1 and v1.2 trailing fields.
 `ClientConnect` is versioned as an 80-byte v1.0 base followed by v1.1 trailing fields. Receivers
@@ -293,10 +294,52 @@ messages on the control channel: a UDP datagram to the `ClientConnect` source ad
 
 ## Audio Stream
 
-The protocol reserves stereo 48 kHz float PCM speaker audio over UDP `AUDIO_PORT` or TCP `Audio`
-records. The wire structs are present so clients and frontends can parse the protocol safely, but the
-runtime does not advertise `SERVER_FEATURE_HEADSET_AUDIO` until a real capture/playback path is
-attached. Microphone input is out of scope for this speaker-only path.
+With `streaming.headset_audio = true` (default `false`) the runtime plays the application's sound in
+a headset that is connected over USB ADB. Microphone input is out of scope. UDP `AUDIO_PORT` stays
+reserved: over Wi-Fi the runtime neither sends sound nor advertises it.
+
+### Connection
+
+- The runtime listens on `127.0.0.1:9947` and sets `SERVER_FEATURE_HEADSET_AUDIO` in the
+  `ServerAnnounce` of the USB control connection. If the port cannot be opened it streams without
+  sound and does not set the flag. A client without audio support ignores the flag.
+- The client connects while the application can be heard: the OpenXR session is `VISIBLE` or
+  `FOCUSED`. It needs `adb reverse tcp:9947 tcp:9947`; without it only the sound is missing. It sends
+  nothing on this connection and closes it to end the sound. A newer connection replaces an older one.
+- Every record is a `TcpRecordHeader` of type `Audio`, a `TcpAudioHeader`, and interleaved samples.
+  The only format is 48 kHz stereo `Float32`, 1 to 8192 frames per record (about 3.1 Mbit/s). The
+  runtime converts other sample rates and mono.
+- `presentationTimeNs` is the Mac's steady clock when the application had mixed the first frame, the
+  clock of the video's `presentationTimeNs`.
+- A receiver closes the connection at the first malformed record and skips records of other types.
+
+When the link does not keep up the runtime drops sound: whole blocks when nothing can be sent, blocks
+older than 100 ms, and the connection when nothing has gone through for a second. Audio has its own
+socket and threads on both sides, so it never delays video, tracking or control.
+
+The client holds back about 10 ms at the emptiest point of its buffer, raises that to at most 30 ms
+after a block came late, and plays up to 0.5 % faster or slower to follow the Mac's audio clock. Its log
+line `Headset audio: low_ms=...` (every 10 s) has the buffer level, clock drift, underruns, and how much
+later the sound is heard than the picture of the same moment is seen.
+
+### Sound from the application
+
+The runtime captures nothing from the system, which would need a permission prompt or a virtual audio
+device. The application hands over what it has mixed through two functions that the runtime library
+exports:
+
+```c
+uint32_t oxrsysAudioState(void);
+uint32_t oxrsysAudioSubmit(const float* samples, uint32_t frames, uint32_t channels, uint32_t sampleRateHz);
+```
+
+`samples` are interleaved `Float32` with 1 or 2 channels at 16000 to 192000 Hz. Both functions return
+the same flags: `1` audio is enabled and streaming runs, `2` a headset listens, `4` the application
+should silence its own output (`streaming.headset_audio_mute_mac`, default `true`, while a headset
+listens). `oxrsysAudioSubmit` neither locks nor waits and is meant for the audio callback, one call at
+a time. The OpenXR loader opens the runtime without global symbols, so an application finds the loaded
+library first (its file name is `liboxrsys-runtime.dylib`) and looks the functions up in it. Unity does
+this from `OnAudioFilterRead` on the active `AudioListener`.
 
 ## Session Lifecycle
 

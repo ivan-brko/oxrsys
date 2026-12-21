@@ -322,7 +322,7 @@ default network and the notice clears on its own.
 - Runtime ABR full mode can reconfigure the encoded stream resolution over USB TCP through `StreamConfigUpdate/Ack` without resizing the OpenXR application's swapchains.
 - The client applies frame-exact render poses for projection submission so headset compositor reprojection has the pose used to render the displayed frame, and can reuse short missing-frame gaps with bounded client reprojection.
 - Dynamic client foveation, shader upscaling, foveated-encoding decompression, app-requested passthrough during streaming, and encoded-resolution reconfiguration are present as evolving paths and should be validated regularly on hardware.
-- Headset speaker audio has protocol fields reserved, but the Quest client does not yet play a runtime audio stream.
+- The client plays the application's sound over USB ADB with low-latency AAudio when the runtime has `headset_audio` on (`adb reverse tcp:9947 tcp:9947`; see `docs/protocol.md`, Audio Stream). It still needs on-headset validation, and there is no sound over WiFi.
 
 ## Known Limits
 

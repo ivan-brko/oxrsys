@@ -317,9 +317,9 @@ The Headset Client section owns client-side headset options. `client_foveation_p
 does not send an `XR_FB_foveation` override to the headset client; `off`, `light`, `medium`,
 and `high` explicitly override the Quest/PICO viewer swapchains. This is separate from
 foveated encoding and does not change the desktop OpenXR application's rendering work.
-`client_upscaling` enables the Quest shader upscaling path. `headset_audio` is reserved in
-config and protocol, but the runtime does not advertise audio as active until a real
-capture/playback path is attached.
+`client_upscaling` enables the Quest shader upscaling path. The runtime plays the application's sound
+in the headset with `headset_audio` over USB ADB (see `docs/protocol.md`, Audio Stream). Home does not
+offer it yet: its toggle is disabled, and it does not set up `adb reverse` for port `9947`.
 
 `client_reprojection` controls short missing-frame smoothing on the Quest client. The default
 `pose` reuses a recent decoded texture with the matched server render pose; `pose_warp` additionally

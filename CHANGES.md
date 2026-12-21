@@ -20,6 +20,10 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   its USB ADB TCP listeners on `127.0.0.1`, with no Wi-Fi failover, discovery beacon, or UDP socket.
   Streaming refuses to start when another transport is selected. Without a readable settings file
   it is on, so the default `wifi` transport does not start.
+- Added headset sound for Quest/Pico over USB ADB (`streaming.headset_audio`, default `false`): the
+  application hands its mix to the runtime through `oxrsysAudioSubmit`, and the client plays it with
+  AAudio behind a jitter buffer that follows the Mac's audio clock. `streaming.headset_audio_mute_mac`
+  (default `true`) asks the application to silence the Mac meanwhile. Needs `adb reverse tcp:9947`.
 - Connection reliability across the runtime, Home, and all headset clients:
   - The runtime times out a silent headset from its control thread, even while the application
     submits no frames, and a new USB client replaces a half-open ADB stream.
