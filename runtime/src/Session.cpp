@@ -289,6 +289,7 @@ XrResult Session::EndSession()
     running_ = false;
     {
         std::scoped_lock lock(pacingThreadMutex_);
+        RestoreSubmitThreadLocked();
         RestorePacingThreadLocked();
     }
 
@@ -377,6 +378,7 @@ XrResult Session::Shutdown()
     }
     {
         std::scoped_lock lock(pacingThreadMutex_);
+        RestoreSubmitThreadLocked();
         RestorePacingThreadLocked();
     }
 
@@ -488,8 +490,12 @@ void Session::GetDebugUtilsLabels(std::vector<XrDebugUtilsLabelEXT>& labels, std
 // realtime pacing is switched off, another thread takes over the wait, or the session ends.
 void Session::UpdatePacingThread(std::chrono::nanoseconds framePeriod)
 {
-    const bool realtime = Config::Get().GetValues().pacingThread == "realtime";
+    const ConfigValues config = Config::Get().GetValues();
+    // frame_threads_time_constraint gives the waiting thread the same policy as pacing_thread = "realtime".
+    const bool realtime = config.pacingThread == "realtime" || config.frameThreadsTimeConstraint;
     const std::thread::id caller = std::this_thread::get_id();
+    framePeriodNs_.store(framePeriod.count(), std::memory_order_relaxed);
+    frameThreadsTimeConstraint_.store(config.frameThreadsTimeConstraint, std::memory_order_relaxed);
     std::scoped_lock lock(pacingThreadMutex_);
     switch (oxrsys::pacing_thread::Decide(pacingThread_, realtime, caller, framePeriod))
     {
@@ -502,6 +508,12 @@ void Session::UpdatePacingThread(std::chrono::nanoseconds framePeriod)
             RestorePacingThreadLocked();
             [[fallthrough]];
         case oxrsys::pacing_thread::Action::Promote:
+            // A thread promoted as the submit thread first gets its own policy back, so that the one saved here is
+            // the thread's own and not the submit thread's realtime one.
+            if (submitThread_.thread == caller)
+            {
+                RestoreSubmitThreadLocked();
+            }
             pacingThreadSaved_ = oxrsys::runtime_platform::SaveCurrentThreadPolicy();
             [[fallthrough]];
         case oxrsys::pacing_thread::Action::Retune:
@@ -509,8 +521,54 @@ void Session::UpdatePacingThread(std::chrono::nanoseconds framePeriod)
     }
     const bool ok = oxrsys::runtime_platform::SetCurrentThreadRealtime(framePeriod);
     pacingThread_ = {caller, framePeriod};
-    spdlog::info("OXRSys: Session::WaitFrame pacing_thread=realtime period={}us applied={}",
-                 framePeriod.count() / 1000, ok);
+    spdlog::info("OXRSys: Session::WaitFrame pacing_thread=realtime period={}us applied={}{}",
+                 framePeriod.count() / 1000, ok,
+                 config.frameThreadsTimeConstraint ? " (LAB rtthreads thread=app_wait)" : "");
+}
+
+// frame_threads_time_constraint: the thread that calls xrEndFrame records nothing heavy in the runtime (it hands the
+// frame to the encode thread), but the app renders on it, and its submit is the start of the frame's path to the
+// headset. When the app waits on another thread, this one gets the same policy as the waiting one, for the same
+// period, and its own back when the option is off, it stops submitting, or the session ends.
+void Session::UpdateSubmitThread()
+{
+    // As read by the last xrWaitFrame (no second copy of the config per frame).
+    const bool enabled = frameThreadsTimeConstraint_.load(std::memory_order_relaxed);
+    const std::chrono::nanoseconds period{framePeriodNs_.load(std::memory_order_relaxed)};
+    const std::thread::id caller = std::this_thread::get_id();
+    std::scoped_lock lock(pacingThreadMutex_);
+    // The waiting thread has its policy from UpdatePacingThread; nothing more for it here.
+    const bool wanted = enabled && period.count() > 0 && caller != pacingThread_.thread;
+    switch (oxrsys::pacing_thread::Decide(submitThread_, wanted, caller, period))
+    {
+        case oxrsys::pacing_thread::Action::Keep:
+            return;
+        case oxrsys::pacing_thread::Action::Restore:
+            RestoreSubmitThreadLocked();
+            return;
+        case oxrsys::pacing_thread::Action::Move:
+            RestoreSubmitThreadLocked();
+            [[fallthrough]];
+        case oxrsys::pacing_thread::Action::Promote:
+            submitThreadSaved_ = oxrsys::runtime_platform::SaveCurrentThreadPolicy();
+            [[fallthrough]];
+        case oxrsys::pacing_thread::Action::Retune:
+            break;
+    }
+    const bool ok = oxrsys::runtime_platform::SetCurrentThreadRealtime(period);
+    submitThread_ = {caller, period};
+    spdlog::info("LAB rtthreads thread=app_submit period_us={} applied={}", period.count() / 1000, ok ? 1 : 0);
+}
+
+void Session::RestoreSubmitThreadLocked()
+{
+    if (submitThread_.thread == std::thread::id{})
+    {
+        return;
+    }
+    const bool ok = oxrsys::runtime_platform::RestoreThreadPolicy(submitThreadSaved_);
+    submitThread_ = {};
+    spdlog::info("LAB rtthreads app_submit previous policy restored={}", ok);
 }
 
 void Session::RestorePacingThreadLocked()
@@ -793,6 +851,8 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
     {
         return XR_ERROR_LAYER_INVALID;
     }
+
+    UpdateSubmitThread();
 
     // Extract submitted eye sources for streaming. Missing streaming sources do
     // not invalidate the OpenXR frame; they only skip this frame's video encode.

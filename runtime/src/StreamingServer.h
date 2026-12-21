@@ -25,6 +25,7 @@
 #include "PhaseLock.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
+#include "FrameThreadPolicy.h"
 #include "KeyframeRequestPolicy.h"
 #include "NackRetransmitCache.h"
 #include "StreamingAbr.h"
@@ -668,6 +669,10 @@ private:
     std::thread tcpTrackingThread_;
     std::thread tcpSpatialThread_;
     std::thread samplePhaseThread_;
+    // frame_threads_time_constraint (lab), from the config when Start runs: the encode and video send threads set a
+    // time-constraint policy for the current refresh rate on themselves (KeepFrameThreadTimeConstraint).
+    std::atomic<bool> frameThreadsTimeConstraint_{false};
+    void KeepFrameThreadTimeConstraint(oxrsys::frame_threads::ThreadState& state, const char* name);
     std::atomic<bool> running_{false};
     StreamingFrameQueue frameQueue_;
     std::shared_ptr<PacketDispatchState> packetDispatchState_;

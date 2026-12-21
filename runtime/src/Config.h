@@ -65,6 +65,11 @@ struct ConfigValues
     // this much earlier, and the motion-to-photon latency grows by as much. A Mac hiccup shorter than the extra no longer
     // costs a repeat. 0 = the lock of before. Read when streaming starts.
     int phaseMarginExtraUs = 0;
+    // frame_threads_time_constraint (lab): give the threads on the per-frame path a Mach time-constraint (realtime)
+    // policy at the display period: the runtime's encode thread (frame queue, compositor, encoder feed) and video send
+    // thread, and the app threads that wait in xrWaitFrame and submit in xrEndFrame (as pacing_thread = "realtime"
+    // does for the waiting one). Off by default. Read when streaming starts (runtime threads) and per frame (app threads).
+    bool frameThreadsTimeConstraint = false;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

@@ -103,6 +103,12 @@ phase_sync_target_fixed = false
 # the latency grows by as much. The log's phase_sync line shows target_extra=. 0 = off.
 phase_margin_extra_us = 0
 
+# Lab: a Mach time-constraint (realtime) policy, period = the display period, for the threads on the per-frame path:
+# the runtime's encode thread (compositor and encoder feed) and video send thread at computation 1/4 and constraint
+# 1/2 of the period, preemptible; and the app's xrWaitFrame and xrEndFrame threads as pacing_thread = "realtime" sets
+# them. VideoToolbox's and Metal's own callback threads cannot be set. The log shows "LAB rtthreads on n=..".
+frame_threads_time_constraint = false
+
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
 # that read instead of a random 0-2.8 ms before it. Without such a client nothing is sent. Re-read every frame.

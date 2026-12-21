@@ -345,6 +345,14 @@ private:
     std::mutex pacingThreadMutex_;
     void UpdatePacingThread(std::chrono::nanoseconds framePeriod);
     void RestorePacingThreadLocked();
+    // frame_threads_time_constraint (lab): the app thread that calls xrEndFrame, when it is not the one that waits
+    // (that one is the pacing thread above), gets the same policy; guarded by pacingThreadMutex_.
+    oxrsys::pacing_thread::Promoted submitThread_;
+    oxrsys::runtime_platform::SavedThreadPolicy submitThreadSaved_;
+    std::atomic<int64_t> framePeriodNs_{0};                  // the period of the last xrWaitFrame
+    std::atomic<bool> frameThreadsTimeConstraint_{false};    // the option, as the last xrWaitFrame read it
+    void UpdateSubmitThread();
+    void RestoreSubmitThreadLocked();
 
     std::vector<DebugUtilsLabelState> debugUtilsLabelRegions_;
     std::optional<DebugUtilsLabelState> debugUtilsInsertedLabel_;
