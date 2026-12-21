@@ -205,9 +205,14 @@ app_alpha_blend_passthrough = false
 # Occlusion is enabled only when a compatible depth or scene source is available.
 occlusion_mode = "off"
 
-# Reserved for headset speaker audio. The runtime does not advertise audio until
-# a platform capture/playback path is attached.
+# Plays the application's sound in the headset. Only over USB ADB (transport "usb_adb"; adb reverse
+# also needs port 9947), and only for an application that hands its sound to the runtime (see
+# docs/protocol.md, "Audio Stream"). Read when streaming starts.
 headset_audio = false
+
+# While the headset plays the sound, ask the application to silence its own output on the Mac, so
+# that it is not heard twice.
+headset_audio_mute_mac = true
 
 [spatial]
 # Spatial features are off by default until a headset client reports support.

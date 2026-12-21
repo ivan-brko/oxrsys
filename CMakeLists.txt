@@ -247,6 +247,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPacketPacer.cpp
     tests/TestPhaseLock.cpp
     tests/TestAudioFraming.cpp
+    tests/TestHeadsetAudio.cpp
     tests/TestKeepWarm.cpp
     tests/TestQuestAudioBuffer.cpp
     tests/TestSamplePhase.cpp
@@ -284,6 +285,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/LabRecorder.cpp
     runtime/src/PacketPacer.cpp
     runtime/src/PhaseLock.cpp
+    runtime/src/HeadsetAudio.cpp
     runtime/src/KeepWarm.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp

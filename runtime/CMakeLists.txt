@@ -22,6 +22,7 @@ add_library(oxrsys_runtime SHARED
     src/HandTracker.cpp
     src/StreamingServer.cpp
     src/PhaseLock.cpp
+    src/HeadsetAudio.cpp
     src/KeepWarm.cpp
     src/LinkServer.cpp
     src/LinkHomeBridge.cpp
@@ -89,7 +90,7 @@ target_link_libraries(oxrsys_runtime PRIVATE
     "-framework Network"
 )
 
-# Only export the negotiation entry point.
+# Only export the negotiation entry point and the functions that take the application's sound.
 set_target_properties(oxrsys_runtime PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     OBJCXX_VISIBILITY_PRESET hidden

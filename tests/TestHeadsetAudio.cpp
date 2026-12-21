@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MPL-2.0
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "HeadsetAudio.h"
+
+#include <AudioFraming.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <numbers>
+#include <thread>
+#include <vector>
+
+using namespace oxrsys::headset_audio;
+namespace runtime_socket = oxrsys::runtime_socket;
+
+namespace
+{
+
+int64_t NowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool Eventually(const std::function<bool()>& condition, std::chrono::seconds timeout = std::chrono::seconds(10))
+{
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    while (!condition())
+    {
+        if (std::chrono::steady_clock::now() > end)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// A listener on 127.0.0.1 with a free port, never the real one: a runtime may be streaming on this Mac.
+runtime_socket::SocketHandle Listen(sockaddr_in& address)
+{
+    const runtime_socket::SocketHandle socket = runtime_socket::Create(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(runtime_socket::IsValid(socket));
+    address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    REQUIRE(bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    REQUIRE(listen(socket, 1) == 0);
+    REQUIRE(getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    REQUIRE(address.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    return socket;
+}
+
+class Headset
+{
+public:
+    explicit Headset(const sockaddr_in& address, int receiveBuffer = 0)
+        : socket_(runtime_socket::Create(AF_INET, SOCK_STREAM, 0)), reader_(std::make_unique<oxr::audio::RecordReader>())
+    {
+        if (receiveBuffer > 0)
+        {
+            setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer));
+        }
+        REQUIRE(connect(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+        runtime_socket::SetNonBlocking(socket_, true);
+    }
+    ~Headset() { Close(); }
+
+    void Close() { runtime_socket::Close(socket_); }
+
+    struct Record
+    {
+        std::vector<float> samples;
+        int64_t timeNs = 0;
+    };
+
+    // Takes what is there. False when the server has closed the connection.
+    bool Receive()
+    {
+        uint8_t bytes[4096];
+        for (;;)
+        {
+            const int received = runtime_socket::Receive(socket_, bytes, sizeof(bytes), 0);
+            if (received <= 0)
+            {
+                return received < 0 && runtime_socket::IsInterruptedOrWouldBlock();
+            }
+            REQUIRE(reader_->Feed(bytes, static_cast<size_t>(received),
+                                  [&](const float* samples, uint32_t frames, int64_t timeNs) {
+                                      records.push_back({{samples, samples + 2 * frames}, timeNs});
+                                  }));
+        }
+    }
+
+    std::vector<Record> records;
+
+private:
+    runtime_socket::SocketHandle socket_;
+    std::unique_ptr<oxr::audio::RecordReader> reader_;
+};
+
+struct Fixture
+{
+    explicit Fixture(bool muteMac = true)
+    {
+        const runtime_socket::SocketHandle listenSocket = Listen(address);
+        server.Start(listenSocket, muteMac);
+    }
+
+    // Hands over blocks as an audio thread would, until the condition holds.
+    bool SubmitUntil(const std::function<bool()>& condition, uint32_t frames = 256, uint32_t rateHz = 48000)
+    {
+        const std::vector<float> block(2 * frames, 0.25f);
+        return Eventually([&] {
+            queue->Submit(block.data(), frames, 2, rateHz, NowNs());
+            return condition();
+        });
+    }
+
+    std::unique_ptr<CaptureQueue> queue = std::make_unique<CaptureQueue>();
+    sockaddr_in address = {};
+    Server server{*queue};
+};
+
+} // namespace
+
+// ─── Queue ───────────────────────────────────────────────────────────────────
+
+TEST_CASE("Without headset_audio the application's functions do nothing", "[audio]")
+{
+    const std::vector<float> block(2 * 256, 0.25f);
+    CHECK(oxrsysAudioState() == 0);
+    CHECK(oxrsysAudioSubmit(block.data(), 256, 2, 48000) == 0);
+    CHECK(ApplicationQueue().Front() == nullptr);
+    CHECK(ApplicationQueue().DroppedFrames() == 0);
+}
+
+TEST_CASE("Sound is only taken while a headset listens", "[audio]")
+{
+    auto queue = std::make_unique<CaptureQueue>();
+    const std::vector<float> block(2 * 256, 0.25f);
+    queue->SetState(kEnabled);
+    CHECK(queue->Submit(block.data(), 256, 2, 48000, 1) == kEnabled);
+    CHECK(queue->Front() == nullptr);
+    queue->SetState(kEnabled | kHeadsetListens | kMuteMac);
+    CHECK(queue->Submit(block.data(), 256, 2, 48000, 1) == (kEnabled | kHeadsetListens | kMuteMac));
+    CHECK(queue->Front() != nullptr);
+}
+
+TEST_CASE("Blocks keep their samples, rate and time", "[audio]")
+{
+    auto queue = std::make_unique<CaptureQueue>();
+    queue->SetState(kEnabled | kHeadsetListens);
+    std::vector<float> stereo(2 * 5000);
+    for (size_t i = 0; i < stereo.size(); ++i)
+    {
+        stereo[i] = static_cast<float>(i);
+    }
+    queue->Submit(stereo.data(), 5000, 2, 48000, 1'000'000'000); // longer than a block
+    uint32_t frames = 0;
+    for (const uint32_t expected : {2048u, 2048u, 904u})
+    {
+        const CaptureQueue::Block* block = queue->Front();
+        REQUIRE(block != nullptr);
+        CHECK(block->frames == expected);
+        CHECK(block->sampleRateHz == 48000);
+        CHECK(block->captureNs == 1'000'000'000 + static_cast<int64_t>(frames) * 1'000'000'000 / 48000);
+        CHECK(std::equal(block->samples.begin(), block->samples.begin() + 2 * expected, stereo.begin() + 2 * frames));
+        frames += expected;
+        queue->Pop();
+    }
+    CHECK(queue->Front() == nullptr);
+
+    queue->Submit(stereo.data(), 3, 1, 44100, 5); // mono plays on both sides
+    REQUIRE(queue->Front() != nullptr);
+    CHECK(queue->Front()->frames == 3);
+    CHECK(queue->Front()->sampleRateHz == 44100);
+    const std::vector<float> both(queue->Front()->samples.begin(), queue->Front()->samples.begin() + 6);
+    CHECK(both == std::vector<float>{0, 0, 1, 1, 2, 2});
+}
+
+TEST_CASE("A format that cannot be sent is refused, and the Mac keeps playing it", "[audio]")
+{
+    auto queue = std::make_unique<CaptureQueue>();
+    queue->SetState(kEnabled | kHeadsetListens | kMuteMac);
+    const std::vector<float> block(8 * 256, 0.25f);
+    CHECK(queue->Submit(block.data(), 256, 6, 48000, 1) == (kEnabled | kHeadsetListens));
+    CHECK(queue->Submit(block.data(), 256, 0, 48000, 1) == (kEnabled | kHeadsetListens));
+    CHECK(queue->Submit(block.data(), 256, 2, 8000, 1) == (kEnabled | kHeadsetListens));
+    CHECK(queue->Submit(block.data(), 256, 2, 384000, 1) == (kEnabled | kHeadsetListens));
+    CHECK(queue->RefusedBlocks() == 4);
+    queue->Submit(nullptr, 256, 2, 48000, 1);
+    queue->Submit(block.data(), 0, 2, 48000, 1);
+    CHECK(queue->Front() == nullptr);
+}
+
+TEST_CASE("A full queue drops the newest sound and never waits", "[audio]")
+{
+    auto queue = std::make_unique<CaptureQueue>();
+    queue->SetState(kEnabled | kHeadsetListens);
+    std::vector<float> block(2 * 256);
+    for (int number = 0; number < 100; ++number)
+    {
+        std::fill(block.begin(), block.end(), static_cast<float>(number));
+        queue->Submit(block.data(), 256, 2, 48000, number);
+    }
+    CHECK(queue->DroppedFrames() == (100 - CaptureQueue::kBlocks) * 256);
+    for (size_t number = 0; number < CaptureQueue::kBlocks; ++number)
+    {
+        REQUIRE(queue->Front() != nullptr);
+        CHECK(queue->Front()->captureNs == static_cast<int64_t>(number));
+        CHECK(queue->Front()->samples[511] == static_cast<float>(number));
+        queue->Pop();
+    }
+    CHECK(queue->Front() == nullptr);
+}
+
+// ─── Server ──────────────────────────────────────────────────────────────────
+
+TEST_CASE("The headset gets the application's blocks with their times", "[audio]")
+{
+    Fixture fixture;
+    CHECK(fixture.server.Running());
+    CHECK(fixture.queue->State() == kEnabled);
+    CHECK_FALSE(fixture.server.HeadsetListens());
+
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens | kMuteMac));
+
+    std::map<int64_t, float> submitted;
+    std::vector<float> block(2 * 512);
+    REQUIRE(Eventually([&] {
+        const float value = static_cast<float>(submitted.size()) / 4096.0f;
+        for (size_t frame = 0; frame < 512; ++frame)
+        {
+            block[2 * frame] = value;
+            block[2 * frame + 1] = -value;
+        }
+        const int64_t nowNs = NowNs();
+        submitted[nowNs] = value;
+        fixture.queue->Submit(block.data(), 512, 2, 48000, nowNs);
+        REQUIRE(headset.Receive());
+        return headset.records.size() >= 50;
+    }));
+    int64_t last = 0;
+    for (const Headset::Record& record : headset.records)
+    {
+        REQUIRE(submitted.count(record.timeNs) == 1);
+        CHECK(record.timeNs > last);
+        last = record.timeNs;
+        REQUIRE(record.samples.size() == 2 * 512);
+        CHECK(record.samples[0] == submitted[record.timeNs]);
+        CHECK(record.samples[1023] == -submitted[record.timeNs]);
+    }
+    CHECK(fixture.server.GetTotals().sentFrames >= 50 * 512);
+}
+
+TEST_CASE("Muting the Mac is an option", "[audio]")
+{
+    Fixture fixture(false);
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    CHECK(fixture.queue->State() == (kEnabled | kHeadsetListens));
+}
+
+TEST_CASE("The Mac plays its sound again when the headset has gone, and it can come back", "[audio]")
+{
+    Fixture fixture;
+    for (int round = 0; round < 3; ++round)
+    {
+        Headset headset(fixture.address);
+        REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+        REQUIRE(fixture.SubmitUntil([&] {
+            REQUIRE(headset.Receive());
+            return !headset.records.empty();
+        }));
+        headset.Close();
+        // Noticed even when the application is silent.
+        REQUIRE(Eventually([&] { return fixture.queue->State() == kEnabled; }));
+    }
+}
+
+TEST_CASE("A new headset connection takes over from one that hangs", "[audio]")
+{
+    Fixture fixture;
+    Headset hanging(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    Headset fresh(fixture.address);
+    CHECK(fixture.SubmitUntil([&] {
+        REQUIRE(fresh.Receive());
+        return !fresh.records.empty();
+    }));
+    CHECK(Eventually([&] { return !hanging.Receive(); }));
+}
+
+TEST_CASE("Sound from before the headset connected is not sent", "[audio]")
+{
+    Fixture fixture;
+    const std::vector<float> block(2 * 256, 0.25f);
+    fixture.queue->Submit(block.data(), 256, 2, 48000, NowNs());
+    const int64_t connectNs = NowNs();
+    Headset headset(fixture.address);
+    REQUIRE(fixture.SubmitUntil([&] {
+        REQUIRE(headset.Receive());
+        return !headset.records.empty();
+    }));
+    CHECK(headset.records[0].timeNs >= connectNs);
+}
+
+TEST_CASE("A headset that reads nothing costs sound, not time", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address, 4096);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    // Submit never waits for the link: a thousand calls with a standing link take less than the sound that they hold.
+    const std::vector<float> block(2 * 1024, 0.25f);
+    const int64_t startNs = NowNs();
+    for (int i = 0; i < 1000; ++i)
+    {
+        fixture.queue->Submit(block.data(), 1024, 2, 48000, NowNs());
+    }
+    CHECK(NowNs() - startNs < 5'000'000'000);
+    CHECK(fixture.queue->DroppedFrames() > 0);
+    // The connection ends, so that what has piled up in the link is not played late.
+    CHECK(fixture.SubmitUntil([&] { return fixture.server.GetTotals().droppedBlocks > 0 ||
+                                           !fixture.server.HeadsetListens(); }));
+    CHECK(fixture.SubmitUntil([&] { return !fixture.server.HeadsetListens(); }));
+
+    // The next connection works at once.
+    Headset fresh(fixture.address);
+    CHECK(fixture.SubmitUntil([&] {
+        REQUIRE(fresh.Receive());
+        return !fresh.records.empty();
+    }));
+}
+
+TEST_CASE("Stopping ends at once, also with a headset that reads nothing", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address, 4096);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    const std::vector<float> block(2 * 1024, 0.25f);
+    for (int i = 0; i < 64; ++i)
+    {
+        fixture.queue->Submit(block.data(), 1024, 2, 48000, NowNs());
+    }
+    const int64_t startNs = NowNs();
+    fixture.server.Stop();
+    CHECK(NowNs() - startNs < 2'000'000'000);
+    CHECK_FALSE(fixture.server.Running());
+    CHECK(fixture.queue->State() == 0);
+    CHECK(Eventually([&] { return !headset.Receive(); }));
+    // The port is closed, and stopping twice is harmless.
+    fixture.server.Stop();
+    const runtime_socket::SocketHandle late = runtime_socket::Create(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(late, reinterpret_cast<const sockaddr*>(&fixture.address), sizeof(fixture.address)) != 0);
+    close(late);
+}
+
+TEST_CASE("44.1 kHz arrives as 48 kHz without gaps", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    std::vector<float> block(2 * 441);
+    uint64_t frame = 0;
+    size_t sent = 0;
+    size_t got = 0;
+    for (int number = 0; number < 100; ++number)
+    {
+        for (size_t i = 0; i < 441; ++i, ++frame)
+        {
+            const double phase = 2.0 * std::numbers::pi * 441.0 * static_cast<double>(frame) / 44100.0;
+            block[2 * i] = block[2 * i + 1] = static_cast<float>(0.5 * std::sin(phase));
+        }
+        fixture.queue->Submit(block.data(), 441, 2, 44100, NowNs());
+        ++sent;
+        // One at a time: a late machine must not make this test drop old blocks.
+        REQUIRE(Eventually([&] {
+            REQUIRE(headset.Receive());
+            return headset.records.size() == sent || fixture.server.GetTotals().droppedBlocks > 0;
+        }));
+    }
+    if (fixture.server.GetTotals().droppedBlocks > 0)
+    {
+        SKIP("this Mac was too busy: a block became old before it was sent");
+    }
+    std::vector<float> left;
+    for (const Headset::Record& record : headset.records)
+    {
+        got += record.samples.size() / 2;
+        for (size_t i = 0; i < record.samples.size(); i += 2)
+        {
+            left.push_back(record.samples[i]);
+        }
+    }
+    CHECK(got >= 47999);
+    CHECK(got <= 48001);
+    float largestStep = 0.0f;
+    float loudest = 0.0f;
+    for (size_t i = 200; i < left.size(); ++i)
+    {
+        largestStep = std::max(largestStep, std::abs(left[i] - left[i - 1]));
+        loudest = std::max(loudest, std::abs(left[i]));
+    }
+    CHECK(largestStep < 0.0291f); // 0.5 * 2 pi * 441 / 48000 = 0.0289
+    CHECK(loudest > 0.498f);
+    CHECK(loudest < 0.502f);
+}
