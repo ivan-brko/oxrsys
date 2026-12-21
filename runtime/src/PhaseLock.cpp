@@ -79,6 +79,16 @@ Controller::Controller(Settings settings) : settings_(settings)
         settings_.minTargetNs = settings_.maxTargetNs = targetNs_;
     }
     settings_.targetExtraNs = std::clamp<int64_t>(settings_.targetExtraNs, 0, Settings::maxTargetExtraNs);
+    extraNs_ = settings_.targetExtraNs;
+    if (settings_.margin.enabled)
+    {
+        settings_.margin = Sanitized(settings_.margin);
+        settings_.margin.slewNs = std::min(settings_.margin.slewNs, std::max<int64_t>(settings_.maxStepNs, 1));
+        extraNs_ = std::clamp(settings_.targetExtraNs, settings_.margin.minNs, settings_.margin.maxNs);
+        margin_ = MarginController(settings_.margin, extraNs_);
+        workScratch_.reserve(kSent);
+    }
+    marginStartNs_ = extraNs_;
     phases_.reserve(settings_.window);
     leads_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
@@ -524,12 +534,12 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     return false;
 }
 
-void Controller::NoteSent(int64_t presentationTimeNs)
+void Controller::NoteSent(int64_t presentationTimeNs, int64_t sentNs, bool keyframe)
 {
     std::lock_guard<std::mutex> lock(pendingMutex_);
     if (presentationTimeNs > 0 && pendingSent_.size() < kMaxPending)
     {
-        pendingSent_.push_back(presentationTimeNs);
+        pendingSent_.push_back({presentationTimeNs, sentNs, keyframe});
     }
 }
 
@@ -600,13 +610,14 @@ bool Controller::AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const
 
 bool Controller::OffsetAt(int64_t timeNs, int64_t* offsetNs) const
 {
-    // The newest frame that began before the picture was submitted.
+    // The newest frame that began before the picture was submitted. Where the grid was then: the lock's moves and the
+    // adaptive margin's (0 without it).
     for (size_t i = 0; i < historyCount_; ++i)
     {
         const HistoryEntry& entry = history_[(historyNext_ + kHistory - 1 - i) % kHistory];
         if (entry.frameNs <= timeNs)
         {
-            *offsetNs = entry.offsetNs;
+            *offsetNs = entry.offsetNs + entry.marginMoveNs;
             return true;
         }
     }
@@ -683,12 +694,13 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         int64_t sentIn = 0;
         for (size_t i = 0; i < sentCount_; ++i)
         {
-            const int64_t sent = sent_[(sentNext_ + kSent - 1 - i) % kSent];
+            const int64_t sent = sent_[(sentNext_ + kSent - 1 - i) % kSent].stampNs;
             sentIn += sent > lastShownNs_ && sent <= report.presentationTimeNs ? 1 : 0;
         }
         unsent = static_cast<uint32_t>(
             std::clamp<int64_t>(slots - sentIn, 0, static_cast<int64_t>(report.refreshes) - 1));
     }
+    const int64_t previousShownNs = lastShownNs_;
     lastShownNs_ = std::max(lastShownNs_, report.presentationTimeNs);
     if (!freeze)
     {
@@ -701,6 +713,16 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     // only without a repeat: a picture that came too late after a repeat is already counted by that repeat.
     const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
     stats_.skippedWakes += skipped ? 1 : 0;
+    // Adaptive margin: a miss of a frame the Mac sent, taken while locked (not in a hold, when the headset moves its wake
+    // and the lock follows): a repeated refresh, a picture decoded after its wake, or one that skipped a wake. `late` is
+    // never true once the aim is half a period or more (Wrap's range): a picture late for its wake then looks like an
+    // early one. The first picture of a run of late ones still comes with a repeated refresh, so the margin loses only
+    // the rest of the run.
+    if (settings_.margin.enabled && locked_ && !holdActive_ && !freeze &&
+        (report.refreshes - 1 > unsent || late || skipped))
+    {
+        margin_.OnMiss(report.presentationTimeNs, ClassifyMarginMiss(report.presentationTimeNs, previousShownNs));
+    }
     skipped_[repeatNext_] = skipped ? 1 : 0;
     // How long it waited for the wake that showed it (see AdaptTarget).
     margins_[repeatNext_] = report.decodedBeforeWakeNs;
@@ -874,7 +896,17 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
 int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
 {
     ++stats_.frames;
-    history_[historyNext_] = {frameNs, offsetNs_, explainedNs_};
+    history_[historyNext_] = {frameNs, offsetNs_, explainedNs_, marginMoveNs_};
+    if (settings_.margin.enabled)
+    {
+        // Time at each margin (gaps over a second, a paused app, count as a second).
+        if (marginLastFrameNs_ != 0 && frameNs > marginLastFrameNs_)
+        {
+            const size_t bucket = std::min<size_t>(static_cast<size_t>(extraNs_ / kMarginBucketNs), kMarginBuckets - 1);
+            marginTimeNs_[bucket] += std::min<int64_t>(frameNs - marginLastFrameNs_, 1'000'000'000);
+        }
+        marginLastFrameNs_ = frameNs;
+    }
     historyNext_ = (historyNext_ + 1) % kHistory;
     historyCount_ = std::min(historyCount_ + 1, kHistory);
 
@@ -909,8 +941,14 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         stats_.invalidLeads += pendingInvalidLeads_;
         pendingInvalidLeads_ = 0;
     }
-    for (int64_t sent : drainingSent_)
+    for (Sent sent : drainingSent_)
     {
+        if (settings_.margin.enabled && sent.sentNs > 0)
+        {
+            // The Mac's work on it: from the start of the grid frame it was taken in to its send.
+            const HistoryEntry* frame = HistoryAt(sent.stampNs);
+            sent.workNs = frame != nullptr && sent.sentNs >= frame->frameNs ? sent.sentNs - frame->frameNs : -1;
+        }
         sent_[sentNext_] = sent;
         sentNext_ = (sentNext_ + 1) % kSent;
         sentCount_ = std::min(sentCount_ + 1, kSent);
@@ -968,7 +1006,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     const size_t count = std::min(phases_.size(), errors.size());
     for (size_t i = 0; i < count; ++i)
     {
-        errors[i] = Wrap(phases_[i].valueNs - offsetNs_ - AimNs(), periodNs);
+        errors[i] = Wrap(phases_[i].valueNs - (offsetNs_ + marginMoveNs_) - AimNs(), periodNs);
     }
     std::nth_element(errors.begin(), errors.begin() + count / 2, errors.begin() + count);
     const int64_t errorNs = errors[count / 2];
@@ -991,7 +1029,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     if (holdActive_)
     {
         // The median phase of the reports without the moves: errors are taken against offset + target.
-        if (TrackHold(frameNs, errorNs + offsetNs_ + AimNs(), periodNs))
+        if (TrackHold(frameNs, errorNs + offsetNs_ + marginMoveNs_ + AimNs(), periodNs))
         {
             return 0;
         }
@@ -1013,7 +1051,17 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         patient ? std::min(settings_.maxStepNs,
                            std::llround(settings_.fineGain * static_cast<double>(settings_.fineErrorNs)))
                 : settings_.maxStepNs;
-    const int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -maxStepNs, maxStepNs);
+    int64_t step = std::clamp<int64_t>(std::llround(StepFor(errorNs, settled)), -maxStepNs, maxStepNs);
+    // Adaptive margin: the aim moves by marginDelta towards the wanted margin, and the grid by -marginDelta with it (fed
+    // forward: the error stays what it is). The lock's own step makes room so that the frame's whole move, step -
+    // marginDelta, stays within maxStep.
+    int64_t marginDeltaNs = 0;
+    if (settings_.margin.enabled)
+    {
+        marginDeltaNs = std::clamp(margin_.WantedNs() - extraNs_, -settings_.margin.slewNs, settings_.margin.slewNs);
+        step = std::clamp(step, std::max(-maxStepNs, marginDeltaNs - settings_.maxStepNs),
+                          std::min(maxStepNs, marginDeltaNs + settings_.maxStepNs));
+    }
     const int64_t magnitudeNs = std::llabs(errorNs);
     const bool locked = magnitudeNs < settings_.lockedNs || (locked_ && magnitudeNs <= settings_.unlockedNs);
     if (Guard(frameNs, periodNs, offsetNs_ + step, locked))
@@ -1021,6 +1069,8 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         return 0;
     }
     offsetNs_ += step;
+    extraNs_ += marginDeltaNs;
+    marginMoveNs_ -= marginDeltaNs;
     if (!locked && locked_)
     {
         unlockedAtNs_ = frameNs;
@@ -1034,13 +1084,17 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
     stats_.errorMs = errorMs;
     stats_.errorKnown = true;
     statsErrorSeen_ = true;
-    stats_.movedMs += Ms(step);
+    stats_.movedMs += Ms(step - marginDeltaNs);
 
     if (state_ == State::Locked)
     {
         AdaptTarget(frameNs, periodNs); // may give up: then this frame's step is the last one until the retry
     }
-    return step;
+    if (settings_.margin.enabled)
+    {
+        margin_.Update(frameNs, extraNs_); // the wanted margin, for the next frames
+    }
+    return step - marginDeltaNs;
 }
 
 void Controller::ResetGrid()
@@ -1048,6 +1102,7 @@ void Controller::ResetGrid()
     historyCount_ = 0;
     historyNext_ = 0;
     offsetNs_ = 0;
+    marginMoveNs_ = 0; // the margin stays: a new grid is acquired at the aim with it
     phases_.clear();
     phaseNext_ = 0;
     newestArrivalNs_ = 0;
@@ -1064,7 +1119,17 @@ Stats Controller::TakeStats()
     Stats out = stats_;
     out.state = state_;
     out.targetMs = Ms(targetNs_);
-    out.targetExtraMs = Ms(settings_.targetExtraNs);
+    out.targetExtraMs = Ms(extraNs_);
+    if (settings_.margin.enabled)
+    {
+        const MarginController::Counters& totals = margin_.Totals();
+        out.marginAdaptive = true;
+        out.marginWantedMs = Ms(margin_.WantedNs());
+        out.marginUps = totals.ups - marginTaken_.ups;
+        out.marginDowns = totals.downs - marginTaken_.downs;
+        out.marginMisses = totals.counted - marginTaken_.counted;
+        marginTaken_ = totals;
+    }
     out.targetFixed = settings_.targetFixed;
     out.offsetMs = Ms(offsetNs_);
     out.lastGiveUp = lastGiveUp_;
@@ -1076,6 +1141,61 @@ Stats Controller::TakeStats()
     out.explainedMs = Ms(explainedNs_);
     stats_ = {};
     statsErrorSeen_ = false;
+    return out;
+}
+
+MissKind Controller::ClassifyMarginMiss(int64_t presentationTimeNs, int64_t previousShownNs)
+{
+    // The culprits: the frames sent after the picture shown before, up to this one (one of them was late: overtaken,
+    // or this one itself). Their largest work over the median work of the frames sent lately.
+    bool keyframe = false, known = false;
+    int64_t worstNs = 0;
+    workScratch_.clear();
+    for (size_t i = 0; i < sentCount_; ++i)
+    {
+        const Sent& sent = sent_[(sentNext_ + kSent - 1 - i) % kSent];
+        if (sent.workNs >= 0)
+        {
+            workScratch_.push_back(sent.workNs);
+        }
+        // The reports carry the stamps in microseconds: a sent frame is the one reported when it is within 1 us below.
+        const bool upToThis = sent.stampNs < presentationTimeNs + 1000;
+        const bool afterShown =
+            previousShownNs > 0 ? sent.stampNs >= previousShownNs + 1000 : sent.stampNs >= presentationTimeNs;
+        if (!upToThis || !afterShown)
+        {
+            continue;
+        }
+        keyframe = keyframe || sent.keyframe;
+        if (sent.workNs >= 0)
+        {
+            worstNs = known ? std::max(worstNs, sent.workNs) : sent.workNs;
+            known = true;
+        }
+    }
+    int64_t excessNs = 0;
+    if (known && workScratch_.size() >= 16)
+    {
+        std::nth_element(workScratch_.begin(), workScratch_.begin() + static_cast<std::ptrdiff_t>(workScratch_.size() / 2),
+                         workScratch_.end());
+        excessNs = worstNs - workScratch_[workScratch_.size() / 2];
+    }
+    else
+    {
+        known = false; // too few to know the median
+    }
+    return ClassifyMiss(settings_.margin, keyframe, known, excessNs);
+}
+
+Controller::MarginSummary Controller::GetMarginSummary() const
+{
+    MarginSummary out;
+    out.enabled = settings_.margin.enabled;
+    out.appliedNs = extraNs_;
+    out.wantedNs = settings_.margin.enabled ? margin_.WantedNs() : extraNs_;
+    out.totals = margin_.Totals();
+    out.timeNs = marginTimeNs_;
+    out.marginMoveNs = marginMoveNs_;
     return out;
 }
 

@@ -583,6 +583,50 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseMarginExtraUs = std::clamp(val, 0, 5000);
             }
         }
+        else if (key == "phase_margin_adaptive")
+        {
+            values.phaseMarginAdaptive = ParseBool(value);
+        }
+        else if (key == "phase_margin_count_keyframes")
+        {
+            values.phaseMarginCountKeyframes = ParseBool(value);
+        }
+        else if (key.rfind("phase_margin_", 0) == 0 && key != "phase_margin_extra_us")
+        {
+            // The adaptive margin's integers (lab): name, field, range. Unknown phase_margin_ keys are ignored.
+            struct MarginKey
+            {
+                const char* name;
+                int ConfigValues::*field;
+                int lo;
+                int hi;
+            };
+            static const MarginKey kMarginKeys[] = {
+                {"phase_margin_min_us", &ConfigValues::phaseMarginMinUs, 0, 5000},
+                {"phase_margin_max_us", &ConfigValues::phaseMarginMaxUs, 0, 5000},
+                {"phase_margin_up_us", &ConfigValues::phaseMarginUpUs, 1, 5000},
+                {"phase_margin_up_misses", &ConfigValues::phaseMarginUpMisses, 1, 1000},
+                {"phase_margin_up_window_ms", &ConfigValues::phaseMarginUpWindowMs, 10, 10000},
+                {"phase_margin_down_us", &ConfigValues::phaseMarginDownUs, 0, 5000},
+                {"phase_margin_down_every_ms", &ConfigValues::phaseMarginDownEveryMs, 10, 60000},
+                {"phase_margin_down_max_misses", &ConfigValues::phaseMarginDownMaxMisses, 0, 1000},
+                {"phase_margin_quiet_ms", &ConfigValues::phaseMarginQuietMs, 0, 600000},
+                {"phase_margin_floor_hold_ms", &ConfigValues::phaseMarginFloorHoldMs, 0, 600000},
+                {"phase_margin_slew_us", &ConfigValues::phaseMarginSlewUs, 1, 100},
+                {"phase_margin_fixable_us", &ConfigValues::phaseMarginFixableUs, 0, 20000},
+                {"phase_margin_trial_ms", &ConfigValues::phaseMarginTrialMs, 0, 60000},
+                {"phase_margin_trial_keep_pct", &ConfigValues::phaseMarginTrialKeepPct, 0, 100},
+                {"phase_margin_revert_block_ms", &ConfigValues::phaseMarginRevertBlockMs, 0, 600000},
+            };
+            for (const MarginKey& marginKey : kMarginKeys)
+            {
+                int val;
+                if (key == marginKey.name && ParseInteger(value, val))
+                {
+                    values.*marginKey.field = std::clamp(val, marginKey.lo, marginKey.hi);
+                }
+            }
+        }
         else if (key == "keep_cpu_warm_pct")
         {
             int val;

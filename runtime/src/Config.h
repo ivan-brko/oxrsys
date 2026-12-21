@@ -65,6 +65,34 @@ struct ConfigValues
     // this much earlier, and the motion-to-photon latency grows by as much. A Mac hiccup shorter than the extra no longer
     // costs a repeat. 0 = the lock of before. Read when streaming starts.
     int phaseMarginExtraUs = 0;
+    // phase_margin_adaptive (lab, AdaptiveMargin.h): the extra is steered between phase_margin_min_us and
+    // phase_margin_max_us by the headset's misses, starting at phase_margin_extra_us (clamped into that range): up by
+    // phase_margin_up_us when phase_margin_up_misses misses come within phase_margin_up_window_ms, down by
+    // phase_margin_down_us every phase_margin_down_every_ms with at most phase_margin_down_max_misses misses in it, once
+    // phase_margin_quiet_ms have passed since the last raise; not back to a margin that failed for
+    // phase_margin_floor_hold_ms; the grid follows at phase_margin_slew_us per frame. Off: the fixed extra. Read when
+    // streaming starts.
+    bool phaseMarginAdaptive = false;
+    int phaseMarginMinUs = 1000;       // 0-5000
+    int phaseMarginMaxUs = 4000;       // min-5000
+    int phaseMarginUpUs = 1000;        // 1-5000
+    int phaseMarginUpMisses = 4;       // 1-1000
+    int phaseMarginUpWindowMs = 500;   // 10-10000
+    int phaseMarginDownUs = 100;       // 0-5000 (0: never down)
+    int phaseMarginDownEveryMs = 1000; // 10-60000
+    int phaseMarginDownMaxMisses = 2;  // 0-1000
+    int phaseMarginQuietMs = 3000;     // 0-600000
+    int phaseMarginFloorHoldMs = 30000; // 0-600000 (0: no floor)
+    int phaseMarginSlewUs = 100;       // 1-100 (the lock's max step)
+    // Misses that count (AdaptiveMargin.h): the culprit's Mac work at most phase_margin_fixable_us over the median (0:
+    // all), keyframes only with phase_margin_count_keyframes. A chain of raises is undone when, after holding it for
+    // phase_margin_trial_ms, the misses did not fall to phase_margin_trial_keep_pct % of those before; then no raise for
+    // phase_margin_revert_block_ms (doubling, up to 10 min).
+    int phaseMarginFixableUs = 4000;   // 0-20000
+    bool phaseMarginCountKeyframes = false;
+    int phaseMarginTrialMs = 5000;     // 0-60000 (0: no trial)
+    int phaseMarginTrialKeepPct = 50;  // 0-100
+    int phaseMarginRevertBlockMs = 60000; // 0-600000
     // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.

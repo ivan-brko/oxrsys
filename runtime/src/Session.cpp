@@ -564,9 +564,15 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                          stats.targetMs, stats.movedMs, stats.offsetMs, stats.reports, stats.used,
                          stats.unmatched, stats.periodMismatches, stats.invalid,
                          stats.repeatedRefreshes, stats.refreshes, stats.lateReports, stats.skippedWakes,
-                         fmt::format("{}{}{}{}{}", stats.targetExtraMs > 0.0
-                                                       ? fmt::format(" target_extra={:.2f}ms", stats.targetExtraMs)
-                                                       : std::string(),
+                         fmt::format("{}{}{}{}{}{}", stats.targetExtraMs > 0.0
+                                                         ? fmt::format(" target_extra={:.2f}ms", stats.targetExtraMs)
+                                                         : std::string(),
+                                     stats.marginAdaptive
+                                         ? fmt::format(" margin_wanted={:.2f}ms margin_up={} margin_down={} "
+                                                       "margin_misses={}",
+                                                       stats.marginWantedMs, stats.marginUps, stats.marginDowns,
+                                                       stats.marginMisses)
+                                         : std::string(),
                                      stats.targetFixed ? " target_fixed=1" : "",
                                      stats.holding ? (stats.holdKind == oxrsys::phase_lock::HoldKind::Start
                                                                     ? " hold=start" : " hold=lead") : "",
@@ -580,6 +586,36 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                                            oxrsys::phase_lock::GiveUpReasonName(stats.lastGiveUp),
                                            stats.retryAtNs > nowNs ? (stats.retryAtNs - nowNs) / 1e9 : 0.0)
                              : std::string());
+            if (stats.marginAdaptive && nowNs - lastMarginSummaryNs_ >= 10'000'000'000)
+            {
+                // phase_margin_adaptive (lab): since the start, the time at each margin (0.25 ms buckets, only those
+                // with time) and the controller's counters.
+                lastMarginSummaryNs_ = nowNs;
+                const oxrsys::phase_lock::Controller::MarginSummary summary = phaseLock->GetMarginSummary();
+                std::string buckets;
+                int64_t totalNs = 0;
+                for (size_t i = 0; i < summary.timeNs.size(); ++i)
+                {
+                    totalNs += summary.timeNs[i];
+                    if (summary.timeNs[i] > 0)
+                    {
+                        buckets += fmt::format(
+                            "{}{:.2f}:{:.1f}", buckets.empty() ? "" : ",",
+                            static_cast<double>(i * oxrsys::phase_lock::Controller::kMarginBucketNs) / 1e6,
+                            static_cast<double>(summary.timeNs[i]) / 1e9);
+                    }
+                }
+                spdlog::info("LAB adaptive_margin summary margin_us={} wanted_us={} ups={} downs={} misses={} "
+                             "counted={} unknown={} unfixable={} keyframe={} kept={} reverts={} blocked={} "
+                             "lifted={} chains={} floor_holds={} saturated={} grid_move_us={} time_s={:.1f} at_ms={}",
+                             summary.appliedNs / 1000, summary.wantedNs / 1000, summary.totals.ups,
+                             summary.totals.downs, summary.totals.misses, summary.totals.counted,
+                             summary.totals.unknown, summary.totals.unfixable, summary.totals.keyframes,
+                             summary.totals.kept, summary.totals.reverts, summary.totals.blocked,
+                             summary.totals.lifted, summary.totals.chains,
+                             summary.totals.floorHolds, summary.totals.saturated, summary.marginMoveNs / 1000,
+                             static_cast<double>(totalNs) / 1e9, buckets.empty() ? "-" : buckets);
+            }
             if (stats.gaveUp > 0)
             {
                 spdlog::warn("OXRSys: phase_sync gave up ({}): the headset's reports did not follow the grid's moves; "
