@@ -66,6 +66,8 @@
 
 #pragma once
 
+#include "AdaptiveMargin.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -94,6 +96,14 @@ struct Settings
     // stream: min and max are both set to it, so there is no raise, no lower and no raise on trial. The repeats give-up
     // stays, as at the highest target: a lock that costs more than no lock still gives up. false: the adaptive target.
     bool targetFixed = false;
+    // Lab (phase_margin_adaptive, AdaptiveMargin.h): with margin.enabled the extra is not fixed but steered between
+    // margin.minNs and margin.maxNs by the misses, starting at targetExtraNs (clamped into that range). The grid follows a
+    // change of it at margin.slewNs per frame, fed forward (the step and the aim change together, so the lock's error
+    // does not jump and the lock stays locked), and the frame's whole move stays within maxStepNs. The guard (budget,
+    // no_lock, slide) judges the grid's offset less these moves: they are the Mac's own, bounded by maxNs - minNs, so
+    // the bound on the grid's moves grows by at most that. Meant with targetFixed (else the target adapts as well).
+    // disabled: the lock of before, frame by frame.
+    MarginSettings margin;
 
     int64_t targetStepNs = 250'000;
     double gain = 0.1;               // share of the estimated error corrected in one frame
@@ -246,7 +256,12 @@ struct Stats
     double errorMs = 0.0;          // last median error: positive = decoded earlier than the target
     double errorMinMs = 0.0, errorMaxMs = 0.0; // over the frames
     double targetMs = 0.0;         // the adapted target (without the extra)
-    double targetExtraMs = 0.0;    // Settings::targetExtraNs: the lock aims at targetMs + this
+    double targetExtraMs = 0.0;    // Settings::targetExtraNs: the lock aims at targetMs + this (adaptive: the margin now)
+    bool marginAdaptive = false;   // Settings::margin.enabled
+    double marginWantedMs = 0.0;   // adaptive: where the margin is going (targetExtraMs follows at the slew)
+    uint32_t marginUps = 0;        // adaptive, in this interval: raises, steps down and misses counted for them
+    uint32_t marginDowns = 0;
+    uint32_t marginMisses = 0;
     bool targetFixed = false;      // Settings::targetFixed: targetMs does not adapt
     double usableMs = 0.0;         // what a picture needs after its stamp, as the target's adaptation estimates it
     double lockedCostMs = 0.0;     // the repeats give-up's two sides (see AdaptTarget): wait + repeats x period
@@ -297,7 +312,23 @@ public:
     State CurrentState() const { return state_; }
     int64_t TargetNs() const { return targetNs_; }
     // What the median decodedBeforeWake is steered to: the adapted target plus Settings::targetExtraNs.
-    int64_t AimNs() const { return targetNs_ + settings_.targetExtraNs; }
+    int64_t AimNs() const { return targetNs_ + extraNs_; }
+    // Lab (Settings::margin): the margin the grid aims at now (the fixed extra when not adaptive), and the summary of the
+    // adaptive margin: time spent at each margin (buckets of kMarginBucketNs from 0) since the start, and its counters.
+    int64_t ExtraNs() const { return extraNs_; }
+    static constexpr int64_t kMarginBucketNs = 250'000;
+    static constexpr size_t kMarginBuckets = MarginSettings::kMaxMarginNs / kMarginBucketNs + 1;
+    struct MarginSummary
+    {
+        bool enabled = false;
+        int64_t appliedNs = 0;
+        int64_t wantedNs = 0;
+        MarginController::Counters totals;
+        std::array<int64_t, kMarginBuckets> timeNs = {}; // time with the applied margin in [i, i + 1) x bucket
+        int64_t marginMoveNs = 0; // the grid's moves made by margin changes since it was seeded (negative = earlier)
+    };
+    MarginSummary GetMarginSummary() const;
+    const MarginSettings& GetMarginSettings() const { return margin_.GetSettings(); }
     // The guard's references, for tests: the budget's anchor and the no_lock reference (both less the explained move).
     struct GuardReferences
     {
@@ -323,6 +354,7 @@ private:
         int64_t frameNs = 0;
         int64_t offsetNs = 0; // sum of the moves before this frame
         int64_t explainedNs = 0;
+        int64_t marginMoveNs = 0; // the moves the adaptive margin made before this frame (in the grid, not in offsetNs)
     };
     struct Phase
     {
@@ -447,6 +479,14 @@ private:
     int64_t leadStableNs_ = 0;       // the median lead when the last hold ended
     Stats stats_;
     bool statsErrorSeen_ = false;
+    // Adaptive margin (pacing thread; see Settings::margin).
+    int64_t extraNs_ = 0;            // the margin the lock aims at now: AimNs() = targetNs_ + extraNs_
+    int64_t marginMoveNs_ = 0;       // the grid's moves for margin changes since it was seeded: the grid is at
+                                     // offsetNs_ + marginMoveNs_ (offsetNs_ is what the guard judges)
+    MarginController margin_{MarginSettings{}, 0};
+    MarginController::Counters marginTaken_; // the totals at the last TakeStats
+    std::array<int64_t, kMarginBuckets> marginTimeNs_ = {};
+    int64_t marginLastFrameNs_ = 0;
 };
 
 } // namespace oxrsys::phase_lock

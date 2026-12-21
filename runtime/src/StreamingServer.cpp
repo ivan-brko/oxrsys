@@ -582,6 +582,23 @@ StreamingServer::StreamingServer()
     phaseSettings.targetExtraNs = static_cast<int64_t>(Config::Get().GetValues().phaseMarginExtraUs) * 1000;
     // phase_sync_target_fixed: the target stays at phase_sync_target_ms (no adaptation).
     phaseSettings.targetFixed = Config::Get().GetValues().phaseSyncTargetFixed;
+    // phase_margin_adaptive (lab): the extra is steered by the misses (AdaptiveMargin.h), starting at the extra above.
+    {
+        const ConfigValues& values = Config::Get().GetValues();
+        oxrsys::phase_lock::MarginSettings& margin = phaseSettings.margin;
+        margin.enabled = values.phaseMarginAdaptive;
+        margin.minNs = static_cast<int64_t>(values.phaseMarginMinUs) * 1000;
+        margin.maxNs = static_cast<int64_t>(values.phaseMarginMaxUs) * 1000;
+        margin.upStepNs = static_cast<int64_t>(values.phaseMarginUpUs) * 1000;
+        margin.upMisses = static_cast<uint32_t>(values.phaseMarginUpMisses);
+        margin.upWindowNs = static_cast<int64_t>(values.phaseMarginUpWindowMs) * 1'000'000;
+        margin.downStepNs = static_cast<int64_t>(values.phaseMarginDownUs) * 1000;
+        margin.downEveryNs = static_cast<int64_t>(values.phaseMarginDownEveryMs) * 1'000'000;
+        margin.downMaxMisses = static_cast<uint32_t>(values.phaseMarginDownMaxMisses);
+        margin.quietNs = static_cast<int64_t>(values.phaseMarginQuietMs) * 1'000'000;
+        margin.floorHoldNs = static_cast<int64_t>(values.phaseMarginFloorHoldMs) * 1'000'000;
+        margin.slewNs = static_cast<int64_t>(values.phaseMarginSlewUs) * 1000;
+    }
     phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
 }
 
@@ -845,6 +862,20 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
                   ip, renderWidth_, renderHeight_, refreshRateHz_);
     // keep_cpu_warm_pct (lab): last, so that no failure of Start can leave it running. Stop() ends it first thing,
     // and the destructor (which calls Stop) covers a server dropped without one.
+    if (phaseLock_ != nullptr && phaseLock_->GetMarginSettings().enabled)
+    {
+        // phase_margin_adaptive (lab): the controller's parameters as it uses them (clamped), and where it starts.
+        const oxrsys::phase_lock::MarginSettings& margin = phaseLock_->GetMarginSettings();
+        spdlog::info("LAB adaptive_margin on start_us={} min_us={} max_us={} up_us={} up_misses={} up_window_ms={} "
+                     "down_us={} down_every_ms={} down_max_misses={} quiet_ms={} floor_hold_ms={} slew_us={} "
+                     "target_ms={:.2f} target_fixed={}",
+                     std::clamp<int64_t>(static_cast<int64_t>(config.phaseMarginExtraUs) * 1000, margin.minNs, margin.maxNs) / 1000,
+                     margin.minNs / 1000, margin.maxNs / 1000, margin.upStepNs / 1000,
+                     margin.upMisses, margin.upWindowNs / 1'000'000, margin.downStepNs / 1000,
+                     margin.downEveryNs / 1'000'000, margin.downMaxMisses, margin.quietNs / 1'000'000,
+                     margin.floorHoldNs / 1'000'000, margin.slewNs / 1000, config.phaseSyncTargetMs,
+                     config.phaseSyncTargetFixed ? 1 : 0);
+    }
     if (config.keepCpuWarmPct > 0 && keepWarm_.Start(config.keepCpuWarmPct))
     {
         spdlog::info("LAB keepwarm pct={} period_us={} busy_us={}", config.keepCpuWarmPct,

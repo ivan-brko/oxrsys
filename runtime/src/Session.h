@@ -335,6 +335,7 @@ private:
     std::chrono::steady_clock::time_point nextFrameDeadline_{};
     std::chrono::nanoseconds pacingPeriod_{0};
     int64_t lastPhaseLockLogNs_ = 0; // the thread that waits in xrWaitFrame
+    int64_t lastMarginSummaryNs_ = 0; // the same thread: phase_margin_adaptive's summary, every 10 s
     void UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                          std::chrono::nanoseconds period,
                          bool gridSeeded);

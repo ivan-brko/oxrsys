@@ -74,6 +74,12 @@ struct Scenario
     int64_t pipelineStepMaxNs = 1'000'000;
     double appSkipShare = 0.0;       // the app submits no frame for this share of the grid's frames
     bool noteSent = false;           // the Mac tells the controller which frames it sent (Controller::NoteSent)
+    // Another app's GPU work (adaptive margin tests): from contentionFrom to contentionTo seconds, every
+    // contentionEvery-th frame of the grid is decoded contentionExtraNs later.
+    double contentionFromSeconds = -1.0;
+    double contentionToSeconds = -1.0;
+    int contentionEvery = 3;
+    int64_t contentionExtraNs = 0;
 };
 
 struct Result
@@ -92,6 +98,8 @@ struct Result
     std::vector<bool> adaptationIdle;     // the controller's AdaptationIdle() after each frame
     std::vector<int64_t> targets;         // the controller's TargetNs() after each frame
     std::vector<int64_t> wakeShift;       // the headset's wake-up shift at each frame (ramp and change)
+    std::vector<int64_t> extras;          // the controller's ExtraNs() after each frame (the margin it aims with)
+    std::vector<int64_t> repeatWakes;     // wake times of the refreshes without a new picture
     Controller* controller = nullptr;
 };
 
@@ -204,6 +212,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
             if (newest == nullptr)
             {
                 ++r.refreshesWithoutNewPicture;
+                r.repeatWakes.push_back(wake);
                 r.repeatsSince += measured ? 1 : 0;
             }
             else
@@ -284,6 +293,7 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         r.adaptationIdle.push_back(controller.AdaptationIdle());
         r.targets.push_back(controller.TargetNs());
         r.wakeShift.push_back(wakeShift(frameStart));
+        r.extras.push_back(controller.ExtraNs());
 
         if (nextPipelineStep >= 0 && frameStart >= nextPipelineStep)
         {
@@ -296,6 +306,12 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         if (s.tailShare > 0 && unit(rng) < s.tailShare)
         {
             delay += tail(rng);
+        }
+        if (s.contentionExtraNs > 0 && static_cast<double>(frameStart) / 1e9 >= s.contentionFromSeconds &&
+            static_cast<double>(frameStart) / 1e9 < s.contentionToSeconds &&
+            (r.steps.size() - 1) % static_cast<size_t>(s.contentionEvery) == 0)
+        {
+            delay += static_cast<double>(s.contentionExtraNs);
         }
         if (s.appSkipShare <= 0 || unit(rng) >= s.appSkipShare)
         {
@@ -2487,4 +2503,217 @@ TEST_CASE("Phase lock target fixed: the lock with min and max at the target, giv
             CHECK(fixed.TakeStats().lastGiveUp == GiveUpReason::Repeats);
         }
     }
+}
+
+// phase_margin_adaptive (lab/adaptive-margin, AdaptiveMargin.h): the extra is steered by the misses. Off, the lock is the
+// one of before (the golden traces above); on, against the simulated headset with an episode of another app's GPU work.
+namespace
+{
+
+Scenario ContentionScenario()
+{
+    Scenario s; // 120 Hz, a quiet pipeline, then 40 s of 30 Hz GPU contention (+3 ms on every third frame)
+    s.macPeriod = kPeriod120;
+    s.questPeriod = kPeriod120;
+    s.seconds = 160.0;
+    s.jitterMs = 0.35;
+    s.noteSent = true;
+    s.contentionFromSeconds = 60.0;
+    s.contentionToSeconds = 100.0;
+    s.contentionEvery = 3;
+    s.contentionExtraNs = 3'000'000;
+    s.seed = 11;
+    return s;
+}
+
+Settings FixedAt(int64_t extraNs)
+{
+    Settings settings;
+    settings.targetFixed = true;
+    settings.targetExtraNs = extraNs;
+    return settings;
+}
+
+Settings Adaptive(int64_t startNs = 1'000'000)
+{
+    Settings settings = FixedAt(startNs);
+    settings.margin.enabled = true;
+    return settings;
+}
+
+double RepeatShare(const Result& r, double fromSeconds, double toSeconds, int64_t periodNs)
+{
+    const int64_t from = static_cast<int64_t>(fromSeconds * 1e9), to = static_cast<int64_t>(toSeconds * 1e9);
+    const auto n = std::count_if(r.repeatWakes.begin(), r.repeatWakes.end(),
+                                 [&](int64_t t) { return t >= from && t < to; });
+    return static_cast<double>(n) / (static_cast<double>(to - from) / static_cast<double>(periodNs));
+}
+
+double MedianWait(const Result& r, double fromSeconds, double toSeconds)
+{
+    std::vector<int64_t> waits;
+    for (size_t i = 0; i < r.pickupTimes.size(); ++i)
+    {
+        const double t = static_cast<double>(r.pickupTimes[i]) / 1e9;
+        if (t >= fromSeconds && t < toSeconds)
+        {
+            waits.push_back(r.pickupWaits[i]);
+        }
+    }
+    return Median(waits);
+}
+
+double LockedShare(const Result& r, double fromSeconds, double toSeconds)
+{
+    size_t frames = 0, locked = 0;
+    for (size_t i = 0; i < r.frameTimes.size(); ++i)
+    {
+        const double t = static_cast<double>(r.frameTimes[i]) / 1e9;
+        if (t >= fromSeconds && t < toSeconds)
+        {
+            ++frames;
+            locked += r.states[i] == State::Locked ? 1 : 0;
+        }
+    }
+    return frames == 0 ? 0.0 : static_cast<double>(locked) / static_cast<double>(frames);
+}
+
+int64_t ExtraAt(const Result& r, double seconds)
+{
+    for (size_t i = 0; i < r.frameTimes.size(); ++i)
+    {
+        if (static_cast<double>(r.frameTimes[i]) / 1e9 >= seconds)
+        {
+            return r.extras[i];
+        }
+    }
+    return r.extras.back();
+}
+
+} // namespace
+
+TEST_CASE("Phase lock adaptive margin: off, whatever its other settings, is the lock of before", "[phase-lock][adaptive-margin]")
+{
+    const std::vector<Scenario> scenarios = MarginScenarios();
+    for (size_t i = 0; i < scenarios.size(); ++i)
+    {
+        Settings settings;
+        settings.margin.enabled = false;
+        settings.margin.minNs = 3'000'000;
+        settings.margin.maxNs = 5'000'000;
+        settings.margin.upMisses = 1;
+        Controller off(settings);
+        Controller plain;
+        INFO("scenario " << i);
+        CHECK(TraceOf(scenarios[i], off) == TraceOf(scenarios[i], plain));
+    }
+}
+
+TEST_CASE("Phase lock adaptive margin: widens for an episode of 30 Hz contention, narrows after, keeps the lock",
+          "[phase-lock][adaptive-margin]")
+{
+    const Scenario s = ContentionScenario();
+    Controller adaptive(Adaptive());
+    const Result a = Simulate(s, adaptive);
+    Controller narrow(FixedAt(1'000'000));
+    const Result n = Simulate(s, narrow);
+    Controller wide(FixedAt(3'500'000));
+    const Result w = Simulate(s, wide);
+
+    // The lock: no give-up, locked as much as the fixed margins are, every frame's move within the lock's max step.
+    CHECK(adaptive.GiveUps() == 0);
+    const Settings defaults;
+    for (int64_t step : a.steps)
+    {
+        CHECK(std::llabs(step) <= defaults.maxStepNs);
+    }
+    INFO("locked share adaptive " << LockedShare(a, 20, 160) << " narrow " << LockedShare(n, 20, 160));
+    CHECK(LockedShare(a, 20, 160) > 0.95);
+    CHECK(LockedShare(a, 60, 100) > 0.95);
+
+    // A raise moves the grid with it, fed forward at the slew (100 us per frame): 1 ms earlier within 10 frames of it,
+    // not at the locked loop's pace (0.03 of the error per frame, about 0.3 ms in 10 frames).
+    {
+        size_t first = 0;
+        for (size_t i = 1; i < a.extras.size() && first == 0; ++i)
+        {
+            first = a.extras[i] > a.extras[i - 1] ? i : 0;
+        }
+        REQUIRE(first > 0);
+        REQUIRE(first + 12 < a.steps.size());
+        int64_t moved = 0;
+        for (size_t i = first; i < first + 12; ++i)
+        {
+            moved += a.steps[i];
+        }
+        INFO("moved in the 12 frames from the first raise " << moved);
+        CHECK(moved <= -900'000);
+        CHECK(moved >= -1'300'000);
+    }
+    // Quiet before the episode: it stays at its minimum.
+    CHECK(ExtraAt(a, 59.0) == 1'000'000);
+    // In the episode: within a second it is up, and the repeats are a fraction of the narrow margin's.
+    INFO("extra at 61 s " << ExtraAt(a, 61.0) << " at 80 s " << ExtraAt(a, 80.0) << " at 101 s " << ExtraAt(a, 101.0));
+    CHECK(ExtraAt(a, 61.0) >= 2'000'000);
+    const double episodeA = RepeatShare(a, 60, 100, kPeriod120);
+    const double episodeN = RepeatShare(n, 60, 100, kPeriod120);
+    const double episodeW = RepeatShare(w, 60, 100, kPeriod120);
+    INFO("episode repeats adaptive " << episodeA << " narrow " << episodeN << " wide " << episodeW);
+    CHECK(episodeN > 0.1);
+    CHECK(episodeA < 0.01);
+    CHECK(episodeA < episodeN / 20);
+    // After it: back down, and the waits are the narrow margin's, not the wide one's.
+    CHECK(ExtraAt(a, 159.0) <= 1'500'000);
+    const double quietA = MedianWait(a, 20, 60), quietN = MedianWait(n, 20, 60), quietW = MedianWait(w, 20, 60);
+    INFO("median wait 20-60 s adaptive " << quietA / 1e6 << " narrow " << quietN / 1e6 << " wide " << quietW / 1e6);
+    CHECK(std::fabs(quietA - quietN) < 300'000.0);
+    CHECK(quietW - quietA > 2'000'000.0);
+    // The stats show the margin.
+    const auto stats = adaptive.TakeStats();
+    CHECK(stats.marginAdaptive);
+    const auto summary = adaptive.GetMarginSummary();
+    CHECK(summary.enabled);
+    CHECK(summary.totals.ups >= 2);
+    CHECK(summary.totals.downs >= 10);
+    int64_t total = 0;
+    for (int64_t t : summary.timeNs)
+    {
+        total += t;
+    }
+    CHECK(std::llabs(total - static_cast<int64_t>(s.seconds * 1e9)) < 100'000'000);
+}
+
+// The margin's moves are the Mac's own: the guard does not take them for a slide. A twitchy controller (a raise on every
+// miss, a step down of 1 ms every 0.3 s) against a pipeline whose median jumps by 1.5 ms every second or so swings the
+// margin between 1 and 4 ms many times, up to 3 ms within a second, and the lock does not give up.
+TEST_CASE("Phase lock adaptive margin: fast swings of the margin keep the lock", "[phase-lock][adaptive-margin]")
+{
+    Scenario s = ContentionScenario();
+    s.contentionExtraNs = 0;
+    s.seconds = 120.0;
+    Settings settings = Adaptive();
+    settings.margin.upMisses = 1;
+    settings.margin.quietNs = 0;
+    settings.margin.floorHoldNs = 0;
+    settings.margin.downStepNs = 1'000'000;
+    settings.margin.downEveryNs = 300'000'000;
+    settings.margin.downMaxMisses = 1000;
+    // Bursts of late frames, made by a pipeline step: the scenario's random pipeline steps of 1.5 ms every second.
+    s.pipelineStepNs = 1'500'000;
+    s.pipelineStepMaxNs = 3'000'000;
+    s.pipelineStepEverySeconds = 0.5;
+    Controller controller(settings);
+    const Result r = Simulate(s, controller);
+    const auto summary = controller.GetMarginSummary();
+    INFO("ups " << summary.totals.ups << " downs " << summary.totals.downs << " gave up " << controller.GiveUps());
+    CHECK(summary.totals.ups >= 10);
+    CHECK(summary.totals.downs >= 10);
+    CHECK(controller.GiveUps() == 0);
+    const Settings defaults;
+    for (int64_t step : r.steps)
+    {
+        CHECK(std::llabs(step) <= defaults.maxStepNs);
+    }
+    // The margin moves the grid, the guard's offset not: the two differ by the margin's moves, within max - min.
+    CHECK(std::llabs(summary.marginMoveNs) <= 3'000'000);
 }

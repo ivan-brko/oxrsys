@@ -246,6 +246,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPacingThreadPolicy.cpp
     tests/TestPacketPacer.cpp
     tests/TestPhaseLock.cpp
+    tests/TestAdaptiveMargin.cpp
     tests/TestKeepWarm.cpp
     tests/TestSamplePhase.cpp
     tests/TestRefreshRate.cpp
@@ -279,6 +280,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/LabRecorder.cpp
     runtime/src/PacketPacer.cpp
     runtime/src/PhaseLock.cpp
+    runtime/src/AdaptiveMargin.cpp
     runtime/src/KeepWarm.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
