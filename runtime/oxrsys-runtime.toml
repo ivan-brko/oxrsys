@@ -108,6 +108,17 @@ phase_margin_extra_us = 0
 # and late refreshes. Costs that much of one core. The log shows "LAB keepwarm pct=N" when it starts. 0 = off (1-100).
 keep_cpu_warm_pct = 0
 
+# Lab, PRIVATE APPLE API (-[IOGPUMetalCommandQueue setGPUPriority:], may change or vanish with macOS): GPU priority of
+# the runtime's copy queue and of the app's Metal queue (XrGraphicsBindingMetalKHR.commandQueue; its own priority is
+# put back when the session ends). Lower runs first: 0 (as WindowServer), 1 (a new queue's), 2. -1 = off, the queue is
+# not touched. Other values are refused at load and leave the option off: the driver aborts the process on them. The
+# log shows "LAB gpu_priority queue=... before= after=" and, while either is set, "LAB process_role" every 10 s.
+gpu_priority_copy_queue = -1
+gpu_priority_app_queue = -1
+# Lab: the two options above apply only on an Apple M3-family GPU on macOS 26, where the private API was probed; elsewhere
+# the log says "LAB gpu_priority skipped" and no queue is touched. true = apply on any GPU and macOS (at your own risk).
+gpu_priority_any_gpu = false
+
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
 # that read instead of a random 0-2.8 ms before it. Without such a client nothing is sent. Re-read every frame.

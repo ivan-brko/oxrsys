@@ -5,6 +5,7 @@
 #import "EncoderHelperClient.h"
 #import "EncoderPathPolicy.h"
 #import "EncoderSessionColor.h"
+#import "GpuPriority.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
 #import "VideoCopyShader.h"
@@ -999,6 +1000,25 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         spdlog::error("VideoEncoder: Required Metal copy resources are unavailable");
         Shutdown();
         return false;
+    }
+    // gpu_priority_copy_queue (lab, PRIVATE APPLE API, GpuPriority.h): off (-1) leaves the queue as made. The queue
+    // is ours and goes with the encoder, so nothing is restored.
+    // Only on the probed platform (Apple M3*, macOS 26) unless gpu_priority_any_gpu.
+    if (initialConfig.gpuPriorityCopyQueue != oxrsys::gpu_priority::kOff)
+    {
+        const oxrsys::gpu_priority::PlatformGate gate = oxrsys::gpu_priority::CheckPlatform(
+            (void*)device, oxrsys::gpu_priority::CurrentMacOsMajor(), initialConfig.gpuPriorityAnyGpu);
+        if (!gate.allowed)
+        {
+            spdlog::info("{}", oxrsys::gpu_priority::DescribeSkip("copy", gate));
+        }
+        else
+        {
+            const oxrsys::gpu_priority::QueueResult result =
+                oxrsys::gpu_priority::ApplyToQueue(videoToolbox_.commandQueue, initialConfig.gpuPriorityCopyQueue);
+            spdlog::info("{}", oxrsys::gpu_priority::DescribeQueueResult("copy", initialConfig.gpuPriorityCopyQueue,
+                                                                         result));
+        }
     }
     if (nv12Input_)
     {

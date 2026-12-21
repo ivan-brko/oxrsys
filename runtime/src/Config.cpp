@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Config.h"
+#include "GpuPriority.h"
 #include "RefreshRate.h"
 #include "RuntimePlatform.h"
 
@@ -589,6 +590,28 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
             if (ParseInteger(value, val))
             {
                 values.keepCpuWarmPct = std::clamp(val, 0, 100);
+            }
+        }
+        else if (key == "gpu_priority_any_gpu")
+        {
+            values.gpuPriorityAnyGpu = ParseBool(value);
+        }
+        else if (key == "gpu_priority_copy_queue" || key == "gpu_priority_app_queue")
+        {
+            // Lab, private API (GpuPriority.h): -1 = off, else 0-2. Anything else would abort the process in the GPU
+            // driver if passed on, so it is refused here, with a log line, and the option stays off.
+            int& target = key == "gpu_priority_copy_queue" ? values.gpuPriorityCopyQueue : values.gpuPriorityAppQueue;
+            int val;
+            if (ParseInteger(value, val) && oxrsys::gpu_priority::IsAcceptedConfigValue(val))
+            {
+                target = val;
+            }
+            else
+            {
+                target = oxrsys::gpu_priority::kOff;
+                spdlog::warn("OXRSys: [streaming] {} = {} refused: only -1 (off), 0, 1 or 2 are allowed "
+                             "(other values abort the process in the GPU driver); the option stays off",
+                             key, Trim(value.substr(0, value.find('#'))));
             }
         }
         else if (key == "sample_phase")

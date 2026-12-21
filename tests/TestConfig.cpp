@@ -789,6 +789,59 @@ TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", 
     }
 }
 
+TEST_CASE("Config parser reads gpu_priority_copy_queue and gpu_priority_app_queue, off by default", "[config][gpupriority]")
+{
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = 50\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityCopyQueue == -1);
+        CHECK(values.gpuPriorityAppQueue == -1);
+    }
+    for (int accepted : {-1, 0, 1, 2})
+    {
+        std::istringstream input("[streaming]\ngpu_priority_copy_queue = " + std::to_string(accepted) +
+                                 "\ngpu_priority_app_queue = " + std::to_string(accepted) + "\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityCopyQueue == accepted);
+        CHECK(values.gpuPriorityAppQueue == accepted);
+    }
+    {
+        // Independent of each other; a trailing comment is fine.
+        std::istringstream input("[streaming]\ngpu_priority_copy_queue = 0 # first\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityCopyQueue == 0);
+        CHECK(values.gpuPriorityAppQueue == -1);
+    }
+    // Refused, not clamped: 3 would abort the process in the GPU driver, so a bad value leaves the option off.
+    for (const char* refused : {"3", "4", "255", "-2", "high", "0.5", "", "2x"})
+    {
+        std::istringstream input(std::string("[streaming]\ngpu_priority_copy_queue = ") + refused +
+                                 "\ngpu_priority_app_queue = " + refused + "\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityCopyQueue == -1);
+        CHECK(values.gpuPriorityAppQueue == -1);
+    }
+    {
+        std::istringstream input("[streaming]\ngpu_priority_copy_queue = 0\n");
+        CHECK_FALSE(ParseConfigToml(input).gpuPriorityAnyGpu);
+    }
+    {
+        std::istringstream input("[streaming]\ngpu_priority_any_gpu = true\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.gpuPriorityAnyGpu);
+        CHECK(values.gpuPriorityCopyQueue == -1);
+    }
+    {
+        std::istringstream input("[streaming]\ngpu_priority_any_gpu = false\n");
+        CHECK_FALSE(ParseConfigToml(input).gpuPriorityAnyGpu);
+    }
+    {
+        // A refused value later in the file turns an earlier accepted one off.
+        std::istringstream input("[streaming]\ngpu_priority_app_queue = 0\ngpu_priority_app_queue = 3\n");
+        CHECK(ParseConfigToml(input).gpuPriorityAppQueue == -1);
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {
