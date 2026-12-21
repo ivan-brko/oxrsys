@@ -25,6 +25,7 @@
 #include "PhaseLock.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
+#include "KeepWarm.h"
 #include "KeyframeRequestPolicy.h"
 #include "NackRetransmitCache.h"
 #include "StreamingAbr.h"
@@ -668,6 +669,8 @@ private:
     std::thread tcpTrackingThread_;
     std::thread tcpSpatialThread_;
     std::thread samplePhaseThread_;
+    // keep_cpu_warm_pct (lab): the duty-cycle thread, from the end of a successful Start to the start of Stop.
+    oxrsys::keep_warm::Worker keepWarm_;
     std::atomic<bool> running_{false};
     StreamingFrameQueue frameQueue_;
     std::shared_ptr<PacketDispatchState> packetDispatchState_;

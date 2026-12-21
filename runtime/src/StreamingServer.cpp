@@ -843,6 +843,14 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
                   config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
                   ip, renderWidth_, renderHeight_, refreshRateHz_);
+    // keep_cpu_warm_pct (lab): last, so that no failure of Start can leave it running. Stop() ends it first thing,
+    // and the destructor (which calls Stop) covers a server dropped without one.
+    if (config.keepCpuWarmPct > 0 && keepWarm_.Start(config.keepCpuWarmPct))
+    {
+        spdlog::info("LAB keepwarm pct={} period_us={} busy_us={}", config.keepCpuWarmPct,
+                     oxrsys::keep_warm::kPeriod.count() / 1000,
+                     oxrsys::keep_warm::BusyPerPeriod(config.keepCpuWarmPct).count() / 1000);
+    }
     return true;
 }
 
@@ -903,6 +911,15 @@ bool StreamingServer::OpenUdpSockets()
 bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 {
     std::lock_guard<std::mutex> stopLock(stopMutex_);
+
+    // keep_cpu_warm_pct: ends with the stream, before anything below can fail and leave Stop to be retried.
+    if (keepWarm_.Running())
+    {
+        keepWarm_.Stop();
+        const oxrsys::keep_warm::Worker::Totals totals = keepWarm_.GetTotals();
+        spdlog::info("LAB keepwarm stopped pct={} periods={} busy_ms={} elapsed_ms={}", keepWarm_.Pct(),
+                     totals.periods, totals.busy.count() / 1000000, totals.elapsed.count() / 1000000);
+    }
 
     const bool wasConnected = state_.load() == State::Connected;
     InvalidateCallbackAccess();

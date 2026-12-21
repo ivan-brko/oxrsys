@@ -583,6 +583,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseMarginExtraUs = std::clamp(val, 0, 5000);
             }
         }
+        else if (key == "keep_cpu_warm_pct")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.keepCpuWarmPct = std::clamp(val, 0, 100);
+            }
+        }
         else if (key == "sample_phase")
         {
             values.samplePhase = ParseBool(value);
