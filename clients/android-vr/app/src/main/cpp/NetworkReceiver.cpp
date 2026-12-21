@@ -3,6 +3,10 @@
 #include "NetworkReceiver.h"
 #include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
+#if OXRSYS_LAB
+#include "LabRun.h"
+#include "LabSurface.h"
+#endif
 
 #include <android/log.h>
 #include <array>
@@ -533,6 +537,13 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
             if (payload.size() >= sizeof(protocol::TcpRenderPose))
             {
                 StoreRenderPose(*reinterpret_cast<const protocol::TcpRenderPose*>(payload.data()));
+#if OXRSYS_LAB
+                const auto& pose = *reinterpret_cast<const protocol::TcpRenderPose*>(payload.data());
+                const int64_t sampleId = lab::JoinId(pose.reserved, pose.reserved2);
+                lab::Records().RenderPose(pose.presentationTimeNs / 1000, sampleId);
+                lab::Surface().PoseArrived(pose.presentationTimeNs / 1000, sampleId, SteadyClockNowNs(), pose.position,
+                                           pose.orientation);
+#endif
             }
             continue;
         }
@@ -561,6 +572,11 @@ void NetworkReceiver::ReceiveTcpThread(OnNalUnitCallback callback)
                  packetCount, nalHeader->frameIndex, nalSize, nalHeader->flags,
                  nalHeader->codec, delivered);
         }
+#if OXRSYS_LAB
+        lab::Records().Piece(nalHeader->presentationTimeNs / 1000, nalHeader->frameIndex, receiveTimeNs,
+                             lab::ClassifyPiece(nalData, nalSize, static_cast<protocol::VideoCodec>(nalHeader->codec) ==
+                                                                      protocol::VideoCodec::H264));
+#endif
 
         if (callback)
         {
@@ -594,6 +610,9 @@ void NetworkReceiver::StoreRenderPose(const protocol::VideoPacketHeader& header,
     memcpy(pose.position, poseData, sizeof(float) * 3);
     memcpy(pose.orientation, poseData + 3, sizeof(float) * 4);
     pose.valid = true;
+#if OXRSYS_LAB
+    lab::Surface().PoseArrived(pose.presentationTimeUs, 0, SteadyClockNowNs(), pose.position, pose.orientation);
+#endif
 
     std::lock_guard<std::mutex> lock(renderPoseMutex_);
     latestRenderPose_ = pose;

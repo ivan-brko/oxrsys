@@ -241,6 +241,13 @@ enum class EventType : uint32_t
     // Quest
     PathStart = 6,    // time_ns: predicted display time of the refresh with path time 0. From here on
                       // path time = display_ns - this time. Not written when the path is off
+    // Quest, lab word allow3dof, path on: 6DOF came back after the movement stop was armed in 3DOF (order.md, "6DOF
+    // after arming in 3DOF"). The refreshes from RearmStart to RearmEnd, both included, are left out of the measured
+    // time. Without a RearmEnd the run ended before the stop was armed again
+    RearmStart = 7,   // time_ns: predicted display time of the first refresh with 6DOF. value: distance in micrometres
+                      // from the armed pose's position
+    RearmEnd = 8,     // time_ns: predicted display time of the refresh in which the stop is armed again. value: movements
+                      // that started its 10 s again
 };
 
 enum class ExitReason : int64_t
@@ -252,6 +259,7 @@ enum class ExitReason : int64_t
     Other = 4,
     StreamLost = 5,     // the connection ended; with the path on the app does not reconnect
     SessionStopped = 6, // the OpenXR session stopped or the app was paused
+    TrackingJump = 7,   // with the path on: too many corrections of the tracking of a headset that lay still
 };
 
 struct Event

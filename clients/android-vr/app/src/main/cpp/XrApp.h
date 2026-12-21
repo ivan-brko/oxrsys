@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <future>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -18,6 +19,19 @@
 #include <vector>
 
 #include <openxr/openxr.h>
+#if OXRSYS_LAB
+#include <ctime>
+#include <jni.h>
+#include <openxr/openxr_platform.h>
+
+#include "LabPerf.h"
+#include <SamplePhase.h>
+#include "LabRun.h"
+#include "LabSurface.h"
+#if OXRSYS_LAB_MOTION
+#include "LabMotion.h"
+#endif
+#endif
 
 #include "NetworkReceiver.h"
 #include "QuestPassthroughAlphaPolicy.h"
@@ -27,6 +41,16 @@
 #include "VideoDecoder.h"
 
 struct android_app;
+
+// Tracking samples per display refresh (ALVR polls at three times the refresh as well; ALVR is MIT licensed, the idea
+// only is taken). 1: the frame loop sends its one sample as before. More: a thread of its own sends the frame loop's
+// sample at once and then locates and sends the others, evenly spaced over the refresh, so that the Mac finds a fresh
+// sample whenever its own frame starts.
+#ifndef OXRSYS_TRACKING_SAMPLES_PER_REFRESH
+#define OXRSYS_TRACKING_SAMPLES_PER_REFRESH 3
+#endif
+static_assert(OXRSYS_TRACKING_SAMPLES_PER_REFRESH >= 1 && OXRSYS_TRACKING_SAMPLES_PER_REFRESH <= 8,
+              "tracking samples per refresh: 1 to 8");
 
 namespace oxr
 {
@@ -56,6 +80,10 @@ public:
 
     bool IsRunning() const { return running_; }
     bool IsSessionActive() const { return sessionRunning_; }
+#if OXRSYS_LAB
+    // The end of a lab run: last clock comparison, Exit event, then no more network.
+    void StopForLab();
+#endif
 
 private:
     enum class TransportMode
@@ -84,6 +112,7 @@ private:
     bool InitializeFoveation();
     bool InitializeDisplayRefreshRate(float preferredRefreshRateHz);
     bool RefreshCurrentDisplayRate(const char* context, bool logIfUnavailable = false);
+    void LogRefreshReached();
     void ApplyClientFoveationPreset(protocol::ClientFoveationPreset preset);
     void ShutdownFoveation();
     void ShutdownPassthrough();
@@ -127,6 +156,7 @@ private:
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
+    void CompleteServerConnectionIfReady();
     void SendClientConnect(const char* serverIp);
     void StartControlReceiver();
     void StopControlReceiver();
@@ -141,7 +171,13 @@ private:
     void ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& update);
     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
     void SendLatencyReport();
-    void RequestKeyframe(uint32_t reasonFlags, uint32_t detail);
+    void SendFrameTiming();
+    void RequestKeyframe(uint32_t reasonFlags, uint32_t detail, bool ignoreCooldown = false);
+    // Render thread: has a new decoder built when the current one has stopped working (DecoderHealth.h), and asks for
+    // a keyframe when it is there.
+    void RebuildDecoderIfDead(int64_t nowNs);
+    // Stream config worker: builds it.
+    void RebuildDecoderOnWorker(decoder_health::Rebuild why);
     float GetCurrentRefreshRateHz() const;
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
@@ -162,6 +198,46 @@ private:
     void UpdateReprojectionWarp(bool reusingFrame);
     protocol::TrackingPacket BuildTrackingPacket(XrTime predictedDisplayTime);
     void SendTracking(const protocol::TrackingPacket& packet);
+#if OXRSYS_LAB
+    bool SendTrackingPacket(const protocol::TrackingPacket& packet, lab::QuestSample* sample);
+#else
+    bool SendTrackingPacket(const protocol::TrackingPacket& packet);
+#endif
+
+    // The tracking thread (OXRSYS_TRACKING_SAMPLES_PER_REFRESH > 1). The frame loop hands over its sample of each
+    // refresh; the thread sends it and adds the others. It runs only while the session runs: it is stopped before
+    // OpenXR handles that it uses are destroyed.
+    struct TrackingRefresh
+    {
+        protocol::TrackingPacket packet = {}; // the frame loop's sample; buttons and the like for the others too
+        int64_t sampleNs = 0;                 // steady clock, just before the frame loop's xrLocateViews
+        int64_t leadNs = 0;                   // predicted display time minus sampleNs: the others predict as far
+        int64_t periodNs = 0;
+        uint64_t serial = 0;
+#if OXRSYS_LAB
+        lab::QuestSample sample = {};         // of the frame loop's sample
+#if OXRSYS_LAB_MOTION
+        bool pathOn = false;
+        int64_t pathStartNs = 0;              // display time of PathStart; 0: not yet
+#endif
+#endif
+    };
+    void PublishTrackingRefresh(const TrackingRefresh& refresh);
+    void StopTrackingThread();
+    void TrackingThreadMain();
+    // Locates head, controllers and hands for one more sample, predicted for target (OpenXR time).
+    bool LocateTrackingSample(XrTime target, protocol::TrackingPacket* packet, uint32_t* viewStateFlags,
+                              XrView views[2]);
+    std::thread trackingThread_;
+    std::mutex trackingThreadMutex_;
+    std::condition_variable trackingThreadWake_;
+    TrackingRefresh trackingRefresh_;     // guarded
+    bool trackingRefreshValid_ = false;   // guarded
+    bool trackingThreadStop_ = false;     // guarded
+    uint64_t trackingRefreshSerial_ = 0;  // frame loop
+    int64_t lastTrackingSampleId_ = 0;    // tracking thread
+    // trackingSender_ between the frame loop, which makes, connects and ends it, and the tracking thread.
+    std::mutex trackingSenderMutex_;
     void UpdateShellPose();
     void UpdateShellInteractions();
     bool SetShellPassthroughActive(bool active);
@@ -353,6 +429,13 @@ private:
     uint32_t videoContentHeight_ = 0;
     std::atomic<bool> streamHasPackedAlpha_{false};
     uint32_t clientRefreshRateHz_ = 90;
+    uint32_t requestedRefreshRateHz_ = 0; // 0 = no refresh change requested
+    std::chrono::steady_clock::time_point refreshRequestTime_;
+    XrSession refreshRequestSession_ = XR_NULL_HANDLE; // the session that requestedRefreshRateHz_ belongs to
+    bool refreshReachLogged_ = true; // the line on how long the requested rate took to come is written
+    // Set when the sockets are ready and only ClientConnect is missing. RunFrame() sends it once
+    // the requested display refresh is active, because the server keeps that rate for the session.
+    std::atomic<bool> clientConnectPending_{false};
     protocol::ClientFoveationPreset clientFoveationPreset_ =
         protocol::ClientFoveationPreset::Off;
     // Foveation preset requested by the server, applied on the render thread in RunFrame().
@@ -389,6 +472,7 @@ private:
     std::mutex pendingStreamConfigMutex_;
     std::condition_variable pendingStreamConfigCv_;
     protocol::StreamConfigUpdate pendingStreamConfigUpdate_;
+    decoder_health::Rebuild pendingDecoderRebuild_ = decoder_health::Rebuild::No; // for the worker, under that mutex
     bool hasPendingStreamConfigUpdate_ = false;
     std::mutex completedStreamConfigMutex_;
     protocol::StreamConfigUpdate completedStreamConfigUpdate_;
@@ -406,6 +490,18 @@ private:
     int64_t lastFrameReceiveTimeNs_ = 0;
     int64_t lastFrameSubmitTimeNs_ = 0;
     int64_t lastFrameAcquireTimeNs_ = 0;
+    // Phase lock of the Mac's frames (FrameTiming): frame thread only.
+    int64_t frameWakeNs_ = 0;                 // return of this refresh's xrWaitFrame
+    int64_t frameWakeLeadNs_ = 0;             // its predictedDisplayTime minus frameWakeNs_ on the XrTime clock
+    bool frameWakeLeadWarned_ = false;        // the one warning about a lead outside 1-200 ms is written
+#if OXRSYS_LAB
+    int64_t xrMinusSteadyNs_ = 0;             // XrTime minus steady_clock, measured once (lab builds)
+    bool xrMinusSteadyKnown_ = false;
+#endif
+    uint32_t refreshesSinceNewPicture_ = 0;   // drawn refreshes since the last new picture, this one included
+    uint32_t frameTimingSequence_ = 0;        // per connection
+    bool frameTimingPending_ = false;
+    protocol::FrameTiming pendingFrameTiming_ = {};
     int64_t lastReportedAcquireTimeNs_ = 0;
     uint32_t skippedDecodedFrames_ = 0;
     struct PresentedVideoFrame
@@ -462,7 +558,20 @@ private:
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
     // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
     std::atomic<bool> decoderAwaitingKeyframe_{false};
+    // Set when a piece of a keyframe could not be queued: ask again at once, without the cooldown.
+    std::atomic<bool> keyframeSubmitFailed_{false};
     uint32_t decodedFrameCount_ = 0;
+    int64_t lastDecoderRebuildNs_ = 0;        // render thread: when a rebuild was last asked for
+    decoder_health::Drawing decoderDrawing_;  // render thread: when RenderFrame asked the decoder for pictures
+    uint32_t decoderRebuilds_ = 0;            // render thread, per connection
+    bool decoderRebuildPending_ = false;      // render thread: asked for, the worker has not answered yet
+    enum class DecoderRebuildResult
+    {
+        None,
+        Rebuilt,
+        NotDone,
+    };
+    std::atomic<DecoderRebuildResult> decoderRebuildResult_{DecoderRebuildResult::None}; // worker -> render thread
 
     struct ShellControllerInput
     {
@@ -492,6 +601,126 @@ private:
     bool appSpaceIsStage_ = false;
     float shellFloorY_ = 0.0f;
     quest_shell::ButtonId shellHoveredButton_ = quest_shell::ButtonId::None;
+
+#if OXRSYS_LAB
+    // OpenXR time against CLOCK_MONOTONIC, for the records.
+    bool RecordClockOffset();
+    PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
+    bool labClockOffsetRecorded_ = false;        // at least once
+    int64_t labClockOffsetDueNs_ = 0;            // display time of the next comparison
+    lab::QuestSample labSample_;                 // of this refresh
+    bool labRenderPoseFallback_ = false;         // of the picture being shown
+    int64_t labShownPresentationTimeUs_ = 0;     // last picture shown
+#if OXRSYS_LAB_MOTION
+    lab::Injector labInjector_;
+#endif
+    // Lab word "samplephase" (SamplePhase.h): the Mac's reports place one tracking sample of each refresh just before its
+    // pose read. Reports come on a control thread, the plan is made on the tracking thread.
+    std::mutex samplePhaseMutex_;
+    oxr::sample_phase::Scheduler samplePhase_;         // guarded by samplePhaseMutex_
+    std::atomic<int64_t> samplePhasePeriodNs_{0};     // the display period, from the tracking thread
+    void NoteSampleSent(const lab::QuestSample& sample, int64_t anchorNs, int64_t dueNs, bool extra);
+
+    // Lab options of LabPerf.h. P1: performance levels; P3: thread of the frame loop. Session start, frame thread.
+    void LabApplyPerfSettings();
+    PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
+    PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
+    // P2 "fence": a GPU fence instead of glFinish before the previous picture goes back to the decoder. Returns the
+    // fence's fd, or -1 after glFinish when no fence could be made. Called by AcquireFrame with this XrApp.
+    static int LabReleasePrevious(void* app);
+    bool labFenceAvailable_ = false;
+    PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR_ = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR_ = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC eglDupNativeFenceFDANDROID_ = nullptr;
+    // P2 "cache": one EGLImage per decoder buffer, as Android's own SurfaceTexture keeps one per buffer slot. Each
+    // entry holds a reference to its buffer, so that its address cannot be taken by another buffer while it is here.
+    // Emptied when the decoder gets a new image reader, when the GL resources go, and when it is full.
+    struct LabCachedImage
+    {
+        AHardwareBuffer* buffer = nullptr;
+        EGLImageKHR image = EGL_NO_IMAGE_KHR;
+        uint64_t lastUse = 0;
+    };
+    EGLImageKHR LabCachedImageFor(AHardwareBuffer* buffer, uint64_t readerGeneration, bool* made);
+    void LabClearImageCache();
+    std::vector<LabCachedImage> labImageCache_;
+    uint64_t labImageCacheGeneration_ = 0;
+    uint64_t labImageUses_ = 0;
+    lab::PerfStats labPerfStats_;
+
+    // Lab option "surface" (LabSurface.h): the decoder writes into a surface swapchain, read by the compositor when it
+    // composes; nothing is drawn by the app while there is video. Session start, frame thread.
+    bool LabStartSurface();
+    void LabServeSurface();
+    bool LabMakeSurfaceSwapchain(int32_t width, int32_t height);
+    void LabDropSurfaceSwapchain();
+    void LabDestroySurfaceSwapchain();
+    void LabSurfaceRefused(XrResult endResult);
+    void LabSurfaceLatency(const lab::SurfacePicture& picture, int64_t displayNs, int64_t displayPeriodNs);
+    bool labSurfaceLatencySaid_ = false;
+    void LabAwaitSurface(protocol::VideoCodec videoCodec);
+    void LabSurfaceForNewSize(uint32_t width, uint32_t height);
+    static constexpr int64_t kLabSurfaceWaitNs = 250'000'000; // a few refreshes of a frame thread that is not stuck
+    static constexpr int64_t kLabSurfaceFramesRunNs = 100'000'000; // the frame thread ran a refresh this recently
+    std::atomic<int64_t> labSurfaceServedNs_{0};
+    int64_t LabSurfaceWaitNs() const;
+    // The picture the compositor is expected to take for this refresh, with its pose. False: no video on the surface,
+    // the normal path draws (the local shell).
+    bool LabSurfaceFrame(XrTime displayTime);
+    // The layer of this refresh: one projection view per eye, each half of the surface, or a quad per eye once the
+    // runtime has refused the projection layer.
+    uint32_t LabSurfaceLayers(XrCompositionLayerProjectionView views[2], XrCompositionLayerQuad quads[2],
+                              const XrCompositionLayerBaseHeader** layers, uint32_t layerCount);
+    void LabSurfaceEnded(XrTime displayTime, XrResult endResult, bool submitted);
+    int64_t LabSurfaceSteadyNs(XrTime time) const { return time - labSurfaceXrMinusSteadyNs_; }
+    PFN_xrCreateSwapchainAndroidSurfaceKHR xrCreateSwapchainAndroidSurfaceKHR_ = nullptr;
+    JavaVM* labJavaVm_ = nullptr;
+    bool labSurfaceAvailable_ = false;           // asked for, and the runtime has the extensions
+    XrSwapchain labSurfaceSwapchain_ = XR_NULL_HANDLE;
+    ANativeWindow* labSurfaceWindow_ = nullptr;  // a reference of ours (ANativeWindow_fromSurface)
+    int32_t labSurfaceWidth_ = 0;
+    int32_t labSurfaceHeight_ = 0;
+    int64_t labSurfaceXrMinusSteadyNs_ = 0;
+    enum class LabSurfaceKind
+    {
+        Projection, // the layer of the surface
+        Quads,      // the runtime refused the projection layer: a quad per eye
+        Off,        // it refused the quads too: the normal path again
+    };
+    LabSurfaceKind labSurfaceKind_ = LabSurfaceKind::Projection;
+    bool labSurfaceLayer_ = false;               // this refresh submits the surface
+    lab::SurfaceChoice labSurfaceChoice_;        // of this refresh
+    int64_t labSurfaceSeenReleaseNs_ = 0;        // newest release seen by the frame loop
+    bool labSurfaceNewPicture_ = false;          // this refresh submits a picture for the first time
+    bool labSurfaceStreamWarned_ = false;
+    struct LabSurfaceTiming
+    {
+        int64_t ptsUs = 0;
+        int64_t wakeNs = 0;
+        uint32_t refreshes = 0;
+        int64_t wakeLeadNs = 0;
+        int64_t displayPeriodNs = 0;
+    };
+    // FrameTimings that wait for their pictures' decoder output, oldest first: a picture submitted ahead of its release
+    // has none yet. One goes to the Mac per refresh.
+    std::deque<LabSurfaceTiming> labSurfaceTimings_;
+    // Pictures submitted ahead of their release, oldest first: their latency samples wait for the release.
+    struct LabSurfaceAhead
+    {
+        int64_t ptsUs = 0;
+        int64_t displayNs = 0; // steady_clock, of their first refresh
+        int64_t displayPeriodNs = 0;
+    };
+    std::deque<LabSurfaceAhead> labSurfaceAhead_;
+
+    // Lab option "metrics": XR_META_performance_metrics counters with every stats line.
+    void LabStartMetrics();
+    std::string LabMetricsText();
+    PFN_xrEnumeratePerformanceMetricsCounterPathsMETA xrEnumeratePerformanceMetricsCounterPathsMETA_ = nullptr;
+    PFN_xrSetPerformanceMetricsStateMETA xrSetPerformanceMetricsStateMETA_ = nullptr;
+    PFN_xrQueryPerformanceMetricsCounterMETA xrQueryPerformanceMetricsCounterMETA_ = nullptr;
+    std::vector<std::pair<XrPath, std::string>> labMetricsCounters_;
+#endif
 };
 
 } // namespace oxr

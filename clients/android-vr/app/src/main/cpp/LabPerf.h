@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MPL-2.0
+// Lab options that cut the client's own work per refresh, so that the runtime can wake the app later. Off unless the
+// file lab-perf.txt in the app's external files folder asks for them; it is read once at process start, only when an
+// order was accepted, and kept, so that a series of bench runs uses the same options. Without the file, or without an
+// order, a lab build behaves as before.
+//
+// One line of words, separated by spaces or commas:
+//   cpu=save|low|high|boost  XR_EXT_performance_settings: level of the CPU (power savings, sustained low/high, boost)
+//   gpu=save|low|high|boost  the same for the GPU
+//   watch                    XR_EXT_performance_settings only to log the runtime's notifications, no level
+//   fence                    the previous picture goes back to the decoder with a GPU fence, without glFinish
+//   cache                    one EGLImage per decoder buffer, kept, instead of one per picture
+//   thread                   XR_KHR_android_thread_settings: the frame loop's thread is the renderer's main thread
+//   surface                  the decoder writes into a surface swapchain that the compositor reads at composition
+//                            (LabSurface.h); refused without its extensions
+//   metrics                  XR_META_performance_metrics: the runtime's counters with every stats line
+//   allow3dof                with the path: tracked orientation is enough (Quest after a sleep, 3DOF). Steady,
+//                            TrackingLost and the movement stop then judge the position only while it is tracked
+//                            and the orientation always (10 and 30 degrees stay). Logs "LAB tracking 3DOF|6DOF:
+//                            view_state_flags <n>" whenever it changes
+//   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
+//   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
+//                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
+//                            samples stay evenly spaced
+//   p1 = cpu=high gpu=high   p1boost = cpu=boost gpu=boost   p2 = fence cache   p3 = thread
+// A word that is not in this list refuses the whole file: then nothing is changed.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lab
+{
+
+struct PerfOptions
+{
+    // XrPerfSettingsLevelEXT: 0 power savings, 25 sustained low, 50 sustained high, 75 boost. -1: not set.
+    int cpuLevel = -1;
+    int gpuLevel = -1;
+    bool watch = false;
+    bool fence = false;
+    bool cache = false;
+    bool thread = false;
+    bool surface = false;
+    bool metrics = false;
+    bool samplePhase = false;
+    bool allow3dof = false;
+    int latchLeadMs = -1; // lead=<ms>; -1: not set
+
+    bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }
+    // "cpu=high gpu=high fence cache", or "none".
+    std::string Describe() const;
+};
+
+// Text of the file. False and a reason for a word that is not known; then *options is left as it was.
+bool ParsePerfOptions(const std::string& text, PerfOptions* options, std::string* reason);
+
+enum class PerfFileResult
+{
+    None,
+    Refused,
+    Accepted,
+};
+// Reads the file, and does not delete it.
+PerfFileResult ReadPerfOptions(const char* file, PerfOptions* options, std::string* reason);
+
+// The options of this process. TakePerfOptions once at process start, before XrApp starts; Perf() from then on.
+void TakePerfOptions(const char* filesFolder);
+const PerfOptions& Perf();
+const char* PerfLevelName(int level);
+
+// Times of the client's own work, a log line every few seconds: what the options change, next to the records.
+class PerfStats
+{
+public:
+    enum Series
+    {
+        WakeToEnd, // xrWaitFrame returned -> xrEndFrame returned, refreshes that were drawn
+        Render,    // RenderFrame
+        Acquire,   // AcquireFrame of a new picture, with the wait for the GPU before the previous picture goes back
+        Import,    // the new picture made the video texture: EGLImage made or taken from the cache, and bound
+        kSeriesCount,
+    };
+
+    void Add(Series series, int64_t ns)
+    {
+        if (ns >= 0 && values_[series].size() < kMaxValues)
+        {
+            values_[series].push_back(ns);
+        }
+    }
+    void CountImageMade() { ++imagesMade_; }
+    void CountImageReused() { ++imagesReused_; }
+    void CountFence(bool made) { ++(made ? fences_ : fenceFailures_); }
+
+    // True once per periodNs of nowNs, not at the first call.
+    bool Due(int64_t nowNs, int64_t periodNs);
+    // "wake_end_us=p50/p90/max n=N ... images_made=N images_reused=N fences=N fence_failures=N", in microseconds;
+    // starts again from nothing.
+    std::string Report();
+
+private:
+    static constexpr size_t kMaxValues = 4096;
+    std::vector<int64_t> values_[kSeriesCount];
+    uint32_t imagesMade_ = 0;
+    uint32_t imagesReused_ = 0;
+    uint32_t fences_ = 0;
+    uint32_t fenceFailures_ = 0;
+    int64_t nextNs_ = 0;
+};
+
+} // namespace lab
