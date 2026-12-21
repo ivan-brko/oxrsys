@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <thread>
 
 #include "LabRecorder.h"
+#include "PoseAge.h"
 #include "RuntimeSockets.h"
 
 #include <Protocol.h>
@@ -38,9 +40,24 @@ public:
     // Get the latest tracking data (thread-safe)
     bool GetLatestPose(oxr::protocol::TrackingPacket& outPacket) const;
     bool GetFreshPose(oxr::protocol::TrackingPacket& outPacket) const;
-    // sample, when given, gets the newest packet's id and times and the horizon used here.
+    // sample, when given, gets the newest packet's id and times and the horizon used here (with
+    // pose_age_compensation, the horizon plus the sample's excess age). site: which call reads, for
+    // pose_age_compensation's per-site windows; without the option it changes nothing.
     bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
-                          oxrsys::lab_records::SampleInfo* sample = nullptr) const;
+                          oxrsys::lab_records::SampleInfo* sample = nullptr,
+                          oxrsys::pose_age::Site site = oxrsys::pose_age::Site::Other) const;
+    // The same with the read at readNs (steady clock) instead of now: for tests and replays.
+    bool GetPredictedPoseAt(oxr::protocol::TrackingPacket& outPacket,
+                            oxrsys::lab_records::SampleInfo* sample, oxrsys::pose_age::Site site,
+                            int64_t readNs) const;
+
+    // pose_age_compensation (lab, PoseAge.h): settings (window and clamp clamped) and the display rate that the
+    // clamp's refreshes are of. Setting them forgets every site's window and the counts.
+    void SetPoseAgeSettings(const oxrsys::pose_age::Settings& settings);
+    oxrsys::pose_age::Settings GetPoseAgeSettings() const;
+    void SetRefreshRateHz(uint32_t refreshHz) { refreshRateHz_.store(refreshHz); }
+    // The counts since the last summary line (every 10 s of reads), per site.
+    oxrsys::pose_age::Stats GetPoseAgeStats(oxrsys::pose_age::Site site) const;
 
     // The sample of the last GetPredictedPose and when that read was (sample_phase): id 0 before the first.
     struct PoseRead
@@ -86,6 +103,11 @@ private:
         int64_t receiveTimeNs = 0;
     };
 
+    bool PredictLocked(oxr::protocol::TrackingPacket& outPacket, oxrsys::lab_records::SampleInfo* sample,
+                       oxrsys::pose_age::Site site, int64_t readNs) const;
+    void LogPoseAgeSummaryLocked(int64_t readNs) const;
+    void ResetPoseAgeLocked() const;
+
     void ReceiveThread();
     // udpSource is the sender of a UDP datagram, or nullptr for TCP tracking, which is not filtered.
     void StorePayload(const uint8_t* data, size_t size, const uint32_t* udpSource);
@@ -106,6 +128,13 @@ private:
     std::deque<HistorySample> history_;
     std::atomic<float> predictionHorizonMs_{0.0f};
     mutable std::atomic<int64_t> lastPredictionDiagnosticNs_{0};
+
+    // pose_age_compensation, guarded by poseMutex_.
+    oxrsys::pose_age::Settings poseAge_ = {};
+    mutable std::array<oxrsys::pose_age::Estimator, oxrsys::pose_age::kSiteCount> poseAgeEstimators_;
+    mutable std::array<oxrsys::pose_age::Stats, oxrsys::pose_age::kSiteCount> poseAgeStats_ = {};
+    mutable int64_t poseAgeSummaryNs_ = 0; // the read time of the next summary line, 0: the next read starts the 10 s
+    std::atomic<uint32_t> refreshRateHz_{0};
 
     static constexpr size_t MaxHistorySamples = 8;
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Config.h"
+#include "PoseAge.h"
 #include "RefreshRate.h"
 #include "RuntimePlatform.h"
 
@@ -589,6 +590,26 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
             if (ParseInteger(value, val))
             {
                 values.keepCpuWarmPct = std::clamp(val, 0, 100);
+            }
+        }
+        else if (key == "pose_age_compensation")
+        {
+            values.poseAgeCompensation = ParseBool(value);
+        }
+        else if (key == "pose_age_window")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.poseAgeWindow = oxrsys::pose_age::ClampWindow(val);
+            }
+        }
+        else if (key == "pose_age_max_periods")
+        {
+            float val;
+            if (ParseFloat(value, val))
+            {
+                values.poseAgeMaxPeriods = oxrsys::pose_age::ClampMaxPeriods(val);
             }
         }
         else if (key == "sample_phase")

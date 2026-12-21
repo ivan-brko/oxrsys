@@ -69,6 +69,14 @@ struct ConfigValues
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.
     int keepCpuWarmPct = 0;
+    // pose_age_compensation (lab, PoseAge.h): a pose read whose newest tracking sample is older than usual (a pause of
+    // the link, or a read before the newest sample came) is predicted that much further, so that it lands on the time
+    // a read with a sample of the usual age would. Usual: the running median of readNs - sample id over the last
+    // pose_age_window reads (5-127), per reading call; the excess is clamped to pose_age_max_periods refreshes
+    // (0.25-4). Off by default: then the prediction is that of before, bit for bit. Read when streaming starts.
+    bool poseAgeCompensation = false;
+    int poseAgeWindow = 31;
+    float poseAgeMaxPeriods = 2.0f;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

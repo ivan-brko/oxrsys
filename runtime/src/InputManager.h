@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "LabRecorder.h"
+#include "PoseAge.h"
 
 #include <Protocol.h>
 
@@ -57,8 +58,8 @@ public:
         return trackingReceiver_ != nullptr;
     }
 
-    // Per-frame update
-    void Update(float deltaTime);
+    // Per-frame update. site: which call reads the pose (pose_age_compensation keeps a window per site).
+    void Update(float deltaTime, oxrsys::pose_age::Site site = oxrsys::pose_age::Site::Other);
 
     // Head pose
     XrPosef GetHeadPose() const;
@@ -164,7 +165,7 @@ private:
     };
 
     glm::quat GetHeadRotation() const;
-    void UpdateFromStreaming();
+    void UpdateFromStreaming(oxrsys::pose_age::Site site);
     void RecordLocalOrigin() const;
     void StoreLabSamples(const LabSamples& samples);
     const AutomationHandState& GetAutomationState(Hand hand) const;

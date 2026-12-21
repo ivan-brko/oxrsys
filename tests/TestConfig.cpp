@@ -789,6 +789,45 @@ TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", 
     }
 }
 
+TEST_CASE("Config parser reads pose_age_compensation, off by default, and clamps its parameters", "[config][pose-age]")
+{
+    {
+        std::istringstream input("[streaming]\nphase_sync = true\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK_FALSE(values.poseAgeCompensation);
+        CHECK(values.poseAgeWindow == 31);
+        CHECK(values.poseAgeMaxPeriods == 2.0f);
+    }
+    {
+        std::istringstream input("[streaming]\npose_age_compensation = true\npose_age_window = 15\n"
+                                 "pose_age_max_periods = 1.5\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.poseAgeCompensation);
+        CHECK(values.poseAgeWindow == 15);
+        CHECK(values.poseAgeMaxPeriods == 1.5f);
+    }
+    {
+        std::istringstream input("[streaming]\npose_age_window = 2\npose_age_max_periods = 0\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.poseAgeWindow == 5);
+        CHECK(values.poseAgeMaxPeriods == 0.25f);
+    }
+    {
+        std::istringstream input("[streaming]\npose_age_window = 500\npose_age_max_periods = 9\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.poseAgeWindow == 127);
+        CHECK(values.poseAgeMaxPeriods == 4.0f);
+    }
+    {
+        std::istringstream input("[streaming]\npose_age_compensation = maybe\npose_age_window = wide\n"
+                                 "pose_age_max_periods = nan\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK_FALSE(values.poseAgeCompensation);
+        CHECK(values.poseAgeWindow == 31);
+        CHECK(values.poseAgeMaxPeriods == 2.0f);
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {

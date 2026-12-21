@@ -771,6 +771,18 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     }
 
     trackingReceiver_ = std::make_unique<TrackingReceiver>();
+    trackingReceiver_->SetRefreshRateHz(targetRefreshRateHz_.load());
+    if (config.poseAgeCompensation)
+    {
+        // pose_age_compensation (lab): the settings before any sample comes; the off case sets nothing.
+        trackingReceiver_->SetPoseAgeSettings({true, config.poseAgeWindow, config.poseAgeMaxPeriods});
+        const oxrsys::pose_age::Settings poseAge = trackingReceiver_->GetPoseAgeSettings();
+        spdlog::info("LAB pose_age on window={} max_periods={:.2f} clamp_us={} clock_jump_ms={} refresh_hz={} "
+                     "sites=waitframe,views,other",
+                     poseAge.window, poseAge.maxPeriods,
+                     oxrsys::pose_age::MaxExcessNs(poseAge.maxPeriods, targetRefreshRateHz_.load()) / 1000,
+                     oxrsys::pose_age::kClockJumpNs / 1'000'000, targetRefreshRateHz_.load());
+    }
     // USB ADB tracking is injected from its TCP listener and needs no UDP socket.
     if (wifiEnabled_ && !trackingReceiver_->Start())
     {
@@ -3880,6 +3892,8 @@ void StreamingServer::UpdatePredictionHorizon()
     const float horizonMs = oxrsys::streaming_latency::ComputePredictionHorizonMs(
         serverPipelineLatencyMs_.load(), clientPipelineLatencyMs_.load());
     trackingReceiver_->SetPredictionHorizonMs(horizonMs);
+    // pose_age_compensation's clamp is in refreshes of the negotiated rate (unused without the option).
+    trackingReceiver_->SetRefreshRateHz(targetRefreshRateHz_.load());
 }
 
 void StreamingServer::ResetClientLiveness()
