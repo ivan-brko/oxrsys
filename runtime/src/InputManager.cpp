@@ -409,23 +409,23 @@ glm::quat InputManager::GetHeadRotation() const
     return headQuat_;
 }
 
-void InputManager::Update(float deltaTime)
+void InputManager::Update(float deltaTime, oxrsys::pose_age::Site site)
 {
     (void)deltaTime;
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (trackingReceiver_ != nullptr && trackingReceiver_->IsReceiving())
     {
-        UpdateFromStreaming();
+        UpdateFromStreaming(site);
     }
 }
 
-void InputManager::UpdateFromStreaming()
+void InputManager::UpdateFromStreaming(oxrsys::pose_age::Site site)
 {
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     oxr::protocol::TrackingPacket packet;
     const bool recording = oxrsys::lab_records::Recorder::Get().Recording();
     LabSamples labSamples;
-    if (!trackingReceiver_->GetPredictedPose(packet, recording ? &labSamples.head : nullptr) &&
+    if (!trackingReceiver_->GetPredictedPose(packet, recording ? &labSamples.head : nullptr, site) &&
         !trackingReceiver_->GetLatestPose(packet))
     {
         return;

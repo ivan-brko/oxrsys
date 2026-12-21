@@ -108,6 +108,14 @@ phase_margin_extra_us = 0
 # and late refreshes. Costs that much of one core. The log shows "LAB keepwarm pct=N" when it starts. 0 = off (1-100).
 keep_cpu_warm_pct = 0
 
+# Lab: when a pose read gets a tracking sample older than usual (a pause of the link, or a read before the newest
+# sample came), predict that much further, so the frame shows the time a fresh sample would have. "Usual" is the
+# median of (read time - sample id) over the last pose_age_window reads (5-127); the extra is clamped to
+# pose_age_max_periods refreshes (0.25-4). The log shows "LAB pose_age" lines every 10 s. Off = as before.
+pose_age_compensation = false
+pose_age_window = 31
+pose_age_max_periods = 2.0
+
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
 # that read instead of a random 0-2.8 ms before it. Without such a client nothing is sent. Re-read every frame.

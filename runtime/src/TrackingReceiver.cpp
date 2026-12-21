@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -215,6 +216,7 @@ void TrackingReceiver::Reset()
     history_.clear();
     latestPacket_ = {};
     lastPoseRead_ = {};
+    ResetPoseAgeLocked();
     hasData_.store(false);
 }
 
@@ -364,7 +366,8 @@ TrackingReceiver::PoseRead TrackingReceiver::GetLastPoseRead() const
 }
 
 bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
-                                        oxrsys::lab_records::SampleInfo* sample) const
+                                        oxrsys::lab_records::SampleInfo* sample,
+                                        oxrsys::pose_age::Site site) const
 {
     if (!hasData_.load())
     {
@@ -376,9 +379,104 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
     {
         return false;
     }
+    return PredictLocked(outPacket, sample, site, SteadyClockNowNs());
+}
 
+bool TrackingReceiver::GetPredictedPoseAt(oxr::protocol::TrackingPacket& outPacket,
+                                          oxrsys::lab_records::SampleInfo* sample,
+                                          oxrsys::pose_age::Site site, int64_t readNs) const
+{
+    if (!hasData_.load())
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(poseMutex_);
+    if (history_.empty())
+    {
+        return false;
+    }
+    return PredictLocked(outPacket, sample, site, readNs);
+}
+
+void TrackingReceiver::SetPoseAgeSettings(const oxrsys::pose_age::Settings& settings)
+{
+    std::lock_guard<std::mutex> lock(poseMutex_);
+    poseAge_.enabled = settings.enabled;
+    poseAge_.window = oxrsys::pose_age::ClampWindow(settings.window);
+    poseAge_.maxPeriods = oxrsys::pose_age::ClampMaxPeriods(settings.maxPeriods);
+    for (auto& estimator : poseAgeEstimators_)
+    {
+        estimator.Configure(poseAge_.window);
+    }
+    poseAgeStats_ = {};
+    poseAgeSummaryNs_ = 0;
+}
+
+oxrsys::pose_age::Settings TrackingReceiver::GetPoseAgeSettings() const
+{
+    std::lock_guard<std::mutex> lock(poseMutex_);
+    return poseAge_;
+}
+
+oxrsys::pose_age::Stats TrackingReceiver::GetPoseAgeStats(oxrsys::pose_age::Site site) const
+{
+    std::lock_guard<std::mutex> lock(poseMutex_);
+    return poseAgeStats_[static_cast<size_t>(site) % poseAgeStats_.size()];
+}
+
+void TrackingReceiver::ResetPoseAgeLocked() const
+{
+    // A new client (or none): its samples' ids are of another clock, and no read of before says what is usual now.
+    for (auto& estimator : poseAgeEstimators_)
+    {
+        estimator.Reset();
+    }
+}
+
+void TrackingReceiver::LogPoseAgeSummaryLocked(int64_t readNs) const
+{
+    constexpr int64_t kSummaryPeriodNs = 10'000'000'000LL;
+    if (poseAgeSummaryNs_ == 0)
+    {
+        poseAgeSummaryNs_ = readNs + kSummaryPeriodNs;
+        return;
+    }
+    if (readNs < poseAgeSummaryNs_)
+    {
+        return;
+    }
+    poseAgeSummaryNs_ = readNs + kSummaryPeriodNs;
+    const uint32_t refreshHz = refreshRateHz_.load();
+    for (size_t i = 0; i < poseAgeStats_.size(); ++i)
+    {
+        const oxrsys::pose_age::Stats& stats = poseAgeStats_[i];
+        if (stats.reads == 0)
+        {
+            continue;
+        }
+        const auto& h = stats.histogram;
+        spdlog::info("LAB pose_age site={} reads={} compensated={} stale={} clamped={} warming_up={} clock_jumps={} "
+                     "no_sample={} mean_us={} max_us={} clamp_us={} median_us={} "
+                     "hist_us=0:{},<250:{},<500:{},<1000:{},<2000:{},<4000:{},<6000:{},<8000:{},<10000:{},<13000:{},"
+                     ">=13000:{}",
+                     oxrsys::pose_age::SiteName(static_cast<oxrsys::pose_age::Site>(i)), stats.reads,
+                     stats.compensated, stats.stale, stats.clamped, stats.warmingUp, stats.clockJumps,
+                     stats.noSample,
+                     stats.compensated > 0 ? stats.excessSumNs / static_cast<int64_t>(stats.compensated) / 1000 : 0,
+                     stats.excessMaxNs / 1000, oxrsys::pose_age::MaxExcessNs(poseAge_.maxPeriods, refreshHz) / 1000,
+                     poseAgeEstimators_[i].Warm() ? poseAgeEstimators_[i].MedianNs() / 1000 : 0, h[0], h[1], h[2],
+                     h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10]);
+    }
+    poseAgeStats_ = {};
+}
+
+bool TrackingReceiver::PredictLocked(oxr::protocol::TrackingPacket& outPacket,
+                                     oxrsys::lab_records::SampleInfo* sample,
+                                     oxrsys::pose_age::Site site, int64_t readNs) const
+{
     outPacket = history_.back().packet;
-    lastPoseRead_ = {history_.back().packet.timestampNs, history_.back().receiveTimeNs, SteadyClockNowNs()};
+    lastPoseRead_ = {history_.back().packet.timestampNs, history_.back().receiveTimeNs, readNs};
     if (sample != nullptr)
     {
         sample->id = lastPoseRead_.sampleId;
@@ -386,20 +484,35 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
         sample->poseReadNs = lastPoseRead_.readNs;
         sample->horizonMs = 0.0f;
     }
+
+    // pose_age_compensation: how much older than usual the newest sample is at this read (0 without the option).
+    // The prediction reaches that much further, so that it lands where a read with a sample of the usual age would.
+    float excessMs = 0.0f;
+    if (poseAge_.enabled)
+    {
+        const size_t index = static_cast<size_t>(site) % poseAgeEstimators_.size();
+        const uint32_t refreshHz = refreshRateHz_.load();
+        const oxrsys::pose_age::Result age = poseAgeEstimators_[index].Observe(
+            readNs, lastPoseRead_.sampleId, oxrsys::pose_age::MaxExcessNs(poseAge_.maxPeriods, refreshHz));
+        poseAgeStats_[index].Add(age, refreshHz > 0 ? 1'000'000'000LL / refreshHz : 0);
+        excessMs = static_cast<float>(static_cast<double>(age.excessNs) / 1e6);
+        LogPoseAgeSummaryLocked(readNs);
+    }
+
     if (history_.size() < 2)
     {
         return true;
     }
 
     float horizonMs = std::clamp(predictionHorizonMs_.load(), 0.0f, 80.0f);
-    if (horizonMs <= 0.01f)
+    if (horizonMs + excessMs <= 0.01f)
     {
         return true;
     }
 
     if (sample != nullptr)
     {
-        sample->horizonMs = horizonMs;
+        sample->horizonMs = horizonMs + excessMs;
     }
 
     const HistorySample& previous = history_[history_.size() - 2];
@@ -420,11 +533,14 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
          headAngularSpeed > 0.001f);
 
     float totalHorizonSeconds = horizonMs / 1000.0f;
-    float headRotationHorizonSeconds = hasHeadAngularVelocity
+    // The sample's excess age is added whole to every horizon below, after their own scaling: those scale the
+    // prediction from the time of a sample of the usual age, and the excess first brings an older sample to that time.
+    const float excessSeconds = excessMs / 1000.0f;
+    float headRotationHorizonSeconds = (hasHeadAngularVelocity
         ? totalHorizonSeconds
-        : totalHorizonSeconds * 0.5f;
-    float controllerRotationHorizonSeconds = totalHorizonSeconds;
-    float positionHorizonSeconds = totalHorizonSeconds * 0.5f;
+        : totalHorizonSeconds * 0.5f) + excessSeconds;
+    float controllerRotationHorizonSeconds = totalHorizonSeconds + excessSeconds;
+    float positionHorizonSeconds = totalHorizonSeconds * 0.5f + excessSeconds;
 
     // Issue: "look-down-moves-forward" (rotation -> translation coupling).
     // The client-reported head linear velocity during a head rotation is the
@@ -444,7 +560,7 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
                      0.0f, 1.0f)
         : 0.0f;
     float couplingScale = 1.0f - (1.0f - kCouplingMinHorizonScale) * couplingT;
-    float headPositionHorizonSeconds = positionHorizonSeconds * couplingScale;
+    float headPositionHorizonSeconds = totalHorizonSeconds * 0.5f * couplingScale + excessSeconds;
 
     float headReportedSpeed = glm::length(headLinVel);
 

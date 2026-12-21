@@ -704,7 +704,7 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     lastFrameTime_ = now;
 
     // Update input
-    inputManager_->Update(dt);
+    inputManager_->Update(dt, oxrsys::pose_age::Site::WaitFrame);
     XrExtent2Df bounds = {};
     GetStageBounds(&bounds);
 
@@ -1393,7 +1393,7 @@ XrResult Session::LocateViews(const XrViewLocateInfo* viewLocateInfo, XrViewStat
 
     // Refresh input tracking so render-thread late-latching gets the freshest
     // streamed pose rather than the pose captured earlier in WaitFrame.
-    inputManager_->Update(0.0f);
+    inputManager_->Update(0.0f, oxrsys::pose_age::Site::LocateViews);
 
     const XrSpaceLocation location = baseSpace->LocateWorldPose(inputManager_->GetHeadPose());
     viewState->type = XR_TYPE_VIEW_STATE;
