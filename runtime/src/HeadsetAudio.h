@@ -56,8 +56,9 @@ public:
     CaptureQueue& operator=(const CaptureQueue&) = delete;
 
     // Application's audio thread. Interleaved samples with 1 or 2 channels. Returns the state. Without kMuteMac for a
-    // format that cannot be sent, which the headset never plays. With it for a block that found no room: such a gap is
-    // short, and the Mac's speakers would only add to it.
+    // format that cannot be sent, which the headset never plays. With it for a block that is dropped because the queue
+    // is full or because another thread is submitting at the same time: such a gap is short, and the Mac's speakers
+    // would only add to it.
     uint32_t Submit(const float* samples, uint32_t frames, uint32_t channels, uint32_t sampleRateHz,
                     int64_t captureNs);
     uint32_t State() const { return state_.load(std::memory_order_acquire); }
