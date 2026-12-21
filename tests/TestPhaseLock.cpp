@@ -86,6 +86,16 @@ struct Scenario
     int64_t stallMaxNs = 0;
     // NoteSent with the send time (frame start + the Mac's part of the delay: all of it but pipelineNs, + 3 ms).
     bool noteSentWork = false;
+    // Delays on the headset's side (adaptive margin tests), not in the Mac's work: every keyframeEvery-th frame (0:
+    // none) is a keyframe that decodes keyframeDecodeNs later (and NoteSent says so with noteKeyframes); from
+    // questStallFrom to questStallTo seconds, questStallShare of the frames decode questStallNs later.
+    int keyframeEvery = 0;
+    int64_t keyframeDecodeNs = 0;
+    bool noteKeyframes = true;
+    double questStallShare = 0.0;
+    int64_t questStallNs = 0;
+    double questStallFromSeconds = 0.0;
+    double questStallToSeconds = 0.0;
 };
 
 struct Result
@@ -326,11 +336,21 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         }
         if (s.appSkipShare <= 0 || unit(rng) >= s.appSkipShare)
         {
-            inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
+            const size_t frameIndex = r.steps.size() - 1;
+            const bool keyframe = s.keyframeEvery > 0 && frameIndex % static_cast<size_t>(s.keyframeEvery) == 0;
+            const double seconds = static_cast<double>(frameStart) / 1e9;
+            int64_t questDelay = keyframe ? s.keyframeDecodeNs : 0;
+            if (s.questStallShare > 0 && seconds >= s.questStallFromSeconds && seconds < s.questStallToSeconds &&
+                unit(rng) < s.questStallShare)
+            {
+                questDelay += s.questStallNs;
+            }
+            inFlight.push_back({frameStart + static_cast<int64_t>(delay) + questDelay, frameStart + 2'000'000});
             if (s.noteSent)
             {
                 const int64_t macPart = std::max<int64_t>(static_cast<int64_t>(delay) - s.pipelineNs, -2'500'000);
-                controller.NoteSent(frameStart + 2'000'000, s.noteSentWork ? frameStart + 3'000'000 + macPart : 0);
+                controller.NoteSent(frameStart + 2'000'000, s.noteSentWork ? frameStart + 3'000'000 + macPart : 0,
+                                    keyframe && s.noteKeyframes);
             }
         }
 
@@ -2769,4 +2789,72 @@ TEST_CASE("Phase lock adaptive margin: stalls no margin covers do not raise it, 
     const double quiet = RepeatShare(r, 20, 60, kPeriod120);
     INFO("repeats 20-60 s " << quiet << " 60-100 s " << episode);
     CHECK(episode < quiet + 0.01);
+}
+
+// Review round 2, N2: keyframes through the phase lock's own path. A keyframe every 12 frames that decodes 6 ms later on
+// the headset (its Mac work is ordinary): its misses are known for keyframes from NoteSent's flag and do not raise the
+// margin. The same stream without the flag raises it, so the flag is what keeps it down.
+TEST_CASE("Phase lock adaptive margin: misses of keyframes do not raise it", "[phase-lock][adaptive-margin]")
+{
+    Scenario s = ContentionScenario();
+    s.contentionExtraNs = 0;
+    s.seconds = 60.0;
+    s.noteSentWork = true;
+    s.keyframeEvery = 12;
+    s.keyframeDecodeNs = 6'000'000;
+    Controller flagged(Adaptive());
+    const Result r = Simulate(s, flagged);
+    const auto summary = flagged.GetMarginSummary();
+    INFO("misses " << summary.totals.misses << " keyframe " << summary.totals.keyframes << " counted "
+                   << summary.totals.counted << " ups " << summary.totals.ups);
+    CHECK(summary.totals.keyframes > 200);
+    CHECK(summary.totals.counted < summary.totals.keyframes / 20);
+    CHECK(summary.totals.ups == 0);
+    CHECK(ExtraAt(r, 59.0) == 1'000'000);
+
+    s.noteKeyframes = false;
+    Controller unflagged(Adaptive());
+    const Result u = Simulate(s, unflagged);
+    const auto plain = unflagged.GetMarginSummary();
+    INFO("without the flag: counted " << plain.totals.counted << " ups " << plain.totals.ups);
+    CHECK(plain.totals.keyframes == 0);
+    CHECK(plain.totals.ups > 0);
+}
+
+// Review round 2, N1: an episode that begins right after a chain was undone. Headset-side stalls (8 ms, the Mac's work
+// ordinary, so they count) at 3 a second from 20 to 58 s raise the margin, which does not help: the chain is undone
+// and raises above its start are blocked. 30 Hz contention from 58 s (+3 ms on every third frame) lifts the block and
+// is covered within a couple of seconds.
+TEST_CASE("Phase lock adaptive margin: an episode right after an undone chain is covered quickly",
+          "[phase-lock][adaptive-margin]")
+{
+    Scenario s = ContentionScenario();
+    s.noteSentWork = true;
+    s.questStallShare = 3.0 / 120.0;
+    s.questStallNs = 8'000'000;
+    s.questStallFromSeconds = 20.0;
+    s.questStallToSeconds = 58.0;
+    s.contentionFromSeconds = 58.0;
+    s.contentionToSeconds = 100.0;
+    s.seconds = 100.0;
+    {
+        Scenario before = s;
+        before.seconds = 58.0;
+        Controller probe(Adaptive());
+        Simulate(before, probe);
+        const auto summary = probe.GetMarginSummary();
+        INFO("up to 58 s: ups " << summary.totals.ups << " reverts " << summary.totals.reverts << " blocked "
+                                << summary.totals.blocked << " margin " << summary.wantedNs);
+        REQUIRE(summary.totals.reverts >= 1);
+        REQUIRE(summary.totals.blocked >= 1);
+    }
+    Controller controller(Adaptive());
+    const Result r = Simulate(s, controller);
+    const auto summary = controller.GetMarginSummary();
+    const double episode = RepeatShare(r, 61, 100, kPeriod120);
+    INFO("extra at 58 s " << ExtraAt(r, 58.0) << " 59 s " << ExtraAt(r, 59.0) << " 60 s " << ExtraAt(r, 60.0)
+                          << "; lifted " << summary.totals.lifted << "; repeats 61-100 s " << episode);
+    CHECK(ExtraAt(r, 60.0) >= 2'000'000);
+    CHECK(episode < 0.01);
+    CHECK(controller.GiveUps() == 0);
 }

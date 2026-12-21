@@ -32,6 +32,7 @@ struct Run
 {
     std::vector<int64_t> applied; // per frame
     std::vector<int64_t> wanted;
+    std::vector<uint32_t> chains; // Totals().chains after each frame
     uint64_t lateFrames = 0;
     std::vector<uint64_t> lateByFrame; // cumulative
 };
@@ -61,6 +62,7 @@ Run Drive(MarginController& c, int64_t frames, const std::function<bool(int64_t,
         c.Update(now, applied);
         run.applied.push_back(applied);
         run.wanted.push_back(c.WantedNs());
+        run.chains.push_back(c.Totals().chains);
         if (late(i, applied))
         {
             ++run.lateFrames;
@@ -324,6 +326,20 @@ TEST_CASE("Adaptive margin: a steady late pattern every third frame does not mak
     // At most one raise per floor hold after the first chain, and every chain kept.
     CHECK(c.Totals().ups <= 2 + 300 / 30 + 1);
     CHECK(c.Totals().reverts == 0);
+    // Frame by frame: no two chains begin within the floor hold (30 s) after the first one's trial.
+    int64_t lastChain = -1;
+    for (size_t i = from + 1; i < run.chains.size(); ++i)
+    {
+        if (run.chains[i] > run.chains[i - 1])
+        {
+            if (lastChain >= 0)
+            {
+                CHECK(static_cast<int64_t>(i) - lastChain >= 120 * 30);
+            }
+            lastChain = static_cast<int64_t>(i);
+        }
+    }
+    CHECK(lastChain >= 0);
 }
 
 // The same pattern without the floor (floor hold 0) is the saw tooth the floor is there for: a probe every few seconds.
@@ -430,4 +446,86 @@ TEST_CASE("Adaptive margin: an episode that begins with the chain is kept", "[ad
     const uint64_t misses = run.lateByFrame.back() - run.lateByFrame[static_cast<size_t>(onset)];
     INFO("misses after the onset " << misses);
     CHECK(misses < 60);
+}
+
+// The trial on, every frame late whatever the margin: the chains climb to the max and no further, and the probes find
+// the max no better than a step below it.
+TEST_CASE("Adaptive margin: with the trial, still clamped at max", "[adaptive-margin]")
+{
+    MarginSettings s;
+    MarginController c(s, 1 * kMs);
+    const Run run = Drive(c, 120 * 120, [](int64_t, int64_t) { return true; }, 1 * kMs);
+    int64_t highest = 0;
+    for (size_t i = 0; i < run.wanted.size(); ++i)
+    {
+        highest = std::max(highest, run.wanted[i]);
+        CHECK(run.applied[i] <= s.maxNs);
+        CHECK(run.applied[i] >= s.minNs);
+    }
+    CHECK(highest == s.maxNs);
+    CHECK(c.Totals().saturated > 0);
+    CHECK(c.Totals().reverts > 0);
+    CHECK(c.Totals().kept == 0);
+}
+
+// Review round 2: a background miss extends a chain past what an episode needs (2.4 -> 3.4 -> 4.0 for a need of
+// 2.45 ms). The probe a step down from the top finds the step useless; undoing more than that step would leave the
+// margin under the need with raises blocked. Undone step by step, it stops where the next step down pays.
+TEST_CASE("Adaptive margin: undoing a chain stops above an episode's need", "[adaptive-margin]")
+{
+    const int64_t needNs = 2'450'000;
+    MarginController c(MarginSettings{}, 1 * kMs);
+    std::mt19937 rng(4);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    // Two background misses right after the episode is covered make the chain go on to the max.
+    const Run run = Drive(c, 120 * 120,
+                          [&](int64_t i, int64_t applied) {
+                              const bool episode = i % 3 == 0 && applied < needNs;
+                              const bool push = i >= 40 && i < 40 + 12 * 4 && i % 12 == 0;
+                              return episode || push;
+                          },
+                          1 * kMs);
+    size_t below = 0;
+    int64_t lowest = run.wanted.back();
+    for (size_t i = 120 * 2; i < run.applied.size(); ++i)
+    {
+        below += run.applied[i] < needNs - MarginSettings{}.downStepNs ? 1 : 0;
+        lowest = std::min(lowest, run.wanted[i]);
+    }
+    INFO("ups " << c.Totals().ups << " reverts " << c.Totals().reverts << " kept " << c.Totals().kept
+                << " frames below the need " << below << " lowest " << lowest);
+    CHECK(c.Totals().ups >= 3);
+    CHECK(c.Totals().reverts >= 1);
+    CHECK(below < run.applied.size() / 50);
+    // A probe goes one step below the margin it tests, never back to where the chain began (1 ms).
+    CHECK(lowest >= needNs - MarginSettings{}.upStepNs);
+    CHECK(run.wanted.back() >= needNs - MarginSettings{}.downStepNs);
+}
+
+// After a chain is undone, raises above its start are blocked; an episode that begins then (30 Hz contention: misses
+// at four times the raising rate) lifts the block within about a second.
+TEST_CASE("Adaptive margin: an episode lifts the block of an undone chain", "[adaptive-margin]")
+{
+    const int64_t needNs = 2'450'000;
+    MarginController c(MarginSettings{}, 1 * kMs);
+    const int64_t onset = 120 * 20;
+    // A burst of four misses at 2 s (the chain), then at the same rate whatever the margin until 18 s: undone.
+    const Run run = Drive(c, 120 * 60,
+                          [&](int64_t i, int64_t applied) {
+                              const bool background = i >= 240 && i < 120 * 18 && i % 30 == 0;
+                              const bool burst = i >= 240 && i < 252;
+                              const bool episode = i >= onset && i % 3 == 0 && applied < needNs;
+                              return background || burst || episode;
+                          },
+                          1 * kMs);
+    REQUIRE(c.Totals().reverts >= 1);
+    int64_t covered = -1;
+    for (size_t i = static_cast<size_t>(onset); i < run.applied.size() && covered < 0; ++i)
+    {
+        covered = run.applied[i] >= needNs ? static_cast<int64_t>(i) - onset : -1;
+    }
+    INFO("covered " << covered / 120.0 << " s after the onset; lifted " << c.Totals().lifted << " blocked "
+                    << c.Totals().blocked);
+    REQUIRE(covered >= 0);
+    CHECK(covered < 120 * 2);
 }

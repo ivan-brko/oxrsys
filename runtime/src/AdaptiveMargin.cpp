@@ -148,13 +148,13 @@ int64_t MarginController::Update(int64_t nowNs, int64_t appliedNs)
     }
     if (trial_ == Trial::Probing && armed_)
     {
-        // The chain paid if at its start, within as long a time, the misses come at least 1 / keepRatio times as often
+        // The chain paid if a step down, within as long a time, the misses come at least 1 / keepRatio times as often
         // as at its top (and upMisses of them). A fixed number to reach, so stopping as soon as it is reached does not
         // bias the test; a probe of an episode the chain cures ends after a few misses.
         const int64_t elapsedNs = std::max<int64_t>(nowNs - settings_.upWindowNs - armedFromNs_, 0);
         const uint32_t probe = CountBetween(armedFromNs_, armedFromNs_ + settings_.trialNs);
         if (probe >= settings_.upMisses &&
-            static_cast<double>(probe) * settings_.keepRatio > static_cast<double>(chainAfter_))
+            static_cast<double>(probe) * settings_.keepRatio >= static_cast<double>(chainAfter_))
         {
             trial_ = Trial::None;
             ++totals_.kept;
@@ -169,12 +169,24 @@ int64_t MarginController::Update(int64_t nowNs, int64_t appliedNs)
         }
         if (elapsedNs >= settings_.trialNs)
         {
-            // As many misses a step lower as at the top: the chain was not the margin's matter. Back to where it
-            // began, and no raise for a while.
-            trial_ = Trial::None;
-            wantedNs_ = chainStartMarginNs_;
+            // As many misses a step lower as at the top: that step was not the margin's matter, and it is undone. The
+            // steps below it may still cover an episode (a background miss can extend a chain past what an episode
+            // needs): probe the next one down against this one, until a step pays (kept here) or the chain's start.
             ++totals_.reverts;
+            if (wantedNs_ > chainStartMarginNs_)
+            {
+                chainTopNs_ = wantedNs_;
+                chainAfter_ = probe;
+                wantedNs_ = std::max(wantedNs_ - settings_.upStepNs, chainStartMarginNs_);
+                armed_ = false;
+                lastDownNs_ = nowNs;
+                return wantedNs_;
+            }
+            // Back at the chain's start: no raise above it for a while. Raises up to it stay allowed, so a step down
+            // below a need comes back at once.
+            trial_ = Trial::None;
             floorNs_ = -1;
+            raiseCapNs_ = wantedNs_;
             raiseBlockedUntilNs_ = nowNs + revertBlockNs_;
             revertBlockNs_ = std::min(revertBlockNs_ * 2, settings_.maxRevertBlockNs);
             lastDownNs_ = nowNs;
@@ -188,7 +200,16 @@ int64_t MarginController::Update(int64_t nowNs, int64_t appliedNs)
 
     if (armed_ && CountSince(nowNs - settings_.upWindowNs) >= settings_.upMisses)
     {
-        if (nowNs < raiseBlockedUntilNs_)
+        if (nowNs < raiseBlockedUntilNs_ && wantedNs_ >= raiseCapNs_ &&
+            CountSince(nowNs - 2 * settings_.upWindowNs) >= 4 * settings_.upMisses)
+        {
+            // Misses at twice the rate that raises, held for two windows: an episode, not the background the block is
+            // for (random misses come in bursts of a few, not of 16 in a second). Lift it.
+            raiseBlockedUntilNs_ = 0;
+            ++totals_.lifted;
+        }
+        const bool blocked = nowNs < raiseBlockedUntilNs_ && wantedNs_ >= raiseCapNs_;
+        if (blocked)
         {
             // Blocked after a chain that did not pay: the steps down go on (these misses are not the margin's).
             if (lastBlockedNs_ == 0 || nowNs - lastBlockedNs_ >= settings_.upWindowNs)
@@ -199,6 +220,7 @@ int64_t MarginController::Update(int64_t nowNs, int64_t appliedNs)
         }
         else if (wantedNs_ < settings_.maxNs)
         {
+            totals_.chains += trial_ == Trial::None ? 1 : 0;
             if (settings_.trialNs > 0 && trial_ == Trial::None)
             {
                 // A new chain: what it is judged against.
@@ -208,6 +230,10 @@ int64_t MarginController::Update(int64_t nowNs, int64_t appliedNs)
             floorNs_ = wantedNs_;
             floorUntilNs_ = nowNs + settings_.floorHoldNs;
             wantedNs_ = std::min(wantedNs_ + settings_.upStepNs, settings_.maxNs);
+            if (nowNs < raiseBlockedUntilNs_)
+            {
+                wantedNs_ = std::min(wantedNs_, raiseCapNs_); // up to the probed margin while blocked
+            }
             armed_ = false;
             missCount_ = 0;
             lastRaiseNs_ = nowNs;

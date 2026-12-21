@@ -35,10 +35,14 @@
 //   trial   a raise must pay. Raises during a trial make one chain; once the grid has held the last one for trial, a
 //           probe: one step back down (not below the chain's start), and the misses there compared with those at the top
 //           over as long a time. At least 1 / keepRatio times as many (and upMisses): back to the top, kept, the probed
-//           margin a floor. Not within trial: back to the chain's start (no floor), and no raise for revertBlock (the
-//           steps down go on),
-//           doubled after each undone chain up to maxRevertBlock and back to revertBlock after one that paid. No step
-//           down during a trial. Misses the margin cannot help (random stalls within fixableExcess but longer than the
+//           margin a floor. Not within trial: that step is undone, and the next one down is probed against the probed
+//           margin the same way (a background miss can extend a chain past what an episode needs, and the lower steps
+//           may still be needed), until a step pays (kept there) or the chain's start. There, no floor, and for
+//           revertBlock no raise above it (raises up to it stay allowed, so a step down below a need comes back at
+//           once; the steps down go on),
+//           doubled after each undone chain up to maxRevertBlock and back to revertBlock after one that paid. Misses at
+//           twice the raising rate for two windows (4 x upMisses within 2 x upWindow) lift the block: an episode, not
+//           background. No step down during a trial. Misses the margin cannot help (random stalls within fixableExcess but longer than the
 //           margin) then cost one trial and probe per block instead of a margin held high.
 // The margin the grid has reached (applied) is the phase lock's: it slews to the wanted one at slew per frame.
 
@@ -120,6 +124,8 @@ public:
         uint32_t kept = 0;       // trials: chains that paid
         uint32_t reverts = 0;    // trials: chains undone
         uint32_t blocked = 0;    // raises due while blocked after an undone chain
+        uint32_t lifted = 0;     // blocks lifted by an episode
+        uint32_t chains = 0;     // chains of raises begun
     };
     const Counters& Totals() const { return totals_; }
 
@@ -154,6 +160,7 @@ private:
     int64_t chainTopNs_ = 0;
     uint32_t chainAfter_ = 0;        // and in the trial at its top
     int64_t raiseBlockedUntilNs_ = 0;
+    int64_t raiseCapNs_ = 0;         // while blocked, raises go no higher than this
     int64_t lastBlockedNs_ = 0;
     int64_t revertBlockNs_ = 0;
     Counters totals_;
