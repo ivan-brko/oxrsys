@@ -757,6 +757,38 @@ TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[con
     }
 }
 
+TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
+{
+    {
+        std::istringstream input("[streaming]\nphase_sync = true\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 0);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = 50\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 50);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = 1\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 1);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = 100\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 100);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = 250\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 100);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = -5\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 0);
+    }
+    {
+        std::istringstream input("[streaming]\nkeep_cpu_warm_pct = warm\n");
+        CHECK(ParseConfigToml(input).keepCpuWarmPct == 0);
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {

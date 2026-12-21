@@ -22,6 +22,7 @@ add_library(oxrsys_runtime SHARED
     src/HandTracker.cpp
     src/StreamingServer.cpp
     src/PhaseLock.cpp
+    src/KeepWarm.cpp
     src/LinkServer.cpp
     src/LinkHomeBridge.cpp
     src/LinkUsbTransport.cpp

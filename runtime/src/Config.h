@@ -65,6 +65,10 @@ struct ConfigValues
     // this much earlier, and the motion-to-photon latency grows by as much. A Mac hiccup shorter than the extra no longer
     // costs a repeat. 0 = the lock of before. Read when streaming starts.
     int phaseMarginExtraUs = 0;
+    // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
+    // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
+    // state. 0 = off (no thread), 1-100. Read when streaming starts.
+    int keepCpuWarmPct = 0;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

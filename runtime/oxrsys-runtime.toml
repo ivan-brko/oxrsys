@@ -103,6 +103,11 @@ phase_sync_target_fixed = false
 # the latency grows by as much. The log's phase_sync line shows target_extra=. 0 = off.
 phase_margin_extra_us = 0
 
+# Lab: while streaming, one background thread busy keep_cpu_warm_pct % of every 10 ms (and asleep the rest), the
+# same load as the bench's `macload cpu1@N`. Such a load keeps the Mac's CPU out of a slow state that adds latency
+# and late refreshes. Costs that much of one core. The log shows "LAB keepwarm pct=N" when it starts. 0 = off (1-100).
+keep_cpu_warm_pct = 0
+
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
 # that read instead of a random 0-2.8 ms before it. Without such a client nothing is sent. Re-read every frame.
