@@ -10,10 +10,13 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <random>
 #include <vector>
 
 using oxrsys::phase_lock::MarginController;
+using oxrsys::phase_lock::ClassifyMiss;
 using oxrsys::phase_lock::MarginSettings;
+using oxrsys::phase_lock::MissKind;
 using oxrsys::phase_lock::Sanitized;
 
 namespace
@@ -182,6 +185,7 @@ TEST_CASE("Adaptive margin: clamped at max and min", "[adaptive-margin]")
 {
     MarginSettings s;
     s.upMisses = 1;
+    s.trialNs = 0; // without the trial (see the trial's tests)
     MarginController c(s, 1 * kMs);
     // Every frame late, whatever the margin: up to max in steps, then it stays there.
     const Run run = Drive(c, 120 * 60, [](int64_t, int64_t) { return true; }, 1 * kMs);
@@ -211,6 +215,7 @@ TEST_CASE("Adaptive margin: clamped at max and min", "[adaptive-margin]")
 TEST_CASE("Adaptive margin: decays by the step every interval once quiet, isolated misses allowed", "[adaptive-margin]")
 {
     MarginSettings s; // down 100 us per 1 s, quiet 3 s after a raise, at most 2 misses per second
+    s.trialNs = 0;    // no step down during a trial: tested with the trial below
     SECTION("from a raise: nothing for the quiet time, then 100 us per second")
     {
         MarginController c(s, 1 * kMs);
@@ -256,6 +261,7 @@ TEST_CASE("Adaptive margin: decays by the step every interval once quiet, isolat
 TEST_CASE("Adaptive margin: not back to the margin that failed for the floor hold", "[adaptive-margin]")
 {
     MarginSettings s;
+    s.trialNs = 0; // the floor alone (a raise without misses after it would not pass its trial)
     MarginController c(s, 2 * kMs);
     int64_t t = kSecond;
     c.Update(t, 2 * kMs);
@@ -300,32 +306,24 @@ TEST_CASE("Adaptive margin: a steady late pattern every third frame does not mak
     }
     REQUIRE(over >= 0);
     CHECK(over < 120);
-    // From 5 s on: within [need - one step down, need + one step up], few direction changes, few misses.
-    const size_t from = 120 * 5;
+    // From 10 s on (after the first chain's trial and its probe, a step down at 2 ms): within [need - one step down,
+    // need + one step up], few direction changes, few misses.
+    const size_t from = 120 * 10;
     for (size_t i = from; i < run.wanted.size(); ++i)
     {
         CHECK(run.wanted[i] >= needNs - s.downStepNs);
         CHECK(run.wanted[i] <= needNs + s.upStepNs);
     }
-    // A probe below the need at most once per floor hold (30 s) after the quiet time: up-down pairs.
+    // A probe below the need at most once per floor hold (30 s): the step below it, the raise, the trial's probe a step
+    // down (at the probed margin) and back up: four direction changes a cycle.
     const int changes = DirectionChanges(run.wanted, from);
-    CHECK(changes <= 2 * (295 / 30 + 1));
+    CHECK(changes <= 4 * (290 / 30 + 1));
     const uint64_t misses = run.lateByFrame.back() - run.lateByFrame[from - 1];
     const double share = static_cast<double>(misses) / static_cast<double>(frames - static_cast<int64_t>(from));
     CHECK(share < 0.003);
-    // And frame by frame: never two raises within the floor hold.
-    int64_t lastUp = -1;
-    for (size_t i = from + 1; i < run.wanted.size(); ++i)
-    {
-        if (run.wanted[i] > run.wanted[i - 1])
-        {
-            if (lastUp >= 0)
-            {
-                CHECK(static_cast<int64_t>(i) - lastUp >= 120 * 30);
-            }
-            lastUp = static_cast<int64_t>(i);
-        }
-    }
+    // At most one raise per floor hold after the first chain, and every chain kept.
+    CHECK(c.Totals().ups <= 2 + 300 / 30 + 1);
+    CHECK(c.Totals().reverts == 0);
 }
 
 // The same pattern without the floor (floor hold 0) is the saw tooth the floor is there for: a probe every few seconds.
@@ -342,4 +340,94 @@ TEST_CASE("Adaptive margin: without the floor the steady pattern probes far more
                                 [&](int64_t i, int64_t applied) { return i % 3 == 0 && applied < needNs; }, 1 * kMs);
     CHECK(2 * c.Totals().ups > 3 * held.Totals().ups);
     CHECK(run.lateFrames > withFloor.lateFrames);
+}
+
+TEST_CASE("Adaptive margin: misses no margin helps with, and keyframes, do not count", "[adaptive-margin]")
+{
+    const MarginSettings s; // fixable up to 4 ms over the median work
+    CHECK(ClassifyMiss(s, false, true, 3'900'000) == MissKind::Fixable);
+    CHECK(ClassifyMiss(s, false, true, 4'000'000) == MissKind::Fixable);
+    CHECK(ClassifyMiss(s, false, true, 4'000'001) == MissKind::Unfixable);
+    CHECK(ClassifyMiss(s, false, true, -500'000) == MissKind::Fixable);
+    CHECK(ClassifyMiss(s, false, false, 9'000'000) == MissKind::Unknown);
+    CHECK(ClassifyMiss(s, true, true, 1'000'000) == MissKind::Keyframe);
+    MarginSettings all = s;
+    all.fixableExcessNs = 0;
+    all.countKeyframes = true;
+    CHECK(ClassifyMiss(all, false, true, 9'000'000) == MissKind::Fixable);
+    CHECK(ClassifyMiss(all, true, true, 1'000'000) == MissKind::Fixable);
+
+    MarginController c(s, 1 * kMs);
+    c.Update(kSecond, 1 * kMs);
+    for (int i = 0; i < 10; ++i)
+    {
+        c.OnMiss(kSecond + i * kMs, i % 2 == 0 ? MissKind::Unfixable : MissKind::Keyframe);
+    }
+    CHECK(c.Update(kSecond + 20 * kMs, 1 * kMs) == 1 * kMs);
+    CHECK(c.Totals().misses == 10);
+    CHECK(c.Totals().counted == 0);
+    CHECK(c.Totals().unfixable == 5);
+    CHECK(c.Totals().keyframes == 5);
+    for (int i = 0; i < 4; ++i)
+    {
+        c.OnMiss(kSecond + 30 * kMs + i * kMs, i == 0 ? MissKind::Unknown : MissKind::Fixable);
+    }
+    CHECK(c.Update(kSecond + 40 * kMs, 1 * kMs) == 2 * kMs);
+    CHECK(c.Totals().counted == 4);
+    CHECK(c.Totals().unknown == 1);
+}
+
+// Random misses a margin does not cure (stalls within the fixable limit but longer than the margin), at the rates of the
+// runs: the trial undoes each chain of raises, and the block keeps the margin near its minimum.
+TEST_CASE("Adaptive margin: a raise that does not pay is undone", "[adaptive-margin]")
+{
+    for (double perSecond : {1.35, 2.0, 3.0})
+    {
+        for (uint32_t seed : {1u, 2u, 3u})
+        {
+            MarginController c(MarginSettings{}, 1 * kMs);
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<double> unit(0.0, 1.0);
+            const Run run = Drive(c, 120 * 600, [&](int64_t, int64_t) { return unit(rng) < perSecond / 120.0; },
+                                  1 * kMs);
+            double sum = 0;
+            for (int64_t a : run.applied)
+            {
+                sum += static_cast<double>(a);
+            }
+            const double meanMs = sum / static_cast<double>(run.applied.size()) / 1e6;
+            INFO(perSecond << " misses/s seed " << seed << ": mean margin " << meanMs << " ms, ups " << c.Totals().ups
+                           << " reverts " << c.Totals().reverts << " kept " << c.Totals().kept);
+            // At the runs' rates, if every miss were within the fixable limit (most are not: those are not counted).
+            CHECK(meanMs < (perSecond <= 2.0 ? 1.3 : 1.6));
+            CHECK(c.Totals().kept <= c.Totals().reverts + 1);
+        }
+    }
+}
+
+// The same pattern as above, but starting after a clean minute: the chain is kept (by its trial or its probe).
+TEST_CASE("Adaptive margin: an episode that begins with the chain is kept", "[adaptive-margin]")
+{
+    const int64_t needNs = 2'450'000;
+    MarginController c(MarginSettings{}, 1 * kMs);
+    const int64_t onset = 120 * 60;
+    const Run run = Drive(c, 120 * 120,
+                          [&](int64_t i, int64_t applied) { return i >= onset && i % 3 == 0 && applied < needNs; },
+                          1 * kMs);
+    INFO("ups " << c.Totals().ups << " kept " << c.Totals().kept << " reverts " << c.Totals().reverts);
+    CHECK(c.Totals().reverts == 0);
+    CHECK(c.Totals().kept >= 1);
+    // Over the need from a second after the onset, but for the probe a step down (until a few misses show it) and
+    // the step below the need once per floor hold.
+    size_t below = 0, count = 0;
+    for (size_t i = static_cast<size_t>(onset + 120); i < run.applied.size(); ++i)
+    {
+        below += run.applied[i] < needNs - MarginSettings{}.downStepNs ? 1 : 0;
+        ++count;
+    }
+    INFO("frames below the need " << below << " of " << count);
+    CHECK(below < count / 50);
+    const uint64_t misses = run.lateByFrame.back() - run.lateByFrame[static_cast<size_t>(onset)];
+    INFO("misses after the onset " << misses);
+    CHECK(misses < 60);
 }

@@ -587,6 +587,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         {
             values.phaseMarginAdaptive = ParseBool(value);
         }
+        else if (key == "phase_margin_count_keyframes")
+        {
+            values.phaseMarginCountKeyframes = ParseBool(value);
+        }
         else if (key.rfind("phase_margin_", 0) == 0 && key != "phase_margin_extra_us")
         {
             // The adaptive margin's integers (lab): name, field, range. Unknown phase_margin_ keys are ignored.
@@ -609,6 +613,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 {"phase_margin_quiet_ms", &ConfigValues::phaseMarginQuietMs, 0, 600000},
                 {"phase_margin_floor_hold_ms", &ConfigValues::phaseMarginFloorHoldMs, 0, 600000},
                 {"phase_margin_slew_us", &ConfigValues::phaseMarginSlewUs, 1, 100},
+                {"phase_margin_fixable_us", &ConfigValues::phaseMarginFixableUs, 0, 20000},
+                {"phase_margin_trial_ms", &ConfigValues::phaseMarginTrialMs, 0, 60000},
+                {"phase_margin_trial_keep_pct", &ConfigValues::phaseMarginTrialKeepPct, 0, 100},
+                {"phase_margin_revert_block_ms", &ConfigValues::phaseMarginRevertBlockMs, 0, 600000},
             };
             for (const MarginKey& marginKey : kMarginKeys)
             {

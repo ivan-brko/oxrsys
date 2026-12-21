@@ -84,6 +84,15 @@ struct ConfigValues
     int phaseMarginQuietMs = 3000;     // 0-600000
     int phaseMarginFloorHoldMs = 30000; // 0-600000 (0: no floor)
     int phaseMarginSlewUs = 100;       // 1-100 (the lock's max step)
+    // Misses that count (AdaptiveMargin.h): the culprit's Mac work at most phase_margin_fixable_us over the median (0:
+    // all), keyframes only with phase_margin_count_keyframes. A chain of raises is undone when, after holding it for
+    // phase_margin_trial_ms, the misses did not fall to phase_margin_trial_keep_pct % of those before; then no raise for
+    // phase_margin_revert_block_ms (doubling, up to 10 min).
+    int phaseMarginFixableUs = 4000;   // 0-20000
+    bool phaseMarginCountKeyframes = false;
+    int phaseMarginTrialMs = 5000;     // 0-60000 (0: no trial)
+    int phaseMarginTrialKeepPct = 50;  // 0-100
+    int phaseMarginRevertBlockMs = 60000; // 0-600000
     // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.

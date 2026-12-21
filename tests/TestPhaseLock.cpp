@@ -80,6 +80,12 @@ struct Scenario
     double contentionToSeconds = -1.0;
     int contentionEvery = 3;
     int64_t contentionExtraNs = 0;
+    // Mac stalls (adaptive margin tests): this share of the frames is decoded a uniform stallMin-stallMax later.
+    double stallShare = 0.0;
+    int64_t stallMinNs = 0;
+    int64_t stallMaxNs = 0;
+    // NoteSent with the send time (frame start + the Mac's part of the delay: all of it but pipelineNs, + 3 ms).
+    bool noteSentWork = false;
 };
 
 struct Result
@@ -313,12 +319,18 @@ Result Simulate(const Scenario& s, Controller& controller, double settleSeconds 
         {
             delay += static_cast<double>(s.contentionExtraNs);
         }
+        if (s.stallShare > 0 && unit(rng) < s.stallShare)
+        {
+            delay += static_cast<double>(s.stallMinNs) +
+                     unit(rng) * static_cast<double>(s.stallMaxNs - s.stallMinNs);
+        }
         if (s.appSkipShare <= 0 || unit(rng) >= s.appSkipShare)
         {
             inFlight.push_back({frameStart + static_cast<int64_t>(delay), frameStart + 2'000'000});
             if (s.noteSent)
             {
-                controller.NoteSent(frameStart + 2'000'000);
+                const int64_t macPart = std::max<int64_t>(static_cast<int64_t>(delay) - s.pipelineNs, -2'500'000);
+                controller.NoteSent(frameStart + 2'000'000, s.noteSentWork ? frameStart + 3'000'000 + macPart : 0);
             }
         }
 
@@ -2698,6 +2710,7 @@ TEST_CASE("Phase lock adaptive margin: fast swings of the margin keep the lock",
     settings.margin.downStepNs = 1'000'000;
     settings.margin.downEveryNs = 300'000'000;
     settings.margin.downMaxMisses = 1000;
+    settings.margin.trialNs = 0; // every raise stands
     // Bursts of late frames, made by a pipeline step: the scenario's random pipeline steps of 1.5 ms every second.
     s.pipelineStepNs = 1'500'000;
     s.pipelineStepMaxNs = 3'000'000;
@@ -2716,4 +2729,44 @@ TEST_CASE("Phase lock adaptive margin: fast swings of the margin keep the lock",
     }
     // The margin moves the grid, the guard's offset not: the two differ by the margin's moves, within max - min.
     CHECK(std::llabs(summary.marginMoveNs) <= 3'000'000);
+}
+
+// Mac stalls longer than the max margin (5-9 ms over the median work, about 1.4 a second as in the runs): with the send
+// times the lock knows them for what they are, and the margin stays at its minimum. The 30 Hz contention (3 ms over the
+// median work) still counts and raises it.
+TEST_CASE("Phase lock adaptive margin: stalls no margin covers do not raise it, contention still does",
+          "[phase-lock][adaptive-margin]")
+{
+    Scenario s = ContentionScenario();
+    s.noteSentWork = true;
+    s.stallShare = 0.012;
+    s.stallMinNs = 5'000'000;
+    s.stallMaxNs = 9'000'000;
+    Controller controller(Adaptive());
+    const Result r = Simulate(s, controller);
+    const auto summary = controller.GetMarginSummary();
+    double before = 0, n = 0;
+    for (size_t i = 0; i < r.frameTimes.size(); ++i)
+    {
+        const double t = static_cast<double>(r.frameTimes[i]) / 1e9;
+        if (t >= 20 && t < 60)
+        {
+            before += static_cast<double>(r.extras[i]);
+            ++n;
+        }
+    }
+    INFO("mean extra 20-60 s " << before / n / 1e6 << " ms; misses " << summary.totals.misses << " counted "
+                               << summary.totals.counted << " unfixable " << summary.totals.unfixable << " unknown "
+                               << summary.totals.unknown << " ups " << summary.totals.ups << " kept "
+                               << summary.totals.kept << " reverts " << summary.totals.reverts);
+    CHECK(before / n < 1'100'000.0);
+    CHECK(summary.totals.unfixable > 100);
+    CHECK(summary.totals.unknown == 0);
+    CHECK(controller.GiveUps() == 0);
+    // The episode: up within a second, its repeats far below the stalls' own share plus the contention's.
+    CHECK(ExtraAt(r, 61.0) >= 2'000'000);
+    const double episode = RepeatShare(r, 60, 100, kPeriod120);
+    const double quiet = RepeatShare(r, 20, 60, kPeriod120);
+    INFO("repeats 20-60 s " << quiet << " 60-100 s " << episode);
+    CHECK(episode < quiet + 0.01);
 }

@@ -598,6 +598,11 @@ StreamingServer::StreamingServer()
         margin.quietNs = static_cast<int64_t>(values.phaseMarginQuietMs) * 1'000'000;
         margin.floorHoldNs = static_cast<int64_t>(values.phaseMarginFloorHoldMs) * 1'000'000;
         margin.slewNs = static_cast<int64_t>(values.phaseMarginSlewUs) * 1000;
+        margin.fixableExcessNs = static_cast<int64_t>(values.phaseMarginFixableUs) * 1000;
+        margin.countKeyframes = values.phaseMarginCountKeyframes;
+        margin.trialNs = static_cast<int64_t>(values.phaseMarginTrialMs) * 1'000'000;
+        margin.keepRatio = static_cast<double>(values.phaseMarginTrialKeepPct) / 100.0;
+        margin.revertBlockNs = static_cast<int64_t>(values.phaseMarginRevertBlockMs) * 1'000'000;
     }
     phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
 }
@@ -860,22 +865,26 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
                   config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
                   ip, renderWidth_, renderHeight_, refreshRateHz_);
-    // keep_cpu_warm_pct (lab): last, so that no failure of Start can leave it running. Stop() ends it first thing,
-    // and the destructor (which calls Stop) covers a server dropped without one.
-    if (phaseLock_ != nullptr && phaseLock_->GetMarginSettings().enabled)
+    // phase_margin_adaptive (lab): the controller's parameters as it uses them (its settings, clamped; fixed after it
+    // was made, so they can be read from here), and where it starts.
+    if (phaseLock_ != nullptr && phaseLock_->GetSettings().margin.enabled)
     {
-        // phase_margin_adaptive (lab): the controller's parameters as it uses them (clamped), and where it starts.
-        const oxrsys::phase_lock::MarginSettings& margin = phaseLock_->GetMarginSettings();
+        const oxrsys::phase_lock::Settings& phase = phaseLock_->GetSettings();
+        const oxrsys::phase_lock::MarginSettings& margin = phase.margin;
         spdlog::info("LAB adaptive_margin on start_us={} min_us={} max_us={} up_us={} up_misses={} up_window_ms={} "
                      "down_us={} down_every_ms={} down_max_misses={} quiet_ms={} floor_hold_ms={} slew_us={} "
+                     "fixable_us={} count_keyframes={} trial_ms={} trial_keep_pct={:.0f} revert_block_ms={} "
                      "target_ms={:.2f} target_fixed={}",
-                     std::clamp<int64_t>(static_cast<int64_t>(config.phaseMarginExtraUs) * 1000, margin.minNs, margin.maxNs) / 1000,
-                     margin.minNs / 1000, margin.maxNs / 1000, margin.upStepNs / 1000,
-                     margin.upMisses, margin.upWindowNs / 1'000'000, margin.downStepNs / 1000,
+                     phaseLock_->MarginStartNs() / 1000, margin.minNs / 1000, margin.maxNs / 1000,
+                     margin.upStepNs / 1000, margin.upMisses, margin.upWindowNs / 1'000'000, margin.downStepNs / 1000,
                      margin.downEveryNs / 1'000'000, margin.downMaxMisses, margin.quietNs / 1'000'000,
-                     margin.floorHoldNs / 1'000'000, margin.slewNs / 1000, config.phaseSyncTargetMs,
-                     config.phaseSyncTargetFixed ? 1 : 0);
+                     margin.floorHoldNs / 1'000'000, margin.slewNs / 1000, margin.fixableExcessNs / 1000,
+                     margin.countKeyframes ? 1 : 0, margin.trialNs / 1'000'000, margin.keepRatio * 100.0,
+                     margin.revertBlockNs / 1'000'000, static_cast<double>(phase.targetNs) / 1e6,
+                     phase.targetFixed ? 1 : 0);
     }
+    // keep_cpu_warm_pct (lab): last, so that no failure of Start can leave it running. Stop() ends it first thing,
+    // and the destructor (which calls Stop) covers a server dropped without one.
     if (config.keepCpuWarmPct > 0 && keepWarm_.Start(config.keepCpuWarmPct))
     {
         spdlog::info("LAB keepwarm pct={} period_us={} busy_us={}", config.keepCpuWarmPct,
@@ -4369,7 +4378,9 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         // Every path that sends video must call this: a frame sent without it, or one counted here whose send failed
         // in part and that the headset still showed, makes the lock leave real misses out (at most refreshes - 1 per
         // report, see PhaseLock Use).
-        phaseLock_->NoteSent(frame.timestampNs);
+        // The send time and the keyframe flag are for the adaptive margin (lab): the Mac's work on the frame, and misses
+        // of keyframes left to their own tuning.
+        phaseLock_->NoteSent(frame.timestampNs, SteadyClockNowNs(), frameHasKeyframe);
     }
     if (frame.labToken != 0)
     {

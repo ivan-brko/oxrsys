@@ -293,8 +293,9 @@ public:
 
     // Any thread (the encoder's): a frame with this presentationTimeNs went to the headset. Once any is noted, a
     // repeated refresh for which the Mac sent no frame (the app did not submit one, or the encoder dropped it) is no
-    // miss of the lock's (see Use).
-    void NoteSent(int64_t presentationTimeNs);
+    // miss of the lock's (see Use). sentNs (the Mac's steady clock when it was sent, 0 unknown) and keyframe are for the
+    // adaptive margin (Settings::margin): the Mac's work on the frame and whether a miss of it is the margin's matter.
+    void NoteSent(int64_t presentationTimeNs, int64_t sentNs = 0, bool keyframe = false);
 
     // Pacing thread, once per frame, right after the wait for the deadline: frameNs is the time of this frame (the Mac's
     // steady clock), periodNs the grid's period. Returns the time to add to the next deadline, in [-maxStep, maxStep].
@@ -313,6 +314,10 @@ public:
     int64_t TargetNs() const { return targetNs_; }
     // What the median decodedBeforeWake is steered to: the adapted target plus Settings::targetExtraNs.
     int64_t AimNs() const { return targetNs_ + extraNs_; }
+    // The settings as the controller uses them (clamped). Fixed after construction: any thread.
+    const Settings& GetSettings() const { return settings_; }
+    // The margin the controller started with (the extra, or with Settings::margin the start of the adaptive one).
+    int64_t MarginStartNs() const { return marginStartNs_; }
     // Lab (Settings::margin): the margin the grid aims at now (the fixed extra when not adaptive), and the summary of the
     // adaptive margin: time spent at each margin (buckets of kMarginBucketNs from 0) since the start, and its counters.
     int64_t ExtraNs() const { return extraNs_; }
@@ -328,7 +333,6 @@ public:
         int64_t marginMoveNs = 0; // the grid's moves made by margin changes since it was seeded (negative = earlier)
     };
     MarginSummary GetMarginSummary() const;
-    const MarginSettings& GetMarginSettings() const { return margin_.GetSettings(); }
     // The guard's references, for tests: the budget's anchor and the no_lock reference (both less the explained move).
     struct GuardReferences
     {
@@ -371,6 +375,9 @@ private:
     void StartHold(HoldKind kind, int64_t frameNs);
     void AlignExplained(int64_t frameNs, int64_t periodNs);
     void Use(const Report& report, int64_t nowNs, int64_t periodNs);
+    // Adaptive margin: what kind of miss a report of presentationTimeNs is (its culprits: the frames sent after the
+    // picture shown before, previousShownNs, up to it).
+    MissKind ClassifyMarginMiss(int64_t presentationTimeNs, int64_t previousShownNs);
     // Returns true when the lock gave up.
     bool AdaptTarget(int64_t nowNs, int64_t periodNs);
     // Returns true when the step must not be made (and the lock gave up).
@@ -390,8 +397,15 @@ private:
     uint32_t pendingInvalid_ = 0;     // guarded
     uint32_t pendingInvalidLeads_ = 0; // guarded
     std::vector<Report> draining_;    // pacing thread
-    std::vector<int64_t> pendingSent_; // guarded: NoteSent
-    std::vector<int64_t> drainingSent_; // pacing thread
+    struct Sent
+    {
+        int64_t stampNs = 0;  // presentationTimeNs
+        int64_t sentNs = 0;   // 0: not known
+        bool keyframe = false;
+        int64_t workNs = -1;  // adaptive margin: sent - the start of its grid frame (-1: not known)
+    };
+    std::vector<Sent> pendingSent_; // guarded: NoteSent
+    std::vector<Sent> drainingSent_; // pacing thread
 
     // Pacing thread from here on.
     static constexpr size_t kHistory = 2048; // 23 s at 90 Hz, 17 s at 120 Hz: more than the slide window
@@ -410,7 +424,8 @@ private:
     std::vector<int64_t> lateScratch_;
     // NoteSent: the newest frames sent, oldest first, and the newest used report's presentation time.
     static constexpr size_t kSent = 256; // 2 s at 120 Hz: more than a report's way back
-    std::array<int64_t, kSent> sent_ = {};
+    std::array<Sent, kSent> sent_ = {};
+    std::vector<int64_t> workScratch_;  // adaptive margin: the median work
     size_t sentNext_ = 0;
     size_t sentCount_ = 0;
     int64_t lastShownNs_ = 0;           // 0: none since the reports were forgotten
@@ -481,6 +496,7 @@ private:
     bool statsErrorSeen_ = false;
     // Adaptive margin (pacing thread; see Settings::margin).
     int64_t extraNs_ = 0;            // the margin the lock aims at now: AimNs() = targetNs_ + extraNs_
+    int64_t marginStartNs_ = 0;
     int64_t marginMoveNs_ = 0;       // the grid's moves for margin changes since it was seeded: the grid is at
                                      // offsetNs_ + marginMoveNs_ (offsetNs_ is what the guard judges)
     MarginController margin_{MarginSettings{}, 0};

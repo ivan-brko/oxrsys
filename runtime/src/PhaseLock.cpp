@@ -86,7 +86,9 @@ Controller::Controller(Settings settings) : settings_(settings)
         settings_.margin.slewNs = std::min(settings_.margin.slewNs, std::max<int64_t>(settings_.maxStepNs, 1));
         extraNs_ = std::clamp(settings_.targetExtraNs, settings_.margin.minNs, settings_.margin.maxNs);
         margin_ = MarginController(settings_.margin, extraNs_);
+        workScratch_.reserve(kSent);
     }
+    marginStartNs_ = extraNs_;
     phases_.reserve(settings_.window);
     leads_.reserve(settings_.window);
     repeats_.assign(settings_.repeatWindow, 0);
@@ -532,12 +534,12 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     return false;
 }
 
-void Controller::NoteSent(int64_t presentationTimeNs)
+void Controller::NoteSent(int64_t presentationTimeNs, int64_t sentNs, bool keyframe)
 {
     std::lock_guard<std::mutex> lock(pendingMutex_);
     if (presentationTimeNs > 0 && pendingSent_.size() < kMaxPending)
     {
-        pendingSent_.push_back(presentationTimeNs);
+        pendingSent_.push_back({presentationTimeNs, sentNs, keyframe});
     }
 }
 
@@ -692,12 +694,13 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         int64_t sentIn = 0;
         for (size_t i = 0; i < sentCount_; ++i)
         {
-            const int64_t sent = sent_[(sentNext_ + kSent - 1 - i) % kSent];
+            const int64_t sent = sent_[(sentNext_ + kSent - 1 - i) % kSent].stampNs;
             sentIn += sent > lastShownNs_ && sent <= report.presentationTimeNs ? 1 : 0;
         }
         unsent = static_cast<uint32_t>(
             std::clamp<int64_t>(slots - sentIn, 0, static_cast<int64_t>(report.refreshes) - 1));
     }
+    const int64_t previousShownNs = lastShownNs_;
     lastShownNs_ = std::max(lastShownNs_, report.presentationTimeNs);
     if (!freeze)
     {
@@ -711,11 +714,14 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
     const bool skipped = !freeze && report.refreshes == 1 && report.decodedBeforeWakeNs >= periodNs;
     stats_.skippedWakes += skipped ? 1 : 0;
     // Adaptive margin: a miss of a frame the Mac sent, taken while locked (not in a hold, when the headset moves its wake
-    // and the lock follows): a repeated refresh, a picture decoded after its wake, or one that skipped a wake.
+    // and the lock follows): a repeated refresh, a picture decoded after its wake, or one that skipped a wake. `late` is
+    // never true once the aim is half a period or more (Wrap's range): a picture late for its wake then looks like an
+    // early one. The first picture of a run of late ones still comes with a repeated refresh, so the margin loses only
+    // the rest of the run.
     if (settings_.margin.enabled && locked_ && !holdActive_ && !freeze &&
         (report.refreshes - 1 > unsent || late || skipped))
     {
-        margin_.OnMiss(report.presentationTimeNs);
+        margin_.OnMiss(report.presentationTimeNs, ClassifyMarginMiss(report.presentationTimeNs, previousShownNs));
     }
     skipped_[repeatNext_] = skipped ? 1 : 0;
     // How long it waited for the wake that showed it (see AdaptTarget).
@@ -935,8 +941,14 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
         stats_.invalidLeads += pendingInvalidLeads_;
         pendingInvalidLeads_ = 0;
     }
-    for (int64_t sent : drainingSent_)
+    for (Sent sent : drainingSent_)
     {
+        if (settings_.margin.enabled && sent.sentNs > 0)
+        {
+            // The Mac's work on it: from the start of the grid frame it was taken in to its send.
+            const HistoryEntry* frame = HistoryAt(sent.stampNs);
+            sent.workNs = frame != nullptr && sent.sentNs >= frame->frameNs ? sent.sentNs - frame->frameNs : -1;
+        }
         sent_[sentNext_] = sent;
         sentNext_ = (sentNext_ + 1) % kSent;
         sentCount_ = std::min(sentCount_ + 1, kSent);
@@ -1130,6 +1142,49 @@ Stats Controller::TakeStats()
     stats_ = {};
     statsErrorSeen_ = false;
     return out;
+}
+
+MissKind Controller::ClassifyMarginMiss(int64_t presentationTimeNs, int64_t previousShownNs)
+{
+    // The culprits: the frames sent after the picture shown before, up to this one (one of them was late: overtaken,
+    // or this one itself). Their largest work over the median work of the frames sent lately.
+    bool keyframe = false, known = false;
+    int64_t worstNs = 0;
+    workScratch_.clear();
+    for (size_t i = 0; i < sentCount_; ++i)
+    {
+        const Sent& sent = sent_[(sentNext_ + kSent - 1 - i) % kSent];
+        if (sent.workNs >= 0)
+        {
+            workScratch_.push_back(sent.workNs);
+        }
+        // The reports carry the stamps in microseconds: a sent frame is the one reported when it is within 1 us below.
+        const bool upToThis = sent.stampNs < presentationTimeNs + 1000;
+        const bool afterShown =
+            previousShownNs > 0 ? sent.stampNs >= previousShownNs + 1000 : sent.stampNs >= presentationTimeNs;
+        if (!upToThis || !afterShown)
+        {
+            continue;
+        }
+        keyframe = keyframe || sent.keyframe;
+        if (sent.workNs >= 0)
+        {
+            worstNs = known ? std::max(worstNs, sent.workNs) : sent.workNs;
+            known = true;
+        }
+    }
+    int64_t excessNs = 0;
+    if (known && workScratch_.size() >= 16)
+    {
+        std::nth_element(workScratch_.begin(), workScratch_.begin() + static_cast<std::ptrdiff_t>(workScratch_.size() / 2),
+                         workScratch_.end());
+        excessNs = worstNs - workScratch_[workScratch_.size() / 2];
+    }
+    else
+    {
+        known = false; // too few to know the median
+    }
+    return ClassifyMiss(settings_.margin, keyframe, known, excessNs);
 }
 
 Controller::MarginSummary Controller::GetMarginSummary() const

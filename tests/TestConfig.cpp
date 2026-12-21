@@ -806,6 +806,31 @@ TEST_CASE("Config parser reads the adaptive margin, off by default, and clamps i
         CHECK(values.phaseMarginQuietMs == 3000);
         CHECK(values.phaseMarginFloorHoldMs == 30000);
         CHECK(values.phaseMarginSlewUs == 100);
+        CHECK(values.phaseMarginFixableUs == 4000);
+        CHECK_FALSE(values.phaseMarginCountKeyframes);
+        CHECK(values.phaseMarginTrialMs == 5000);
+        CHECK(values.phaseMarginTrialKeepPct == 50);
+        CHECK(values.phaseMarginRevertBlockMs == 60000);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_margin_fixable_us = 0\nphase_margin_count_keyframes = true\n"
+                                 "phase_margin_trial_ms = 0\nphase_margin_trial_keep_pct = 25\n"
+                                 "phase_margin_revert_block_ms = 120000\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.phaseMarginFixableUs == 0);
+        CHECK(values.phaseMarginCountKeyframes);
+        CHECK(values.phaseMarginTrialMs == 0);
+        CHECK(values.phaseMarginTrialKeepPct == 25);
+        CHECK(values.phaseMarginRevertBlockMs == 120000);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_margin_fixable_us = 99999\nphase_margin_trial_ms = -1\n"
+                                 "phase_margin_trial_keep_pct = 300\nphase_margin_revert_block_ms = 9999999\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.phaseMarginFixableUs == 20000);
+        CHECK(values.phaseMarginTrialMs == 0);
+        CHECK(values.phaseMarginTrialKeepPct == 100);
+        CHECK(values.phaseMarginRevertBlockMs == 600000);
     }
     {
         std::istringstream input("[streaming]\nphase_margin_adaptive = true\nphase_margin_min_us = 500\n"

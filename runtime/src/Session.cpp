@@ -606,9 +606,12 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                     }
                 }
                 spdlog::info("LAB adaptive_margin summary margin_us={} wanted_us={} ups={} downs={} misses={} "
-                             "counted={} floor_holds={} saturated={} grid_move_us={} time_s={:.1f} at_ms={}",
+                             "counted={} unknown={} unfixable={} keyframe={} kept={} reverts={} blocked={} "
+                             "floor_holds={} saturated={} grid_move_us={} time_s={:.1f} at_ms={}",
                              summary.appliedNs / 1000, summary.wantedNs / 1000, summary.totals.ups,
                              summary.totals.downs, summary.totals.misses, summary.totals.counted,
+                             summary.totals.unknown, summary.totals.unfixable, summary.totals.keyframes,
+                             summary.totals.kept, summary.totals.reverts, summary.totals.blocked,
                              summary.totals.floorHolds, summary.totals.saturated, summary.marginMoveNs / 1000,
                              static_cast<double>(totalNs) / 1e9, buckets.empty() ? "-" : buckets);
             }

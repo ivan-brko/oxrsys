@@ -121,6 +121,15 @@ phase_margin_down_max_misses = 2
 phase_margin_quiet_ms = 3000
 phase_margin_floor_hold_ms = 30000
 phase_margin_slew_us = 100
+# Lab: misses count for the adaptive margin only when the culprit frame's Mac work was at most phase_margin_fixable_us
+# over the median (longer stalls no margin covers; 0 = all count), and keyframes only with
+# phase_margin_count_keyframes. A chain of raises is undone when, held for phase_margin_trial_ms, the misses did not
+# fall to phase_margin_trial_keep_pct % of those before it; then no raise for phase_margin_revert_block_ms (doubling).
+phase_margin_fixable_us = 4000
+phase_margin_count_keyframes = false
+phase_margin_trial_ms = 5000
+phase_margin_trial_keep_pct = 50
+phase_margin_revert_block_ms = 60000
 
 # Lab: while streaming, one background thread busy keep_cpu_warm_pct % of every 10 ms (and asleep the rest), the
 # same load as the bench's `macload cpu1@N`. Such a load keeps the Mac's CPU out of a slow state that adds latency
