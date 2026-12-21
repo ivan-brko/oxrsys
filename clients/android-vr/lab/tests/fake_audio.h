@@ -111,10 +111,11 @@ static void Output(AAudioStream* stream, long number)
 {
     std::vector<float> out(kBurstFrames * 2);
     const int64_t start = SteadyNs();
+    while (options.audio_dead != 0 && !stream->stop) usleep(1000);
     for (int64_t burst = 0; !stream->stop; ++burst)
     {
         while (SteadyNs() < start + burst * kBurstFrames * 1000000000 / 48000) usleep(300);
-        if (number == 1 && options.audio_lost_ms != 0 && SteadyNs() - start > options.audio_lost_ms * 1000000)
+        if ((number == 1 || options.audio_lost_all != 0) && options.audio_lost_ms != 0 && SteadyNs() - start > options.audio_lost_ms * 1000000)
         {
             Log("FAKE the audio output is gone");
             stream->onError(stream, stream->context, AAUDIO_ERROR_DISCONNECTED);

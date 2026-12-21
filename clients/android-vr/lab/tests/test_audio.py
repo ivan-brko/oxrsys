@@ -40,6 +40,8 @@ class Audio(client.ClientTest):
         self.assertGreater(float(state["device_latency_ms"]), 8)
         self.assertLess(float(state["device_latency_ms"]), 20)
         self.assertNotEqual(state["sound_minus_picture_ms"], "unknown")
+        # Shared with the system's own sounds.
+        self.assertIn("low_latency=1 exclusive=0", out.log)
 
     def test_a_mac_without_sound_changes_nothing(self):
         out = self.run_client(2, audio=0)
@@ -87,13 +89,32 @@ class Audio(client.ClientTest):
         stood = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ over after (\d+) ms", out.log)]
         self.assertTrue(stood and max(stood) < 500, stood)
 
+    def test_an_output_that_opens_but_does_not_run_ends_the_connection(self):
+        # Within the second of sound after which the Mac falls silent.
+        out = self.run_client(4, audio=1, audio_dead=1)
+        self.assertGreaterEqual(out.audio["streams"], 2)
+        stood = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ over after (\d+) ms", out.log)]
+        self.assertTrue(stood and max(stood) < 950, stood)
+        self.assertNotIn("no sound from the Mac", out.log)
+
+    def test_outputs_that_go_away_again_and_again_are_opened_ever_more_seldom(self):
+        out = self.run_client(5, audio=1, audio_lost_ms=100, audio_lost_all=1)
+        asked = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ asked for at (\d+) ms", out.log)]
+        over = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ over after \d+ ms, at (\d+) ms", out.log)]
+        self.assertGreaterEqual(len(asked), 3)
+        # The second one follows at once, all later ones after 1, 2 and 4 s without a connection.
+        self.assertEqual(out.audio["streams"], out.audio["connections"] + 1)
+        for n, waited in enumerate(b - a for a, b in zip(over, asked[1:])):
+            self.assertGreaterEqual(waited, 1000 * 2 ** n - 60, (asked, over))
+            self.assertLess(waited, 1000 * 2 ** n + 500, (asked, over))
+
     def test_a_headset_that_is_taken_off_ends_the_sound(self):
         out = self.run_client(6, audio=1, off_at=2 * HZ, on_at=4 * HZ)
         self.assertEqual((out.audio["connections"], out.audio["streams"]), (2, 2))
         off = int(re.search(r"FAKE the headset is taken off at (\d+) ms", out.log)[1])
         over = int(re.search(r"FAKE audio connection 1 over after \d+ ms, at (\d+) ms", out.log)[1])
         self.assertGreaterEqual(over, off)
-        self.assertLess(over - off, 1000)
+        self.assertLess(over - off, 300)
 
     def test_a_new_connection_to_the_mac_brings_the_sound_back(self):
         out = self.run_client(6, audio=1, drop_at=2 * HZ)

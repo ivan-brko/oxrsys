@@ -188,6 +188,8 @@ struct Options
     long audio_ends_ms = 0;     // the Mac ends the first audio connection after that long
     long audio_bad_ms = 0;      // or sends bytes that are no record
     long audio_lost_ms = 0;     // the first output of the headset goes away (headphones)
+    long audio_lost_all = 0;    // 1: and every other one too, that long after it opened
+    long audio_dead = 0;        // 1: an output opens and starts, but never asks for sound
     long audio_open_fails = 0;  // 1: the headset has no output for the client
     long audio_xruns = 0;       // the output runs dry while its buffer has fewer bursts than this
     long off_at = 0;            // the headset is taken off: the session goes to SYNCHRONIZED
@@ -2466,7 +2468,7 @@ int main(int count, char** arguments)
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
         OPTION(meta_metrics),
-        OPTION(audio), OPTION(audio_reverse), OPTION(audio_silent), OPTION(audio_ends_ms), OPTION(audio_bad_ms), OPTION(audio_lost_ms),
+        OPTION(audio), OPTION(audio_reverse), OPTION(audio_silent), OPTION(audio_ends_ms), OPTION(audio_bad_ms), OPTION(audio_lost_ms), OPTION(audio_lost_all), OPTION(audio_dead),
         OPTION(audio_open_fails), OPTION(audio_xruns), OPTION(off_at), OPTION(on_at)};
     for (int i = 2; i < count; ++i)
     {

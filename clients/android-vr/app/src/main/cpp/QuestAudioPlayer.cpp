@@ -16,6 +16,11 @@
 
 #include <algorithm>
 
+#include "QuestAudioRetry.h"
+#if OXRSYS_LAB
+#include "LabPerf.h"
+#endif
+
 #define LOG_TAG "OXRSys-Android"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -29,9 +34,11 @@ namespace
 constexpr int kReceivePollMs = 50; // how soon a lost stream is replaced when no sound comes
 constexpr std::chrono::milliseconds kWatchEvery{500};
 constexpr int kWatchesPerLog = 20;
-constexpr std::chrono::milliseconds kFirstRetry{1000};
-constexpr std::chrono::milliseconds kLongestRetry{5000};
 constexpr std::chrono::milliseconds kFadeOut{20};
+// An output that has not asked for sound by then is dead. The runtime takes a connection for one that plays after a
+// second of sound (kFramesBeforeMute).
+constexpr std::chrono::milliseconds kLongestSilentStart{750};
+constexpr std::chrono::milliseconds kEarlyLoss{5000};
 constexpr int64_t kStopTimeoutNs = 200'000'000;
 constexpr int32_t kBurstsAtStart = 2;
 constexpr int32_t kMostBursts = 6;
@@ -119,7 +126,7 @@ void AudioPlayer::Loop()
         const uint16_t port = port_;
         const uint64_t change = change_;
         lock.unlock();
-        const bool heard = Play(port, change);
+        const Outcome outcome = Play(port, change);
         lock.lock();
         if (change != change_)
         {
@@ -127,26 +134,27 @@ void AudioPlayer::Loop()
             continue;
         }
         // The Mac ended the connection, or there is none. adb reverse accepts one also when nothing listens on the Mac.
-        if (!heard && retry.count() == 0)
+        if (outcome == Outcome::NoSound && retry.count() == 0)
         {
             LOGW("Headset audio: no sound from the Mac (adb reverse tcp:%u missing?), trying again", port);
         }
-        retry = heard ? kFirstRetry : std::clamp(retry * 2, kFirstRetry, kLongestRetry);
+        retry = NextRetry(outcome == Outcome::Heard ? std::chrono::milliseconds(0) : retry);
         changed_.wait_for(lock, retry, [&] { return exit_ || change != change_; });
     }
 }
 
-// One connection. True when sound came through it.
-bool AudioPlayer::Play(uint16_t port, uint64_t change)
+// One connection.
+AudioPlayer::Outcome AudioPlayer::Play(uint16_t port, uint64_t change)
 {
     const int socket = Connect(port, change);
     if (socket < 0)
     {
-        return false;
+        return Outcome::NoSound;
     }
     reader_->Reset();
     pollfd readable = {socket, POLLIN, 0};
     bool heard = false;
+    bool outputFailed = false;
     for (;;)
     {
         const int ready = poll(&readable, 1, kReceivePollMs);
@@ -154,13 +162,10 @@ bool AudioPlayer::Play(uint16_t port, uint64_t change)
         {
             break;
         }
-        if (streamLost_.load(std::memory_order_acquire))
+        // Without an output the connection ends, so that the Mac plays its sound itself, and the next try waits.
+        outputFailed = !OutputWorks(Clock::now()) || (heard && stream_ == nullptr && !OpenStream());
+        if (outputFailed)
         {
-            CloseStream(); // e.g. headphones were plugged in: a new stream goes there
-        }
-        if (heard && stream_ == nullptr && !OpenStream())
-        {
-            heard = false; // without a stream the connection ends, so that the Mac plays its sound itself
             break;
         }
         Watch(Clock::now());
@@ -178,7 +183,36 @@ bool AudioPlayer::Play(uint16_t port, uint64_t change)
         std::this_thread::sleep_for(kFadeOut);
         CloseStream();
     }
-    return heard;
+    return outputFailed ? Outcome::NoOutput : heard ? Outcome::Heard : Outcome::NoSound;
+}
+
+// False when the output is of no use: it does not run, or it went away soon after the one before did. One that worked
+// is replaced at once, e.g. when headphones are plugged in: the next one goes there.
+bool AudioPlayer::OutputWorks(Clock::time_point now)
+{
+    if (stream_ == nullptr)
+    {
+        return true;
+    }
+    const bool early = now - openedAt_ < kEarlyLoss;
+    if (streamLost_.load(std::memory_order_acquire))
+    {
+        CloseStream();
+        const bool again = early && lostEarly_;
+        lostEarly_ = early;
+        if (again)
+        {
+            LOGW("Headset audio: the headset's output goes away again and again");
+        }
+        return !again;
+    }
+    lostEarly_ = lostEarly_ && early;
+    if (givenFrames_.load(std::memory_order_acquire) == 0 && now - openedAt_ > kLongestSilentStart)
+    {
+        LOGW("Headset audio: the headset's output opened, but does not run");
+        return false;
+    }
+    return true;
 }
 
 int AudioPlayer::Connect(uint16_t port, uint64_t change)
@@ -244,7 +278,12 @@ bool AudioPlayer::OpenStream()
     }
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_EXCLUSIVE); // or shared, if that is all there is
+    // Shared: exclusive may be a few ms faster (not measured), but takes the output from the system's own sounds.
+    aaudio_sharing_mode_t sharing = AAUDIO_SHARING_MODE_SHARED;
+#if OXRSYS_LAB
+    sharing = lab::Perf().audioExclusive ? AAUDIO_SHARING_MODE_EXCLUSIVE : sharing;
+#endif
+    AAudioStreamBuilder_setSharingMode(builder, sharing);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
     AAudioStreamBuilder_setChannelCount(builder, audio::kChannels);
@@ -264,6 +303,7 @@ bool AudioPlayer::OpenStream()
         LOGW("Headset audio: the headset's output did not open: %s", AAudio_convertResultToText(result));
         return false;
     }
+    openedAt_ = Clock::now();
     burstFrames_ = AAudioStream_getFramesPerBurst(stream_);
     AAudioStream_setBufferSizeInFrames(stream_, kBurstsAtStart * burstFrames_);
     xruns_ = 0;

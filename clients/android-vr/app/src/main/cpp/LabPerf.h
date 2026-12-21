@@ -47,6 +47,7 @@ struct PerfOptions
     bool metrics = false;
     bool samplePhase = false;
     bool allow3dof = false;
+    bool audioExclusive = false; // headset_audio: AAudio's exclusive mode instead of the shared one
     int latchLeadMs = -1; // lead=<ms>; -1: not set
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }

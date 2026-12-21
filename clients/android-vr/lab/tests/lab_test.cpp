@@ -631,6 +631,7 @@ static void TestPerf()
     CHECK(Described("p3") == "thread");
     CHECK(Described("lead=8 allow3dof metrics surface") == "surface metrics allow3dof lead=8");
     CHECK(Described("allow3dof lead=8 samplephase metrics surface") == "surface metrics samplephase allow3dof lead=8");
+    CHECK(Described("audioexclusive allow3dof") == "allow3dof audioexclusive");
     CHECK(Described("p1,p2 p3\n") == "cpu=high gpu=high fence cache thread");
     CHECK(Described("cpu=save gpu=low") == "cpu=save gpu=low");
     CHECK(Described("p1 cpu=boost") == "cpu=boost gpu=high"); // the later word counts

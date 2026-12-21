@@ -23,7 +23,8 @@ namespace oxr::quest_audio
 // All of it runs on a thread of its own and in AAudio's callback; the functions here only tell that thread what is
 // wanted and never wait for it, except Shutdown.
 //
-// The connection exists only while the headset can be heard: the Mac silences its own output meanwhile.
+// The connection exists only while the headset can be heard: the Mac silences its own output when the connection has
+// taken sound for a second. So it has to end at once when there is no output that plays.
 class AudioPlayer
 {
 public:
@@ -46,11 +47,18 @@ private:
 
     void Change(uint16_t port, bool audible);
     void Loop();
-    bool Play(uint16_t port, uint64_t change);
+    enum class Outcome
+    {
+        Heard,
+        NoSound,  // no connection, or nothing readable came through it
+        NoOutput, // the headset's output does not open, or does not run
+    };
+    Outcome Play(uint16_t port, uint64_t change);
     int Connect(uint16_t port, uint64_t change);
     bool Receive(int socket, bool& heard);
     bool OpenStream();
     void CloseStream();
+    bool OutputWorks(Clock::time_point now);
     void Watch(Clock::time_point now);
     void LogState();
     bool SoundMinusPictureMs(float& ms, float& deviceLatencyMs);
@@ -73,6 +81,8 @@ private:
     std::unique_ptr<JitterBuffer> buffer_;
     int32_t burstFrames_ = 0;
     int32_t xruns_ = 0;
+    Clock::time_point openedAt_ = {};
+    bool lostEarly_ = false; // the last output went away soon after it was opened
     Clock::time_point nextWatch_ = {};
     int watches_ = 0;
     double soundMinusPictureSumMs_ = 0.0;
