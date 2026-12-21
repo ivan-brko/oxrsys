@@ -4,6 +4,7 @@
 
 #include <openxr/openxr.h>
 #include "GraphicsTypes.h"
+#include "GpuPriority.h"
 #include "LabRecorder.h"
 #include "PacingThreadPolicy.h"
 #include "RuntimePlatform.h"
@@ -287,6 +288,11 @@ private:
     std::mutex localReferenceEventMutex_;
     uint64_t lastLocalReferenceGeneration_ = 0;
 
+    // gpu_priority_app_queue (lab, PRIVATE APPLE API, GpuPriority.h): the app's Metal queue with the priority we set,
+    // held so the destructor can put the app's own priority back. Empty when the option is off.
+    oxrsys::gpu_priority::BorrowedQueuePriority appQueuePriority_;
+    // While a gpu_priority option is set: the last LAB process_role line (every 10 s while streaming).
+    std::chrono::steady_clock::time_point lastProcessRoleLog_{};
     std::unique_ptr<InputManager> inputManager_;
     std::unique_ptr<StreamingBackend> streamingServer_;
     // Frame, space and haptics calls hold this shared for their short, non-blocking use of
@@ -351,6 +357,7 @@ private:
 
     // Streaming state
     bool streamingStarted_ = false;
+    void MaybeLogProcessRole(bool force);
     void StartStreamingIfNeeded();
     // Caller holds streamingServerMutex_ shared.
     void CheckStreamingConnection();

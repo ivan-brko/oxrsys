@@ -144,6 +144,13 @@ Session::Session(Instance* instance, void* metalDevice, void* metalCommandQueue)
     TransitionState(XR_SESSION_STATE_READY);
 
     spdlog::info("OXRSys: Metal session created");
+    // gpu_priority_app_queue (lab, PRIVATE APPLE API): the app's queue, so its priority is put back in ~Session.
+    const int appQueuePriority = Config::Get().GetValues().gpuPriorityAppQueue;
+    if (appQueuePriority != oxrsys::gpu_priority::kOff && metalCommandQueue != nullptr)
+    {
+        const oxrsys::gpu_priority::QueueResult result = appQueuePriority_.Apply(metalCommandQueue, appQueuePriority);
+        spdlog::info("{}", oxrsys::gpu_priority::DescribeQueueResult("app", appQueuePriority, result));
+    }
 }
 
 Session::Session(Instance* instance, const GraphicsContext& graphicsContext)
@@ -194,6 +201,8 @@ Session::~Session()
         // Freeing it here would invalidate callbacks and app-device resources.
         std::terminate();
     }
+    // gpu_priority_app_queue: the session is over and our work on the app's queue drained, so hand its priority back.
+    appQueuePriority_.Restore();
     if (labCounts_.frames > 0)
     {
         LogLabCounts(); // not already logged by xrEndSession
@@ -965,6 +974,7 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                           summary.average, summary.p95, summary.count);
             enqueueSamples.clear();
             lastLogTime = Clock::now();
+            MaybeLogProcessRole(false); // once a second here; logs every 10 s, only with a gpu_priority option
         }
     }
     streamingLock.unlock();
@@ -1738,6 +1748,27 @@ XrResult Session::DestroySpace(Space* space)
     return XR_ERROR_HANDLE_INVALID;
 }
 
+// gpu_priority_* (lab): the process's Darwin role (and GPU role where readable) at stream start (force) and then every
+// 10 s from the frame loop (checked once a second), so a run shows whether the app was the focal UI app while its queues were raised. Only
+// while one of the options is set; otherwise nothing is read or logged.
+void Session::MaybeLogProcessRole(bool force)
+{
+    // The clock first, so that with the options off the config is read once per 10 s, not once per frame.
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - lastProcessRoleLog_ < std::chrono::seconds(10))
+    {
+        return;
+    }
+    lastProcessRoleLog_ = now;
+    const ConfigValues config = Config::Get().GetValues();
+    if (config.gpuPriorityCopyQueue == oxrsys::gpu_priority::kOff &&
+        config.gpuPriorityAppQueue == oxrsys::gpu_priority::kOff)
+    {
+        return;
+    }
+    spdlog::info("{}", oxrsys::gpu_priority::DescribeProcessRole(oxrsys::gpu_priority::ReadProcessRole()));
+}
+
 void Session::StartStreamingIfNeeded()
 {
     if (streamingStarted_)
@@ -1772,6 +1803,7 @@ void Session::StartStreamingIfNeeded()
         streamingServer_ = std::move(streamingServer);
         streamingStarted_ = true;
         spdlog::info("OXRSys: Streaming server started, waiting for headset connection...");
+        MaybeLogProcessRole(true);
     }
     else
     {

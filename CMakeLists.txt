@@ -247,6 +247,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPacketPacer.cpp
     tests/TestPhaseLock.cpp
     tests/TestKeepWarm.cpp
+    tests/TestGpuPriority.mm
     tests/TestSamplePhase.cpp
     tests/TestRefreshRate.cpp
     tests/TestPeerToPeerFraming.cpp
@@ -280,6 +281,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/PacketPacer.cpp
     runtime/src/PhaseLock.cpp
     runtime/src/KeepWarm.cpp
+    runtime/src/GpuPriority.mm
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
     runtime/src/VulkanDispatch.cpp
@@ -299,6 +301,7 @@ target_link_libraries(oxrsys_runtime_tests PRIVATE
     spdlog::spdlog
     OXRSYS::VulkanHeaders
     ${CMAKE_DL_LIBS}
+    "-framework Foundation"
 )
 target_compile_definitions(oxrsys_runtime_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
@@ -409,6 +412,7 @@ add_library(oxrsys_link_media STATIC
     runtime/src/TrackingReceiver.cpp
     runtime/src/RuntimeSockets.cpp
     runtime/src/VideoEncoder.mm
+    runtime/src/GpuPriority.mm
     runtime/src/OverlayCompositor.mm
     runtime/src/EncoderHelperClient.mm
     runtime/src/EncoderPathPolicy.cpp
@@ -515,6 +519,7 @@ target_include_directories(oxrsys_pacing_probe PRIVATE
 add_executable(oxrsys_encoder_bench
     tools/EncoderBench.mm
     runtime/src/VideoEncoder.mm
+    runtime/src/GpuPriority.mm
     runtime/src/OverlayCompositor.mm
     runtime/src/EncoderHelperClient.mm
     runtime/src/EncoderPathPolicy.cpp

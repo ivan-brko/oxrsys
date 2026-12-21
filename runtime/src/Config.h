@@ -69,6 +69,14 @@ struct ConfigValues
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.
     int keepCpuWarmPct = 0;
+    // gpu_priority_copy_queue / gpu_priority_app_queue (lab, PRIVATE APPLE API, GpuPriority.h): the GPU priority
+    // set with -[IOGPUMetalCommandQueue setGPUPriority:] on the runtime's own copy queue (VideoEncoder) and on the
+    // app's XrGraphicsBindingMetalKHR.commandQueue (restored when the session ends). -1 = off (the queue is not
+    // touched), 0 (first, as WindowServer), 1 (a new queue's) or 2. Any other value is refused at load (stays -1).
+    // While either is set the process role is logged at stream start and every 10 s. Read at encoder init / session
+    // create.
+    int gpuPriorityCopyQueue = -1;
+    int gpuPriorityAppQueue = -1;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.
