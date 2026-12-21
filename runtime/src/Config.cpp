@@ -575,6 +575,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         {
             values.phaseSyncTargetFixed = ParseBool(value);
         }
+        else if (key == "frame_threads_time_constraint")
+        {
+            values.frameThreadsTimeConstraint = ParseBool(value);
+        }
         else if (key == "phase_margin_extra_us")
         {
             int val;

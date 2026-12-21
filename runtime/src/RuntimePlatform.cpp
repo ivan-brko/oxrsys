@@ -88,6 +88,12 @@ void SetCurrentThreadTimeSensitive()
 
 bool SetCurrentThreadRealtime(std::chrono::nanoseconds period)
 {
+    return SetCurrentThreadTimeConstraint(period, period / 3, period / 2);
+}
+
+bool SetCurrentThreadTimeConstraint(std::chrono::nanoseconds period, std::chrono::nanoseconds computation,
+                                    std::chrono::nanoseconds constraint)
+{
     mach_timebase_info_data_t timebase{};
     mach_timebase_info(&timebase);
     const auto toTicks = [&](long long ns)
@@ -95,8 +101,8 @@ bool SetCurrentThreadRealtime(std::chrono::nanoseconds period)
 
     thread_time_constraint_policy_data_t policy{};
     policy.period = toTicks(period.count());
-    policy.computation = toTicks(period.count() / 3);
-    policy.constraint = toTicks(period.count() / 2);
+    policy.computation = toTicks(computation.count());
+    policy.constraint = toTicks(constraint.count());
     policy.preemptible = 1;
 
     const thread_port_t self = mach_thread_self();

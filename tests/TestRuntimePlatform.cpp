@@ -4,6 +4,7 @@
 
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
+#include "FrameThreadPolicy.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -12,6 +13,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <pthread/qos.h>
 #include <spawn.h>
 #include <sys/resource.h>
@@ -194,6 +198,110 @@ TEST_CASE("SetCurrentThreadTimeSensitive raises the calling thread's priority",
     worker.join();
     CHECK(queried);
     CHECK(stateOk);
+}
+
+namespace
+{
+
+struct ReadPolicy
+{
+    bool read = false;
+    bool timeConstraint = false;
+    uint32_t period = 0;
+    uint32_t computation = 0;
+    uint32_t constraint = 0;
+    bool preemptible = false;
+};
+
+ReadPolicy ReadCurrentThreadPolicy()
+{
+    ReadPolicy result;
+    thread_time_constraint_policy_data_t policy{};
+    mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    boolean_t isDefault = FALSE;
+    const thread_port_t self = mach_thread_self();
+    result.read = thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                    &count, &isDefault) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), self);
+    result.timeConstraint = !isDefault;
+    result.period = policy.period;
+    result.computation = policy.computation;
+    result.constraint = policy.constraint;
+    result.preemptible = policy.preemptible != 0;
+    return result;
+}
+
+uint32_t NsToTicks(std::chrono::nanoseconds ns)
+{
+    mach_timebase_info_data_t timebase{};
+    mach_timebase_info(&timebase);
+    return static_cast<uint32_t>(ns.count() * timebase.denom / timebase.numer);
+}
+
+} // namespace
+
+TEST_CASE("SetCurrentThreadTimeConstraint sets the period, computation and constraint it is given",
+          "[runtime-platform][rtthreads]")
+{
+    for (const uint32_t hz : {72u, 90u, 120u})
+    {
+        CAPTURE(hz);
+        const oxrsys::frame_threads::Timing timing = oxrsys::frame_threads::ForRefresh(hz);
+        bool applied = false;
+        ReadPolicy before;
+        ReadPolicy after;
+        std::thread worker([&] {
+            before = ReadCurrentThreadPolicy();
+            applied = oxrsys::runtime_platform::SetCurrentThreadTimeConstraint(timing.period, timing.computation,
+                                                                                timing.constraint);
+            after = ReadCurrentThreadPolicy();
+        });
+        worker.join();
+        CHECK(before.read);
+        CHECK_FALSE(before.timeConstraint); // a new thread is on the standard policy
+        CHECK(applied);
+        REQUIRE(after.read);
+        CHECK(after.timeConstraint);
+        CHECK(after.period == NsToTicks(timing.period));
+        CHECK(after.computation == NsToTicks(timing.computation));
+        CHECK(after.constraint == NsToTicks(timing.constraint));
+        CHECK(after.preemptible);
+    }
+}
+
+TEST_CASE("SetCurrentThreadTimeConstraint reports a policy the kernel refuses, and leaves the thread as it was",
+          "[runtime-platform][rtthreads]")
+{
+    bool applied = true;
+    ReadPolicy after;
+    std::thread worker([&] {
+        // A computation longer than the constraint is not a valid policy.
+        applied = oxrsys::runtime_platform::SetCurrentThreadTimeConstraint(
+            std::chrono::milliseconds(8), std::chrono::milliseconds(6), std::chrono::milliseconds(2));
+        after = ReadCurrentThreadPolicy();
+    });
+    worker.join();
+    CHECK_FALSE(applied);
+    REQUIRE(after.read);
+    CHECK_FALSE(after.timeConstraint);
+}
+
+TEST_CASE("SetCurrentThreadRealtime still sets a third and a half of the period", "[runtime-platform][rtthreads]")
+{
+    const std::chrono::nanoseconds period{11111111};
+    bool applied = false;
+    ReadPolicy after;
+    std::thread worker([&] {
+        applied = oxrsys::runtime_platform::SetCurrentThreadRealtime(period);
+        after = ReadCurrentThreadPolicy();
+    });
+    worker.join();
+    CHECK(applied);
+    REQUIRE(after.timeConstraint);
+    CHECK(after.period == NsToTicks(period));
+    CHECK(after.computation == NsToTicks(period / 3));
+    CHECK(after.constraint == NsToTicks(period / 2));
+    CHECK(after.preemptible);
 }
 
 TEST_CASE("RuntimeSockets SelectOneReadable reports timeout, readability, EOF, and errors",

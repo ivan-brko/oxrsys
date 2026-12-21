@@ -33,6 +33,11 @@ void SetCurrentThreadTimeSensitive();
 // kernel refused the policy (the thread keeps its old one).
 bool SetCurrentThreadRealtime(std::chrono::nanoseconds period);
 
+// The same with the computation and constraint given (each at most the period, computation at most the constraint),
+// preemptible. Returns false if the kernel refused it (the thread keeps its old policy).
+bool SetCurrentThreadTimeConstraint(std::chrono::nanoseconds period, std::chrono::nanoseconds computation,
+                                    std::chrono::nanoseconds constraint);
+
 // A thread's scheduling policy from before SetCurrentThreadRealtime, so it can be put back. Holds a
 // Mach send right to the thread, released by RestoreThreadPolicy.
 struct SavedThreadPolicy

@@ -244,6 +244,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestStreamingAbr.cpp
     tests/TestStreamingFrameQueue.cpp
     tests/TestPacingThreadPolicy.cpp
+    tests/TestFrameThreadPolicy.cpp
     tests/TestPacketPacer.cpp
     tests/TestPhaseLock.cpp
     tests/TestSamplePhase.cpp

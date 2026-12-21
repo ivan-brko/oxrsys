@@ -782,6 +782,19 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         return false;
     }
 
+    frameThreadsTimeConstraint_.store(config.frameThreadsTimeConstraint);
+    if (config.frameThreadsTimeConstraint)
+    {
+        const oxrsys::frame_threads::Timing timing = oxrsys::frame_threads::ForRefresh(refreshRateHz_);
+        // The runtime's encode and video send threads (set by themselves, below), and the app's xrWaitFrame and
+        // xrEndFrame threads (Session; one thread when the app waits and submits on the same one).
+        spdlog::info("LAB rtthreads on n={} threads={},app_wait,app_submit period_us={} computation_us={} "
+                     "constraint_us={} preemptible=1",
+                     oxrsys::frame_threads::kRuntimeThreadCount + 2, oxrsys::frame_threads::kRuntimeThreadNames,
+                     timing.period.count() / 1000, timing.computation.count() / 1000,
+                     timing.constraint.count() / 1000);
+    }
+
     frameQueue_.Start();
     running_.store(true);
     state_.store(State::Broadcasting);
@@ -1701,14 +1714,32 @@ void StreamingServer::TcpSpatialThread()
     spdlog::info("StreamingServer: USB ADB spatial thread ended");
 }
 
+void StreamingServer::KeepFrameThreadTimeConstraint(oxrsys::frame_threads::ThreadState& state, const char* name)
+{
+    const uint32_t refreshHz = targetRefreshRateHz_.load();
+    if (!oxrsys::frame_threads::NeedsApply(state, frameThreadsTimeConstraint_.load(), refreshHz))
+    {
+        return;
+    }
+    const oxrsys::frame_threads::Timing timing = oxrsys::frame_threads::ForRefresh(refreshHz);
+    const bool applied = oxrsys::runtime_platform::SetCurrentThreadTimeConstraint(timing.period, timing.computation,
+                                                                                  timing.constraint);
+    state.appliedHz = refreshHz;
+    spdlog::info("LAB rtthreads thread={} refresh={}Hz period_us={} computation_us={} constraint_us={} applied={}",
+                 name, refreshHz, timing.period.count() / 1000, timing.computation.count() / 1000,
+                 timing.constraint.count() / 1000, applied ? 1 : 0);
+}
+
 void StreamingServer::EncodeThread()
 {
     oxrsys::runtime_platform::SetCurrentThreadTimeSensitive();
     auto telemetry = std::make_shared<EncodeTelemetry>();
     std::shared_ptr<PacketDispatchState> packetDispatchState = packetDispatchState_;
+    oxrsys::frame_threads::ThreadState timeConstraint;
 
     while (running_.load())
     {
+        KeepFrameThreadTimeConstraint(timeConstraint, "encode");
         StreamingFrame frame = {};
         if (!frameQueue_.WaitPop(running_, frame))
         {
@@ -4193,8 +4224,10 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
 void StreamingServer::VideoSendThread()
 {
     oxrsys::runtime_platform::SetCurrentThreadTimeSensitive();
+    oxrsys::frame_threads::ThreadState timeConstraint;
     while (running_.load())
     {
+        KeepFrameThreadTimeConstraint(timeConstraint, "video_send");
         TickPendingStreamConfigTimeout(SteadyClockNowNs());
 
         EncodedVideoFrame frame = {};

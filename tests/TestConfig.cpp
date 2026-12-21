@@ -757,6 +757,31 @@ TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[con
     }
 }
 
+TEST_CASE("Config parser reads frame_threads_time_constraint, false by default", "[config][rtthreads]")
+{
+    {
+        std::istringstream input("[streaming]\npacing_thread = \"default\"\n");
+        CHECK_FALSE(ParseConfigToml(input).frameThreadsTimeConstraint);
+    }
+    {
+        std::istringstream input("[streaming]\nframe_threads_time_constraint = true\n");
+        CHECK(ParseConfigToml(input).frameThreadsTimeConstraint);
+    }
+    {
+        std::istringstream input("[streaming]\nframe_threads_time_constraint = false\n");
+        CHECK_FALSE(ParseConfigToml(input).frameThreadsTimeConstraint);
+    }
+    {
+        std::istringstream input("[streaming]\nframe_threads_time_constraint = sometimes\n");
+        CHECK_FALSE(ParseConfigToml(input).frameThreadsTimeConstraint);
+    }
+    {
+        // It does not change pacing_thread: the app's waiting thread gets the policy through the option itself.
+        std::istringstream input("[streaming]\nframe_threads_time_constraint = true\n");
+        CHECK(ParseConfigToml(input).pacingThread == "default");
+    }
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {
