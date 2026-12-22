@@ -107,6 +107,9 @@ phase_margin_extra_us = 0
 # pictures that began late: they say nothing about the phase). false = as before: a new grid at a random phase, which the
 # lock has to find again.
 phase_sync_keep_over_stall = true
+# Lab: how late (us, 500-20000) a frame may begin after its deadline for its picture to still say something about the
+# phase. Only with phase_sync_keep_over_stall = true.
+phase_sync_late_limit_us = 2000
 
 # Lab: while streaming, one background thread busy keep_cpu_warm_pct % of every 10 ms (and asleep the rest), the
 # same load as the bench's `macload cpu1@N`. Such a load keeps the Mac's CPU out of a slow state that adds latency

@@ -785,6 +785,19 @@ TEST_CASE("Config: a stall leaves the grid its phase only with phase_sync and th
     CHECK_FALSE(values.KeepsGridPhase());
 }
 
+TEST_CASE("Config parser reads phase_sync_late_limit_us, 2000 by default, and clamps it", "[config][pacing]")
+{
+    auto limit = [](const char* line) {
+        std::istringstream input(std::string("[streaming]\n") + line + "\n");
+        return ParseConfigToml(input).phaseSyncLateLimitUs;
+    };
+    CHECK(limit("phase_sync = true") == 2000);
+    CHECK(limit("phase_sync_late_limit_us = 3000") == 3000);
+    CHECK(limit("phase_sync_late_limit_us = 0") == 500);
+    CHECK(limit("phase_sync_late_limit_us = 900000") == 20000);
+    CHECK(limit("phase_sync_late_limit_us = late") == 2000);
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

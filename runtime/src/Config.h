@@ -71,6 +71,9 @@ struct ConfigValues
     // Only with phase_sync. Read per frame.
     bool phaseSyncKeepOverStall = true;
     bool KeepsGridPhase() const { return phaseSync && phaseSyncKeepOverStall; }
+    // phase_sync_late_limit_us (lab): with the above, a picture whose frame began more than this after its deadline gives
+    // the lock no phase (500-20000; PhaseLock.h, Settings::maxLateNs). Read when streaming starts.
+    int phaseSyncLateLimitUs = 2000;
     // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.

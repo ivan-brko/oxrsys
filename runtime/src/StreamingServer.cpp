@@ -582,6 +582,8 @@ StreamingServer::StreamingServer()
     phaseSettings.targetExtraNs = static_cast<int64_t>(Config::Get().GetValues().phaseMarginExtraUs) * 1000;
     // phase_sync_target_fixed: the target stays at phase_sync_target_ms (no adaptation).
     phaseSettings.targetFixed = Config::Get().GetValues().phaseSyncTargetFixed;
+    // phase_sync_late_limit_us: a picture whose frame began later than this after its deadline gives no phase.
+    phaseSettings.maxLateNs = static_cast<int64_t>(Config::Get().GetValues().phaseSyncLateLimitUs) * 1000;
     phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
 }
 
