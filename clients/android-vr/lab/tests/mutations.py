@@ -740,6 +740,16 @@ FAULTS = [
      "    labColourSpacesLogged_ = true;\n", ""),
     ("colour: not with the surface option", "colour.Colour.test_with_the_surface_option", "XrApp.cpp",
      "    if (asked == lab::ColourSpace::Default)\n", "    if (asked == lab::ColourSpace::Default || lab::Perf().surface)\n"),
+    # Sound and colours in one app.
+    ("both: the sound's word sets the matrix's option", "parts", "LabPerf.cpp",
+     '"audioexclusive" ? &options->audioExclusive', '"audioexclusive" ? &options->yuvMatrix'),
+    ("both: a refused colour space costs the sound", "colour.Colour.test_with_sound", "XrApp.cpp",
+     "        LOGW(\"%scolour space %s refused:", "        audioPlayer_.Shutdown();\n        LOGW(\"%scolour space %s refused:"),
+    ("both: the space told again with the sound's connection", "colour.Colour.test_with_sound", "XrApp.cpp",
+     "        audioPlayer_.Start(serverAudioPort_);\n",
+     "        TellColourSpace();\n        audioPlayer_.Start(serverAudioPort_);\n"),
+    ("both: no sound after a sleep", "colour.Colour.test_with_sound", "XrApp.cpp",
+     "    audioPlayer_.Stop();\n", "    audioPlayer_.Shutdown();\n"),
     # Lab word yuvmatrix (LabYuvFit.h)
     ("yuv: the matrices named the wrong way round", "parts", "LabYuvFit.cpp",
      "measure(0.299, 0.114, &fit.error601, &fit.full601);\n    measure(0.2126, 0.0722, &fit.error709, &fit.full709);",

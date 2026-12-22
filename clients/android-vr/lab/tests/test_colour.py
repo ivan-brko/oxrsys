@@ -163,6 +163,31 @@ class Colour(ClientTest):
         self.assertIn("LAB surface: the decoder writes into the surface swapchain", out.log)
         self.assertEqual(self.asked(out), [(2, "there", 1, 0)])
 
+    def test_with_sound(self):
+        # The Mac's sound (test_audio.py) and the colours meet in the app's start and after a sleep: the space is told at
+        # every session begin, the sound's connection comes with the Mac's, later. In real time, for the sound; the headset
+        # is worn again (on_at) half a second after it woke.
+        hz = 90
+        for normal, refused in ((True, 0), (False, 0), (True, -2)):
+            with self.subTest(normal=normal, refused=refused):
+                out = self.run_with(order=False, normal=normal, refreshes=8 * hz, real_time=1, audio=1,
+                                    colour_result=refused, wake_at=3 * hz, on_at=3 * hz + hz // 2)
+                self.assertEqual([(space, begun) for space, _, begun, _ in self.asked(out)], [(2, 1), (2, 2)])
+                self.assertEqual(self.said(out), [SET if refused == 0 else "colour space rec709 refused: result -2"] * 2)
+                events = re.findall(r"^FAKE (colour space 2 asked for|audio connection \d+ asked for)", out.log, re.M)
+                self.assertEqual(events, ["colour space 2 asked for", "audio connection 1 asked for",
+                                          "colour space 2 asked for", "audio connection 2 asked for"])
+                sounding, wrong = map(int, re.search(r"sounding_ms=(\d+) silent_ms=\d+ wrong=(\d+)", out.log).groups())
+                self.assertGreater(sounding, 3000)
+                self.assertEqual(wrong, 0)
+                self.assertStreamed(out)
+        # And the other way round: without sound, or with an output that does not open, the colours are told all the same.
+        for more in ({"audio": 0}, {"audio": 1, "audio_open_fails": 1}):
+            with self.subTest(**more):
+                out = self.run_with(normal=True, refreshes=3 * hz, real_time=1, **more)
+                self.assertEqual(self.asked(out), [(2, "there", 1, 0)])
+                self.assertEqual(self.said(out), [SET])
+
     def matrix(self, out):
         """(what the client says of the driver's matrix, the reads of picture points: kind, refreshes so far)."""
         reads = re.findall(r"^FAKE glReadPixels 16x16 as (\w+), a picture bound 1, (\d+) refreshes$", out.log, re.M)

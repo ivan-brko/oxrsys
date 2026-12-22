@@ -693,6 +693,32 @@ static void TestPerf()
     CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::Accepted && options.Describe() == "none");
     unlink(file.c_str());
 
+    // Every set of words, forwards and backwards: each sets its own option and no other. In the order of Describe.
+    const std::vector<std::string> words = {"cpu=high",    "gpu=boost", "watch",          "fence",     "cache",
+                                            "thread",      "surface",   "metrics",        "samplephase", "allow3dof",
+                                            "audioexclusive", "yuvmatrix", "colourspace=p3", "lead=8"};
+    int wrong = 0;
+    std::string all;
+    for (size_t set = 0; set < size_t(1) << words.size(); ++set)
+    {
+        std::string forwards, backwards;
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            if ((set >> i & 1) != 0)
+            {
+                forwards += (forwards.empty() ? "" : " ") + words[i];
+                backwards = words[i] + (backwards.empty() ? "" : ",") + backwards;
+            }
+        }
+        all = forwards;
+        wrong += Described(forwards) != (forwards.empty() ? "none" : forwards) || Described(backwards) != Described(forwards);
+    }
+    CHECK(wrong == 0);
+    std::ofstream(file) << all << "\n"; // and all of them at once are not too long for the file
+    CHECK(ReadPerfOptions(file.c_str(), &options, &reason) == PerfFileResult::Accepted && options.Describe() == all);
+    CHECK(options.audioExclusive && options.yuvMatrix && options.samplePhase && options.colourSpace == ColourSpace::P3);
+    unlink(file.c_str());
+
     PerfStats stats;
     CHECK(!stats.Due(1000, 100));
     CHECK(!stats.Due(1099, 100));
