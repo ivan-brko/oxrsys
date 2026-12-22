@@ -23,6 +23,7 @@
 
 #include "PacketPacer.h"
 #include "PhaseLock.h"
+#include "PictureSizes.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
 #include "HeadsetAudio.h"
@@ -698,6 +699,7 @@ private:
     std::atomic<bool> videoSendNewerFrameQueued_{false};
     std::atomic<uint32_t> videoPacedFlushes_{0};
     std::atomic<uint32_t> videoUdpSendFailures_{0};
+    oxrsys::picture_sizes::Window sentPictureSizes_; // for the end of the "encode" log line
     std::atomic<uint32_t> videoPacingMaxLatenessUs_{0};
     oxrsys::streaming::PacketPacingConfig videoPacingConfig_; // video send thread only
     std::atomic<float> videoPacingWindowMsForLog_{0.0f};

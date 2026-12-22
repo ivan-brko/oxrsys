@@ -2090,7 +2090,7 @@ void StreamingServer::EncodeThread()
                         "submit({:.3f}/{:.3f}) callback({:.2f}/{:.2f}) total({:.2f}/{:.2f}) "
                         "replaced={} encDrops={} keyframeReq={} depthMax={} sendDepth={} sendDrops={} "
                         "tcpFail={} udpRetrans={} abr={}/{} profile={} displayedAge={:.2f}ms reproj={} stale={} poseFallbacks={} "
-                        "pacing={:.1f}/{:.1f}ms pacedFlush={} udpSendFail={} pacingLateMax={}us",
+                        "pacing={:.1f}/{:.1f}ms pacedFlush={} udpSendFail={} pacingLateMax={}us{}",
                         queueSummary.average, queueSummary.p95,
                         gpuSummary.average, gpuSummary.p95,
                         submitSummary.average, submitSummary.p95,
@@ -2113,7 +2113,8 @@ void StreamingServer::EncodeThread()
                         server->clientRenderPoseFallbacksDelta_.load(),
                         server->videoPacingWindowMsForLog_.load(),
                         server->videoPacingKeyframeWindowMsForLog_.load(),
-                        pacedFlushes, udpSendFailures, pacingLateUs);
+                        pacedFlushes, udpSendFailures, pacingLateUs,
+                        oxrsys::picture_sizes::Describe(server->sentPictureSizes_.Consume()));
 
                     telemetry->lastLogTime = now;
                 }
@@ -4325,6 +4326,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         frameDatagrams);
 
     int64_t firstWriteNs = 0;
+    size_t pictureBytes = 0;
     bool sent = true;
     for (const EncodedNalUnit& nal : frame.nals)
     {
@@ -4344,6 +4346,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         {
             firstWriteNs = SteadyClockNowNs();
         }
+        pictureBytes += nalSize;
         sent = SendNalUnit(packetDispatchState_, frame.frameIndex, nalData, nalSize,
                            nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec,
                            &pacer) && sent;
@@ -4368,6 +4371,10 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         recorder.Finish(frame.labToken, sent ? lab::FrameOutcome::Sent : lab::FrameOutcome::SendFailed);
     }
 
+    if (sent && pictureBytes > 0)
+    {
+        sentPictureSizes_.Add(pictureBytes, frameHasKeyframe);
+    }
     if (pacer.Flushed())
     {
         videoPacedFlushes_.fetch_add(1);
