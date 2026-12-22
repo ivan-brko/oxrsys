@@ -249,6 +249,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestPhaseLock.cpp
     tests/TestAudioFraming.cpp
     tests/TestHeadsetAudio.cpp
+    tests/TestSoundOverStall.cpp
     tests/TestKeepWarm.cpp
     tests/TestQuestAudioBuffer.cpp
     tests/TestSamplePhase.cpp
@@ -482,9 +483,11 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     tests/TestLinkServer.mm
     ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestVideoToolboxEncoder.mm
+    tests/TestSharpeningWithSound.mm
     tests/TestEncoderHelperClient.mm
     tests/TestOverlayCompositor.mm
     tests/TestVideoCopyShader.mm
+    runtime/src/HeadsetAudio.cpp
 )
 target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)
 target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain)

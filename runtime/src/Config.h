@@ -139,6 +139,8 @@ struct ConfigValues
 
     bool fileLogging = true;        // Write logs to oxrsys-runtime.log
     bool questLogcat = false;       // Capture Quest logcat to oxrsys-headset.log
+
+    bool operator==(const ConfigValues&) const = default;
 };
 
 ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults = {});

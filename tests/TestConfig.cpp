@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <unistd.h>
 
@@ -984,5 +985,59 @@ TEST_CASE("Config encode_sharpening is off by default, limited to 0 to 1, and re
         INFO("value '" << refused << "'");
         CHECK(parsed(refused, 0.25f) == 0.25f);
         CHECK(parsed(refused) == 0.0f);
+    }
+}
+
+TEST_CASE("Config: sharpening, sound and the grid over a stall each change their own value and nothing else", "[config]")
+{
+    // What the everyday package says about picture and pacing.
+    const std::string everyday = "[streaming]\nbitrate_mbps = 50\nrefresh_rate_hz = 90\nresolution_scale = 1.0\n"
+                                 "encoder_preset = \"speed\"\nencoder_realtime = \"unset\"\nencoder_input = \"nv12\"\n"
+                                 "client_sharpening = 0.0\nphase_sync = true\nphase_sync_target_ms = 1.5\n"
+                                 "phase_sync_target_fixed = true\nphase_margin_extra_us = 2000\n"
+                                 "keep_cpu_warm_pct = 50\nsample_phase = true\n";
+    const auto parse = [](const std::string& text) {
+        std::istringstream input(text);
+        return ParseConfigToml(input);
+    };
+    struct Switch
+    {
+        const char* off;
+        const char* on;
+        void (*set)(ConfigValues&);
+    };
+    const Switch switches[] = {
+        {"encode_sharpening = 0.0\n", "encode_sharpening = 0.5\n", [](ConfigValues& v) { v.encodeSharpening = 0.5f; }},
+        {"headset_audio = false\n", "headset_audio = true\n", [](ConfigValues& v) { v.headsetAudio = true; }},
+        {"headset_audio_mute_mac = true\n", "headset_audio_mute_mac = false\n",
+         [](ConfigValues& v) { v.headsetAudioMuteMac = false; }},
+        {"phase_sync_keep_over_stall = false\n", "phase_sync_keep_over_stall = true\n",
+         [](ConfigValues& v) { v.phaseSyncKeepOverStall = true; }},
+        {"phase_sync_late_limit_us = 2000\n", "phase_sync_late_limit_us = 3000\n",
+         [](ConfigValues& v) { v.phaseSyncLateLimitUs = 3000; }},
+    };
+    // A settings file from before them: all off.
+    const ConfigValues today = parse(everyday);
+    CHECK(today.encodeSharpening == 0.0f);
+    CHECK_FALSE(today.headsetAudio);
+    CHECK_FALSE(today.KeepsGridPhase());
+    for (size_t on = 0; on < size_t(1) << std::size(switches); ++on)
+    {
+        INFO("switched on: bits " << on);
+        ConfigValues expected = today;
+        std::string before, after;
+        for (size_t i = 0; i < std::size(switches); ++i)
+        {
+            const bool isOn = (on >> i & 1) != 0;
+            const std::string line = isOn ? switches[i].on : switches[i].off;
+            before += line;
+            after = line + after;
+            if (isOn)
+            {
+                switches[i].set(expected);
+            }
+        }
+        CHECK((parse("[streaming]\n" + before + everyday) == expected));
+        CHECK((parse(everyday + after) == expected)); // the other order
     }
 }
