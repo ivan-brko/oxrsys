@@ -329,7 +329,8 @@ Pauses of the link that 30 ms do not cover make a gap and do not raise it. The c
 faster or slower to follow the Mac's audio clock. The sound comes up over half a second when a
 connection starts and after a stop of more than a second. The client uses AAudio's shared mode. Its log
 line `Headset audio: low_ms=...` (every 10 s) has the buffer level, clock drift, underruns, and how much
-later the sound is heard than the picture of the same moment is seen.
+later the sound is heard than the picture of the same moment is seen. The runtime's log says every 10 s
+and at the end of a connection how many seconds were sent and their peak in dBFS (`-inf` is silence).
 
 ### Sound from the application
 

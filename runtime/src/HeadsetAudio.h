@@ -101,8 +101,12 @@ public:
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
 
+    // While a headset is connected the log says this often how much sound went to it, and how loud it was.
+    static constexpr std::chrono::milliseconds kLogEvery{10'000};
+
     // listenSocket: bound to 127.0.0.1; the server owns it from now on.
-    void Start(runtime_socket::SocketHandle listenSocket, bool muteMac);
+    void Start(runtime_socket::SocketHandle listenSocket, bool muteMac,
+               std::chrono::milliseconds logEvery = kLogEvery);
     void Stop();
     bool Running() const { return running_.load(std::memory_order_acquire); }
     bool HeadsetListens() const { return (queue_.State() & kHeadsetListens) != 0; }
@@ -115,8 +119,8 @@ public:
     Totals GetTotals() const;
 
 private:
-    void Loop(bool muteMac);
-    void Serve(runtime_socket::SocketHandle client, bool muteMac);
+    void Loop(bool muteMac, std::chrono::milliseconds logEvery);
+    void Serve(runtime_socket::SocketHandle client, bool muteMac, std::chrono::milliseconds logEvery);
     bool ClientIsThere(runtime_socket::SocketHandle client) const;
     bool SendBlock(runtime_socket::SocketHandle client, const CaptureQueue::Block& block);
     bool SendRecord(runtime_socket::SocketHandle client, size_t size, uint32_t frames);
@@ -136,6 +140,8 @@ private:
     std::unique_ptr<oxr::audio::StereoResampler> resampler_;
     uint32_t resamplerRateHz_ = 0;
     int64_t blockedSinceNs_ = 0;
+    float peak_ = 0.0f;           // the largest sample that the headset got since the last line in the log
+    float connectionPeak_ = 0.0f; // and on this connection, up to that line
     std::array<float, oxr::audio::kChannels> lastSent_ = {}; // the last frame that the headset got
     std::array<float, oxr::audio::kChannels> joinFrom_ = {};
     uint32_t joinLeft_ = 0; // frames that still go over from joinFrom_ into the sound after a gap

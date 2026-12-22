@@ -3,6 +3,7 @@
 #include "HeadsetAudio.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include <poll.h>
@@ -34,6 +35,17 @@ int64_t SteadyClockNowNs()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// Of full scale. Digital silence is -inf.
+float Decibels(float peak)
+{
+    return 20.0f * std::log10(peak);
+}
+
+double Seconds(uint64_t frames)
+{
+    return static_cast<double>(frames) / oxr::audio::kSampleRateHz;
 }
 
 } // namespace
@@ -133,7 +145,7 @@ CaptureQueue& ApplicationQueue()
 
 // ─── Server ──────────────────────────────────────────────────────────────────
 
-void Server::Start(runtime_socket::SocketHandle listenSocket, bool muteMac)
+void Server::Start(runtime_socket::SocketHandle listenSocket, bool muteMac, std::chrono::milliseconds logEvery)
 {
     Stop();
     listenSocket_ = listenSocket;
@@ -142,7 +154,7 @@ void Server::Start(runtime_socket::SocketHandle listenSocket, bool muteMac)
     droppedBlocks_.store(0);
     queue_.SetState(kEnabled);
     running_.store(true, std::memory_order_release);
-    thread_ = std::thread(&Server::Loop, this, muteMac);
+    thread_ = std::thread(&Server::Loop, this, muteMac, logEvery);
 }
 
 void Server::Stop()
@@ -162,7 +174,7 @@ Server::Totals Server::GetTotals() const
     return {sentFrames_.load(std::memory_order_relaxed), droppedBlocks_.load(std::memory_order_relaxed)};
 }
 
-void Server::Loop(bool muteMac)
+void Server::Loop(bool muteMac, std::chrono::milliseconds logEvery)
 {
     pthread_setname_np("oxrsys.audio");
     // Below the video threads (user-interactive), above other programs' work.
@@ -195,22 +207,27 @@ void Server::Loop(bool muteMac)
         blockedSinceNs_ = 0;
         lastSent_ = {};
         joinLeft_ = 0;
+        peak_ = 0.0f;
+        connectionPeak_ = 0.0f;
         queue_.SetState(kEnabled | kHeadsetListens);
-        Serve(client, muteMac);
+        Serve(client, muteMac, logEvery);
         queue_.SetState(kEnabled);
         runtime_socket::ShutdownAndClose(client);
         const Totals after = GetTotals();
         spdlog::info("Headset audio: headset disconnected ({:.1f} s sent, {} blocks dropped, {} frames without room, "
-                     "{} blocks in a format that is not supported)",
-                     static_cast<double>(after.sentFrames - before.sentFrames) / oxr::audio::kSampleRateHz,
-                     after.droppedBlocks - before.droppedBlocks, queue_.DroppedFrames() - droppedBefore,
-                     queue_.RefusedBlocks() - refusedBefore);
+                     "{} blocks in a format that is not supported, peak {:.1f} dBFS since the last line, {:.1f} dBFS "
+                     "in all)",
+                     Seconds(after.sentFrames - before.sentFrames), after.droppedBlocks - before.droppedBlocks,
+                     queue_.DroppedFrames() - droppedBefore, queue_.RefusedBlocks() - refusedBefore, Decibels(peak_),
+                     Decibels(std::max(connectionPeak_, peak_)));
     }
 }
 
-void Server::Serve(runtime_socket::SocketHandle client, bool muteMac)
+void Server::Serve(runtime_socket::SocketHandle client, bool muteMac, std::chrono::milliseconds logEvery)
 {
     const uint64_t sentBefore = sentFrames_.load(std::memory_order_relaxed);
+    const int64_t logEveryNs = std::chrono::nanoseconds(logEvery).count();
+    int64_t loggedNs = SteadyClockNowNs();
     while (!stopRequested_.load())
     {
         queue_.WaitForBlock(kBlockWait);
@@ -240,6 +257,16 @@ void Server::Serve(runtime_socket::SocketHandle client, bool muteMac)
             {
                 queue_.SetState(kEnabled | kHeadsetListens | kMuteMac);
             }
+        }
+        if (const int64_t nowNs = SteadyClockNowNs(); nowNs - loggedNs >= logEveryNs)
+        {
+            // An open connection is no proof of sound: an application can hand over silence all the time. Written here,
+            // where no block waits.
+            loggedNs = nowNs;
+            spdlog::info("Headset audio: {:.1f} s sent, peak {:.1f} dBFS since the last line",
+                         Seconds(sentFrames_.load(std::memory_order_relaxed) - sentBefore), Decibels(peak_));
+            connectionPeak_ = std::max(connectionPeak_, peak_);
+            peak_ = 0.0f;
         }
     }
 }
@@ -319,6 +346,11 @@ bool Server::SendRecord(runtime_socket::SocketHandle client, size_t size, uint32
     blockedSinceNs_ = 0;
     std::memcpy(lastSent_.data(), record_.data() + size - oxr::audio::kBytesPerFrame, oxr::audio::kBytesPerFrame);
     sentFrames_.fetch_add(frames, std::memory_order_relaxed);
+    const auto* samples = reinterpret_cast<const float*>(record_.data() + oxr::audio::kHeaderBytes);
+    for (size_t sample = 0; sample < frames * oxr::audio::kChannels; ++sample)
+    {
+        peak_ = std::max(peak_, std::abs(samples[sample]));
+    }
     return true;
 }
 

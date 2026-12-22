@@ -6,6 +6,9 @@
 
 #include <AudioFraming.h>
 
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,7 +16,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numbers>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -110,10 +115,10 @@ private:
 
 struct Fixture
 {
-    explicit Fixture(bool muteMac = true)
+    explicit Fixture(bool muteMac = true, std::chrono::milliseconds logEvery = Server::kLogEvery)
     {
         const runtime_socket::SocketHandle listenSocket = Listen(address);
-        server.Start(listenSocket, muteMac);
+        server.Start(listenSocket, muteMac, logEvery);
     }
 
     // Hands over blocks as an audio thread would, until the condition holds.
@@ -129,6 +134,45 @@ struct Fixture
     std::unique_ptr<CaptureQueue> queue = std::make_unique<CaptureQueue>();
     sockaddr_in address = {};
     Server server{*queue};
+};
+
+// The runtime's log, as long as this lives. Made before the server and gone after it, because its thread writes there.
+class LogLines
+{
+public:
+    LogLines() { spdlog::set_default_logger(std::make_shared<spdlog::logger>("test", sink_)); }
+    ~LogLines() { spdlog::set_default_logger(before_); }
+
+    // The lines that contain the text, in their order.
+    std::vector<std::string> With(const std::string& text) const
+    {
+        std::vector<std::string> found = sink_->Lines();
+        std::erase_if(found, [&](const std::string& line) { return line.find(text) == std::string::npos; });
+        return found;
+    }
+
+private:
+    class Sink : public spdlog::sinks::base_sink<std::mutex>
+    {
+    public:
+        std::vector<std::string> Lines()
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            return lines_;
+        }
+
+    private:
+        void sink_it_(const spdlog::details::log_msg& message) override
+        {
+            lines_.emplace_back(message.payload.data(), message.payload.size());
+        }
+        void flush_() override {}
+
+        std::vector<std::string> lines_;
+    };
+
+    std::shared_ptr<spdlog::logger> before_ = spdlog::default_logger();
+    std::shared_ptr<Sink> sink_ = std::make_shared<Sink>();
 };
 
 // A tone of 440 Hz that goes on from block to block, so that every block that is left out makes a jump.
@@ -528,6 +572,106 @@ TEST_CASE("Sound that a standing link does not take makes no click", "[audio]")
     }));
     CHECK(fixture.queue->DroppedFrames() == 0); // only the link left sound out
     CheckNoClick(headset.records);
+}
+
+TEST_CASE("The log says how loud the sound was that the headset got", "[audio]")
+{
+    const LogLines log;
+    Fixture fixture(true, std::chrono::milliseconds(50));
+    // Silence with one sample in each block, the last one of all, on the right and below zero: half of full scale.
+    std::vector<float> loud(2 * 256, 0.0f);
+    loud.back() = -0.5f;
+    const std::vector<float> silence(2 * 256, 0.0f);
+    const std::string half = " s sent, peak -6.0 dBFS since the last line";
+    const std::string none = " s sent, peak -inf dBFS since the last line";
+    std::unique_ptr<Headset> headset;
+    const auto submitUntil = [&](const std::vector<float>& block, const std::function<bool()>& condition) {
+        return Eventually([&] {
+            fixture.queue->Submit(block.data(), 256, 2, 48000, NowNs());
+            REQUIRE(headset->Receive());
+            return condition();
+        });
+    };
+    const auto connect = [&] {
+        headset = std::make_unique<Headset>(fixture.address);
+        REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    };
+    const auto closingLine = [&](size_t number) {
+        headset->Close();
+        REQUIRE(Eventually([&] { return log.With("headset disconnected").size() == number; }));
+        return log.With("headset disconnected").back();
+    };
+    const auto endsWith = [](const std::string& line, const std::string& end) {
+        INFO(line);
+        CHECK(line.ends_with(end));
+    };
+
+    connect();
+    REQUIRE(submitUntil(loud, [&] { return log.With(half).size() >= 2; }));
+    // From here on only silence: the next line but one says so, for the loud sound is over.
+    const size_t quiet = log.With(none).size();
+    REQUIRE(submitUntil(silence, [&] { return log.With(none).size() >= quiet + 2; }));
+    endsWith(closingLine(1), "peak -inf dBFS since the last line, -6.0 dBFS in all)");
+
+    // Loud to its very end. The connection after it starts anew.
+    connect();
+    const uint64_t sentBefore = fixture.server.GetTotals().sentFrames;
+    REQUIRE(submitUntil(loud, [&] { return fixture.server.GetTotals().sentFrames > sentBefore + 10 * 256; }));
+    endsWith(closingLine(2), " -6.0 dBFS in all)");
+    const size_t loudLines = log.With(half).size();
+    const size_t quietAgain = log.With(none).size();
+    connect();
+    REQUIRE(submitUntil(silence, [&] { return log.With(none).size() >= quietAgain + 2; }));
+    CHECK(log.With(half).size() == loudLines);
+    endsWith(closingLine(3), "peak -inf dBFS since the last line, -inf dBFS in all)");
+}
+
+TEST_CASE("The loudness in the log leaves out what the headset did not get", "[audio]")
+{
+    const LogLines log;
+    Fixture fixture(true, std::chrono::hours(1)); // so that only the closing line comes
+    Headset headset(fixture.address, 4096);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    // Each block is 1 dB louder than the one before. So the last ones, which are left out, are louder than all that the
+    // headset gets.
+    float level = 1e-30f;
+    const auto leftOut = [&](int64_t ageNs) {
+        level *= 1.122f;
+        const std::vector<float> block(2 * 128, level);
+        const Server::Totals before = fixture.server.GetTotals();
+        fixture.queue->Submit(block.data(), 128, 2, 48000, NowNs() - ageNs);
+        REQUIRE(Eventually([&] {
+            const Server::Totals now = fixture.server.GetTotals();
+            return now.droppedBlocks + now.sentFrames > before.droppedBlocks + before.sentFrames;
+        }));
+        return fixture.server.GetTotals().droppedBlocks > before.droppedBlocks;
+    };
+    // The headset reads nothing until the link has not taken three in a row. (It can take one again in between.)
+    for (int inARow = 0; inARow < 3;)
+    {
+        inARow = leftOut(0) ? inARow + 1 : 0;
+        REQUIRE(level < 1e30f);
+    }
+    REQUIRE(leftOut(1'000'000'000)); // too old
+
+    REQUIRE(Eventually([&] {
+        REQUIRE(headset.Receive());
+        return headset.records.size() * 128 == fixture.server.GetTotals().sentFrames;
+    }));
+    float loudest = 0.0f;
+    for (const Headset::Record& record : headset.records)
+    {
+        loudest = std::max(loudest, *std::ranges::max_element(record.samples));
+    }
+    REQUIRE(loudest > 0.0f);
+    REQUIRE(loudest < level / 1.5f); // four blocks louder
+    headset.Close();
+    REQUIRE(Eventually([&] { return !log.With("headset disconnected").empty(); }));
+    const std::string line = log.With("headset disconnected").back();
+    INFO(line);
+    CHECK(line.ends_with(fmt::format("peak {0:.1f} dBFS since the last line, {0:.1f} dBFS in all)",
+                                     20.0f * std::log10(loudest))));
+    STATIC_CHECK(Server::kLogEvery == std::chrono::seconds(10));
 }
 
 TEST_CASE("Stopping ends at once, also with a headset that reads nothing", "[audio]")
