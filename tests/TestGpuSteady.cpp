@@ -256,6 +256,33 @@ TEST_CASE("GpuSteady: a slow start and one slow second do not stop it", "[gpuste
     CHECK_FALSE(slowSecond.rested);
 }
 
+TEST_CASE("GpuSteady: an application that hangs or loads for three seconds and goes on", "[gpusteady]")
+{
+    // Nothing comes: it rests after half a second and is back with the first picture, without a pause. For the second
+    // after it the grace of a new stream holds, whatever the rate.
+    for (const auto before : {10s + 0ms, 10s + 250ms, 10s + 500ms, 10s + 750ms}) // anywhere in a window
+    {
+        CAPTURE(before.count());
+        Simulation hangs;
+        CHECK(hangs.Run(before, 90) == gs::Rest::None);
+        CHECK(hangs.Run(480ms, 0) == gs::Rest::None);
+        CHECK(hangs.Run(2520ms, 0) == gs::Rest::NoPictures);
+        CHECK(hangs.Run(20ms, 90) == gs::Rest::None);
+        CHECK(hangs.Run(1s, 60) == gs::Rest::None);
+        CHECK(hangs.Run(60s, 90) == gs::Rest::None);
+        CHECK_FALSE(hangs.rested);
+    }
+
+    // A picture every quarter of a second while it loads: that is no silence but a rate missed. It rests as for a full
+    // chip, and is back 10 s later if the rate is good by then.
+    Simulation trickles;
+    CHECK(trickles.Run(10s, 90) == gs::Rest::None);
+    CHECK(trickles.Run(1s, 4) == gs::Rest::None);
+    CHECK(trickles.Run(2s, 4) == gs::Rest::ChipFull);
+    CHECK(trickles.Run(8s, 90) == gs::Rest::ChipFull);
+    CHECK(trickles.Run(3s, 90) == gs::Rest::None);
+}
+
 TEST_CASE("GpuSteady: a late command is a full chip, a failed one ends it for the stream", "[gpusteady]")
 {
     Simulation s;

@@ -490,10 +490,13 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     tests/TestEncoderHelperClient.mm
     tests/TestOverlayCompositor.mm
     tests/TestVideoCopyShader.mm
+    tests/TestGpuSteadyMetal.mm
     runtime/src/HeadsetAudio.cpp
+    runtime/src/GpuSteady.cpp
+    runtime/src/GpuSteadyMetal.mm
 )
 target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)
-target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain)
+target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain "-framework IOKit")
 target_compile_definitions(oxrsys_videotoolbox_encoder_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
 )
