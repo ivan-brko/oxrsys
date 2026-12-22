@@ -73,6 +73,12 @@ encoder_preset = "balanced"
 # Used only for 8-bit sessions without foveated encoding or packed alpha; those stay BGRA.
 encoder_input = "bgra"
 
+# Sharpen the picture on the Mac, in the GPU copy before the encoder (0.0-1.0), against the softness of the headset's
+# enlarging. Helps small and faint text most, without extra work for the headset's GPU. 0 = off (the copy of before);
+# 0.5 is a good value; more overshoots, with rims around high-contrast edges and more shimmer on fine ones.
+# Best with resolution_scale = 1.0. Not used with foveated encoding or Quest Link. Re-read while streaming.
+encode_sharpening = 0.0
+
 # Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
 # H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false

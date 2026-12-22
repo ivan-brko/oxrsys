@@ -608,10 +608,11 @@ bool TextureAllowsUsage(id<MTLTexture> texture, MTLTextureUsage requiredUsage)
            (declaredUsage & requiredUsage) == requiredUsage;
 }
 
-id<MTLComputePipelineState> CreateVideoComputePipeline(id<MTLDevice> device, NSString* functionName)
+id<MTLComputePipelineState> CreateVideoComputePipeline(id<MTLDevice> device, NSString* functionName,
+                                                       const char* metalSource = oxrsys::video::kVideoCopyMetalSource)
 {
     NSError* error = nil;
-    NSString* source = [NSString stringWithUTF8String:oxrsys::video::kVideoCopyMetalSource];
+    NSString* source = [NSString stringWithUTF8String:metalSource];
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
     if (library == nil)
     {
@@ -687,6 +688,20 @@ id<MTLSamplerState> CreateLinearClampSampler(id<MTLDevice> device)
     return sampler;
 }
 
+// The threadgroup of a copy kernel: free for the ones without sharpening, fixed for the ones that sharpen in tiles.
+MTLSize VideoCopyThreadgroup(id<MTLComputePipelineState> pipeline, bool sharpen)
+{
+    if (sharpen)
+    {
+        return MTLSizeMake(oxrsys::video::kSharpenTileThreads, oxrsys::video::kSharpenTileThreads, 1);
+    }
+    const NSUInteger threadsX =
+        std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
+    const NSUInteger threadsY = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
+    return MTLSizeMake(threadsX, threadsY, 1);
+}
+
 bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
                             id<MTLComputePipelineState> pipeline,
                             id<MTLSamplerState> sampler,
@@ -694,7 +709,8 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
                             id<MTLTexture> destination,
                             MTLOrigin destinationOrigin,
                             MTLSize destinationSize,
-                            bool sourceSrgb)
+                            bool sourceSrgb,
+                            float sharpenAmount = 0.0f)
 {
     if (commandBuffer == nil || pipeline == nil || sampler == nil ||
         source == nil || destination == nil ||
@@ -728,15 +744,19 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
     [encoder setTexture:destination atIndex:1];
     [encoder setSamplerState:sampler atIndex:0];
     [encoder setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    if (sharpenAmount > 0.0f)
+    {
+        [encoder setBytes:&sharpenAmount length:sizeof(sharpenAmount) atIndex:1];
+    }
 
-    const NSUInteger threadsX =
-        std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
-    const NSUInteger threadsY = std::max<NSUInteger>(
-        1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
-    const MTLSize threadsPerGroup = MTLSizeMake(threadsX, threadsY, 1);
+    // video_copy_kernel: one thread per pixel. video_copy_sharpen_kernel: one per 2x2 block.
+    const NSUInteger pixelsPerThread = sharpenAmount > 0.0f ? 2 : 1;
+    const NSUInteger gridX = (destinationSize.width + pixelsPerThread - 1) / pixelsPerThread;
+    const NSUInteger gridY = (destinationSize.height + pixelsPerThread - 1) / pixelsPerThread;
+    const MTLSize threadsPerGroup = VideoCopyThreadgroup(pipeline, sharpenAmount > 0.0f);
     const MTLSize threadgroups = MTLSizeMake(
-        (destinationSize.width + threadsX - 1) / threadsX,
-        (destinationSize.height + threadsY - 1) / threadsY,
+        (gridX + threadsPerGroup.width - 1) / threadsPerGroup.width,
+        (gridY + threadsPerGroup.height - 1) / threadsPerGroup.height,
         1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
     [encoder endEncoding];
@@ -754,7 +774,8 @@ bool EncodeVideoTextureCopyNv12(id<MTLCommandBuffer> commandBuffer,
                                 id<MTLTexture> chroma,
                                 MTLOrigin destinationOrigin,
                                 MTLSize destinationSize,
-                                bool sourceSrgb)
+                                bool sourceSrgb,
+                                float sharpenAmount = 0.0f)
 {
     if (commandBuffer == nil || pipeline == nil || sampler == nil ||
         source == nil || luma == nil || chroma == nil ||
@@ -794,18 +815,18 @@ bool EncodeVideoTextureCopyNv12(id<MTLCommandBuffer> commandBuffer,
     [encoder setTexture:chroma atIndex:2];
     [encoder setSamplerState:sampler atIndex:0];
     [encoder setBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    if (sharpenAmount > 0.0f)
+    {
+        [encoder setBytes:&sharpenAmount length:sizeof(sharpenAmount) atIndex:1];
+    }
 
     // One thread per 2x2 block.
     const NSUInteger blocksX = destinationSize.width / 2;
     const NSUInteger blocksY = destinationSize.height / 2;
-    const NSUInteger threadsX =
-        std::max<NSUInteger>(1, std::min<NSUInteger>(pipeline.threadExecutionWidth, 16));
-    const NSUInteger threadsY = std::max<NSUInteger>(
-        1, std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup / threadsX, 16));
-    const MTLSize threadsPerGroup = MTLSizeMake(threadsX, threadsY, 1);
+    const MTLSize threadsPerGroup = VideoCopyThreadgroup(pipeline, sharpenAmount > 0.0f);
     const MTLSize threadgroups = MTLSizeMake(
-        (blocksX + threadsX - 1) / threadsX,
-        (blocksY + threadsY - 1) / threadsY,
+        (blocksX + threadsPerGroup.width - 1) / threadsPerGroup.width,
+        (blocksY + threadsPerGroup.height - 1) / threadsPerGroup.height,
         1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
     [encoder endEncoding];
@@ -1000,6 +1021,25 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             spdlog::error("VideoEncoder: encoder_input = \"nv12\" but the NV12 copy shader is unavailable");
             Shutdown();
             return false;
+        }
+    }
+    if (!foveationSettings_.enabled && !questLink_)
+    {
+        // encode_sharpening can be switched on while streaming, so its pipeline is made now and not in the middle of
+        // the picture that first asks for it. Without it the stream runs unsharpened.
+        constexpr NSUInteger tileThreads =
+            oxrsys::video::kSharpenTileThreads * oxrsys::video::kSharpenTileThreads;
+        id<MTLComputePipelineState> sharpenPipeline = CreateVideoComputePipeline(
+            device, nv12Input_ ? @"video_copy_nv12_sharpen_kernel" : @"video_copy_sharpen_kernel",
+            oxrsys::video::VideoSharpenMetalSource().c_str());
+        if (sharpenPipeline != nil && sharpenPipeline.maxTotalThreadsPerThreadgroup >= tileThreads)
+        {
+            videoToolbox_.sharpenPipeline = (void*)sharpenPipeline;
+        }
+        else
+        {
+            [sharpenPipeline release];
+            spdlog::warn("VideoEncoder: the sharpening copy shader is unavailable; encode_sharpening has no effect");
         }
     }
     if (foveationSettings_.enabled)
@@ -1939,6 +1979,11 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         [(id<MTLComputePipelineState>)videoToolbox_.copyPipeline release];
         videoToolbox_.copyPipeline = nullptr;
     }
+    if (videoToolbox_.sharpenPipeline != nullptr)
+    {
+        [(id<MTLComputePipelineState>)videoToolbox_.sharpenPipeline release];
+        videoToolbox_.sharpenPipeline = nullptr;
+    }
     if (videoToolbox_.nv12CopyPipeline != nullptr)
     {
         [(id<MTLComputePipelineState>)videoToolbox_.nv12CopyPipeline release];
@@ -2401,26 +2446,37 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         }
     }
 
+    // encode_sharpening: one value for both eyes of this frame. At 0 every path below is the one without sharpening.
+    const float sharpening = videoToolbox_.sharpenPipeline != nullptr && !useFoveatedEncoding
+        ? sharpening_.load(std::memory_order_relaxed) : 0.0f;
+    const float sharpenAmount = oxrsys::video::EncodeSharpeningAmount(sharpening);
+    if (sharpening != sharpeningLogged_)
+    {
+        spdlog::info("VideoEncoder: encode sharpening {:.2f} (was {:.2f}), from frame {}", sharpening,
+                     sharpeningLogged_, frameCount_);
+        sharpeningLogged_ = sharpening;
+    }
+
     if (nv12Input_)
     {
         // encoder_input = "nv12": every eye goes through the NV12 copy kernel, which resamples, re-encodes
         // sRGB and converts to BT.709 video-range 4:2:0 in one pass. Never with foveation or packed alpha.
         id<MTLTexture> chromaTexture =
             slot.chromaTexture != nullptr ? CVMetalTextureGetTexture((CVMetalTextureRef)slot.chromaTexture) : nil;
-        id<MTLComputePipelineState> pipeline =
-            (id<MTLComputePipelineState>)videoToolbox_.nv12CopyPipeline;
+        id<MTLComputePipelineState> pipeline = (id<MTLComputePipelineState>)(
+            sharpenAmount > 0.0f ? videoToolbox_.sharpenPipeline : videoToolbox_.nv12CopyPipeline);
         id<MTLSamplerState> sampler =
             (id<MTLSamplerState>)videoToolbox_.copySampler;
         const bool leftCopied = EncodeVideoTextureCopyNv12(
             cmdBuf, pipeline, sampler, leftTex, dstTexture, chromaTexture,
             MTLOriginMake(0, 0, 0),
             MTLSizeMake(stereo ? eyeWidth_ : width_, height_, 1),
-            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(leftTex.pixelFormat)));
+            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(leftTex.pixelFormat)), sharpenAmount);
         const bool rightCopied = !stereo || EncodeVideoTextureCopyNv12(
             cmdBuf, pipeline, sampler, rightTex, dstTexture, chromaTexture,
             MTLOriginMake(eyeWidth_, 0, 0),
             MTLSizeMake(eyeWidth_, height_, 1),
-            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(rightTex.pixelFormat)));
+            oxrsys::video::IsSrgbTextureFormat(static_cast<uint64_t>(rightTex.pixelFormat)), sharpenAmount);
         if (!leftCopied || !rightCopied)
         {
             return dropAcquiredSlot("failed NV12 Metal texture conversion");
@@ -2518,10 +2574,11 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
     }
-    else if (needsExplicitConversion)
+    else if (needsExplicitConversion || sharpenAmount > 0.0f)
     {
-        id<MTLComputePipelineState> pipeline =
-            (id<MTLComputePipelineState>)videoToolbox_.copyPipeline;
+        // Sharpening needs the compute copy, also where a plain blit or the bilinear scaler would do without it.
+        id<MTLComputePipelineState> pipeline = (id<MTLComputePipelineState>)(
+            sharpenAmount > 0.0f ? videoToolbox_.sharpenPipeline : videoToolbox_.copyPipeline);
         id<MTLSamplerState> sampler =
             (id<MTLSamplerState>)videoToolbox_.copySampler;
         const bool leftCopied = EncodeVideoTextureCopy(
@@ -2529,13 +2586,13 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             MTLOriginMake(0, 0, 0),
             MTLSizeMake(stereo ? eyeWidth_ : width_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(leftTex.pixelFormat)));
+                static_cast<uint64_t>(leftTex.pixelFormat)), sharpenAmount);
         const bool rightCopied = !stereo || EncodeVideoTextureCopy(
             cmdBuf, pipeline, sampler, rightTex, dstTexture,
             MTLOriginMake(eyeWidth_, 0, 0),
             MTLSizeMake(eyeWidth_, height_, 1),
             oxrsys::video::IsSrgbTextureFormat(
-                static_cast<uint64_t>(rightTex.pixelFormat)));
+                static_cast<uint64_t>(rightTex.pixelFormat)), sharpenAmount);
         if (!leftCopied || !rightCopied)
         {
             return dropAcquiredSlot("failed explicit Metal texture conversion");

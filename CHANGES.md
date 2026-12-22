@@ -68,6 +68,10 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, as Metal swapchains already did. OpenComposite copies each
   texture an OpenVR game submits into its swapchain image, and asks for this usage; before, its
   swapchains failed with `XR_ERROR_FEATURE_UNSUPPORTED` and the game got no frames to the headset.
+- Added `streaming.encode_sharpening` (0.0 to 1.0, default 0.0 = off): the Metal copy before the encoder
+  sharpens luma, so small and faint text survives the headset's bilinear enlarging without extra
+  work for the headset's GPU. Works with both `encoder_input` formats, is re-read while streaming, and is not used with
+  foveated encoding or Quest Link.
 - Added swapchain mipmap support, underlay compositing, bicubic downscaling, raised swapchain
   dimension limits (8192), and expanded swapchain usage flags (`TRANSFER_SRC`, `UNORDERED_ACCESS`).
 - Added custom launch arguments for registered apps in OXRSys Home, release keystore signing via

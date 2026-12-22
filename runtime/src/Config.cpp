@@ -521,6 +521,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.encoderInput = value;
             }
         }
+        else if (key == "encode_sharpening")
+        {
+            float val;
+            if (ParseFloat(value, val))
+            {
+                values.encodeSharpening = std::clamp(val, 0.0f, 1.0f);
+            }
+        }
         else if (key == "encoder_10bit")
         {
             values.encoder10Bit = ParseBool(value);

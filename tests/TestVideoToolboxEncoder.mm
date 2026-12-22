@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -1188,6 +1189,81 @@ TEST_CASE("Bicubic downscale kernel preserves sRGB eye colors when resolution_sc
 
     CHECK(leftCenterG > 235);
     CHECK(rightCenterG < 20);
+
+    [queue release];
+    [device release];
+}
+
+TEST_CASE("SetSharpening changes the encoded picture of both eyes from the next frame on, and back",
+          "[video][encoder][videotoolbox][sharpening]")
+{
+    // The way from VideoEncoder::SetSharpening through the choice of the copy kernel to the stream. (That the server
+    // passes encode_sharpening on is one line in StreamingServer::EncodeThread; the encoder logs every new value.)
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    // A light bar, columns 24 to 39 of an eye, on a dark ground. At 1.0 the ground beside the bar goes from 96 to 44
+    // and the bar's border from 200 to 252; away from the edge nothing changes.
+    auto bar = [&] {
+        constexpr uint32_t size = 64;
+        FrameImageSource source = MakeSource(device, size, size, MTLPixelFormatBGRA8Unorm, 0xff606060u);
+        const std::vector<uint32_t> light(16 * size, 0xffc8c8c8u);
+        [(id<MTLTexture>)source.image.get() replaceRegion:MTLRegionMake2D(24, 0, 16, size)
+                                               mipmapLevel:0
+                                                 withBytes:light.data()
+                                               bytesPerRow:16 * sizeof(uint32_t)];
+        return source;
+    };
+
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> nals[3];
+    VideoEncoder encoder;
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+    const float settings[3] = {0.0f, 1.0f, 0.0f};
+    for (int i = 0; i < 3; ++i)
+    {
+        FrameSource frame = {};
+        frame.left = bar();
+        frame.right = bar();
+        encoder.SetSharpening(settings[i]);
+        encoder.ForceKeyframe();
+        REQUIRE(encoder.EncodeStereo(
+            std::move(frame),
+            1'000'000 * (i + 1),
+            [&, i](const uint8_t* data, size_t size, bool, int64_t) {
+                std::lock_guard<std::mutex> lock(mutex);
+                nals[i].emplace_back(data, data + size);
+            },
+            [](const VideoEncoder::FrameMetrics&) {}));
+        encoder.FlushPendingFrames();
+    }
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+
+    std::lock_guard<std::mutex> lock(mutex);
+    for (int i = 0; i < 3; ++i)
+    {
+        CVPixelBufferRef decoded = DecodeH264Keyframe(nals[i]);
+        REQUIRE(decoded != nullptr);
+        CVPixelBufferLockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+        const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(decoded));
+        const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(decoded);
+        for (const int eye : {0, 64})
+        {
+            INFO("frame " << i << ", sharpening " << settings[i] << ", eye at column " << eye);
+            auto green = [&](int column) { return (int)base[32 * bytesPerRow + (eye + column) * 4 + 1]; };
+            const bool sharpened = settings[i] > 0.0f;
+            CHECK((green(23) < 70) == sharpened);  // the ground beside the bar
+            CHECK((green(24) > 226) == sharpened); // the bar's border
+            CHECK(std::abs(green(8) - 96) < 16);
+            CHECK(std::abs(green(32) - 200) < 16);
+        }
+        CVPixelBufferUnlockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(decoded);
+    }
 
     [queue release];
     [device release];
