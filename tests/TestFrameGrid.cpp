@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // The frame grid over a stall of the app (FrameGrid.h), alone and with the phase lock against a simulated headset, with
-// a made-up clock: Lane does what Session::WaitFrame does, and nothing waits.
+// a made-up clock: Lane runs the steps of Session::WaitFrame (Pacer), and nothing waits.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -20,6 +20,7 @@
 
 using oxrsys::frame_grid::Advance;
 using oxrsys::frame_grid::Next;
+using oxrsys::frame_grid::Pacer;
 using oxrsys::frame_grid::TimePoint;
 using oxrsys::phase_lock::Controller;
 using oxrsys::phase_lock::Report;
@@ -82,7 +83,6 @@ struct Lane
 {
     World world;
     bool keepPhase;
-    bool tellLate = true; // false: the lock is not told that the app came late (for the figures)
     Controller controller;
     std::vector<Frame> frames;
     struct Refresh
@@ -105,19 +105,14 @@ struct Lane
         while (arrived < end)
         {
             // Session::WaitFrame.
-            const bool waits = gridPeriod == world.period && arrived < deadline;
-            const int64_t began =
-                waits ? deadline + static_cast<int64_t>(unit(rng) * world.wakeJitterMs * 1e6) : arrived;
-            const Next next = Advance(At(deadline), std::chrono::nanoseconds(gridPeriod), At(arrived), At(began),
-                                      std::chrono::nanoseconds(world.period), keepPhase);
-            gridPeriod = world.period;
+            const std::chrono::nanoseconds period(world.period);
+            const int64_t began = pacer.Waits(At(arrived), period)
+                                      ? Ns(pacer.Deadline()) + static_cast<int64_t>(unit(rng) * world.wakeJitterMs * 1e6)
+                                      : arrived;
             ShowUntil(began);
-            if (next.seeded)
-            {
-                controller.ResetGrid();
-            }
-            deadline = Ns(next.deadline);
-            deadline += controller.OnFrame(began, world.period, keepPhase && tellLate ? next.late.count() : 0);
+            const Next next = pacer.Begin(At(arrived), At(began), period, keepPhase);
+            pacer.Steer(controller, true);
+            const int64_t deadline = Ns(pacer.Deadline());
 
             frames.push_back({began, deadline, Error(deadline), next.late.count(), controller.CurrentState(), next.seeded,
                               next.skipped, controller.InHold(), controller.OffsetNs()});
@@ -211,9 +206,8 @@ private:
     std::mt19937 rng;
     std::deque<Picture> pictures;
     std::deque<Pending> reports;
+    Pacer pacer;
     int64_t arrived = 5'000'000;
-    int64_t deadline = 0;
-    int64_t gridPeriod = 0;
     int64_t wakeIndex = 0;
     uint32_t since = 0;
 };
@@ -306,8 +300,9 @@ Figures RunTour(int64_t period, uint32_t seed, bool loads, bool keepPhase = true
     world.firstWake = period * (seed * 5 % 16) / 16;
     world.workNs = period / 2;
     AddTour(world, loads);
-    Lane lane(world, keepPhase);
-    lane.tellLate = tellLate;
+    Settings settings = Everyday();
+    settings.maxLateNs = tellLate ? settings.maxLateNs : kSecond * 3600; // else every picture gives a phase, however late
+    Lane lane(world, keepPhase, settings);
     lane.Run(kTourEnd);
     Figures f;
     size_t locked = 0, counted = 0;
@@ -385,6 +380,23 @@ TEST_CASE("Frame grid: a stall leaves deadlines out and keeps the phase", "[fram
     }
 }
 
+TEST_CASE("Frame grid: how late a frame is", "[frame-grid]")
+{
+    const int64_t deadline = 1000 * kSecond;
+    for (int64_t period : kPeriods)
+    {
+        const std::chrono::nanoseconds p(period);
+        // The app was in time and the Mac's sleep woke it 2.5 ms late: that is the wait's, not the app's.
+        CHECK(Advance(At(deadline), p, At(deadline - 1), At(deadline + 2'500'000), p, true).late.count() == 0);
+        // Woken so late that deadlines were missed: its picture is as late as an app's that stalled.
+        const Next woken = Advance(At(deadline), p, At(deadline - 1), At(deadline + 4 * period), p, true);
+        CHECK(woken.skipped);
+        CHECK(woken.late.count() == 4 * period);
+        // With the grid of before the lock is not told: it is the lock of before.
+        CHECK(Advance(At(deadline), p, At(deadline + 5'000'000), At(deadline + 5'000'000), p, false).late.count() == 0);
+    }
+}
+
 TEST_CASE("Frame grid: only a pause over 10 s, another refresh rate or the first frame seed a new grid", "[frame-grid]")
 {
     const int64_t deadline = 1000 * kSecond;
@@ -414,6 +426,113 @@ TEST_CASE("Frame grid: only a pause over 10 s, another refresh rate or the first
         CHECK(after(deadline + 3 * period + 1, p, false));
         CHECK_FALSE(after(deadline + 3 * period, p, false));
         CHECK(after(deadline + kSecond, p, false));
+    }
+}
+
+namespace
+{
+
+// A report about a frame that began at `began`, decoded this long before the wake that showed it.
+Report About(int64_t began, int64_t decodedBeforeWakeNs, int64_t period, uint32_t refreshes = 1, int64_t wakeLeadNs = 0)
+{
+    Report report;
+    report.presentationTimeNs = began + 1'000'000;
+    report.decodedBeforeWakeNs = decodedBeforeWakeNs;
+    report.displayPeriodNs = period;
+    report.refreshes = refreshes;
+    report.wakeLeadNs = wakeLeadNs;
+    return report;
+}
+
+} // namespace
+
+TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[frame-grid][phase-lock][stall]")
+{
+    for (int64_t period : kPeriods)
+    {
+        const std::chrono::nanoseconds p(period);
+        for (bool keepPhase : {true, false})
+        {
+            // An app that always comes 3 ms late: the lock is told so, or, with the grid of before, it is not.
+            Pacer pacer;
+            Controller lock;
+            int64_t began = kSecond;
+            for (int i = 0; i < 20; ++i)
+            {
+                REQUIRE_FALSE(pacer.Waits(At(began), p));
+                pacer.Begin(At(began), At(began), p, keepPhase);
+                pacer.Steer(lock, true);
+                lock.Push(About(began, 4'000'000, period));
+                began = Ns(pacer.Deadline()) + 3'000'000;
+            }
+            const auto stats = lock.TakeStats();
+            CHECK(stats.frames == 20);
+            CHECK(stats.offGrid == (keepPhase ? 18 : 0)); // the first frame is on its new grid, the last report not read
+            CHECK(stats.used == (keepPhase ? 1 : 19));
+
+            // In time until the lock has moved the grid. A frame waits for the deadline as it was moved.
+            for (int i = 0; i < 100; ++i)
+            {
+                REQUIRE(pacer.Waits(pacer.Deadline() - std::chrono::nanoseconds(1), p));
+                REQUIRE_FALSE(pacer.Waits(pacer.Deadline(), p));
+                const int64_t deadline = Ns(pacer.Deadline());
+                const int64_t offset = lock.OffsetNs();
+                pacer.Begin(At(deadline - 1), At(deadline), p, keepPhase);
+                pacer.Steer(lock, true);
+                REQUIRE(Ns(pacer.Deadline()) == deadline + period + lock.OffsetNs() - offset);
+                lock.Push(About(deadline, 4'000'000 - lock.OffsetNs(), period));
+            }
+            REQUIRE(lock.OffsetNs() > 1'000'000);
+
+            // A stall: the lock goes on where it was, or starts anew with the new grid.
+            CHECK(pacer.TakeSkips() == 0);
+            const int64_t before = Ns(pacer.Deadline());
+            const int64_t offset = lock.OffsetNs();
+            pacer.Begin(At(before + 10 * period + 1), At(before + 10 * period + 1), p, keepPhase);
+            pacer.Steer(lock, true);
+            CHECK(pacer.TakeSkips() == (keepPhase ? 1 : 0));
+            CHECK(pacer.TakeSkips() == 0);
+            if (keepPhase)
+            {
+                CHECK(std::llabs(lock.OffsetNs() - offset) <= Settings{}.maxStepNs);
+                CHECK(Ns(pacer.Deadline()) == before + 11 * period + lock.OffsetNs() - offset);
+            }
+            else
+            {
+                CHECK(lock.OffsetNs() == 0);
+                CHECK(lock.CurrentState() == State::NoData);
+                CHECK(Ns(pacer.Deadline()) == before + 11 * period + 1);
+            }
+        }
+
+        // Another refresh rate: a new grid, and a lock that starts anew.
+        const std::chrono::nanoseconds other(period == kPeriods[0] ? kPeriods[1] : kPeriods[0]);
+        Pacer pacer;
+        Controller lock;
+        int64_t began = kSecond;
+        for (int i = 0; i < 40; ++i)
+        {
+            pacer.Begin(At(began), At(began), p, true);
+            pacer.Steer(lock, true);
+            lock.Push(About(began, 4'000'000 - lock.OffsetNs(), period));
+            began = Ns(pacer.Deadline());
+        }
+        REQUIRE(lock.OffsetNs() > 1'000'000);
+        CHECK_FALSE(pacer.Waits(At(began - 1), other));
+        pacer.Begin(At(began), At(began), other, true);
+        pacer.Steer(lock, true);
+        CHECK(lock.OffsetNs() == 0);
+        CHECK(Ns(pacer.Deadline()) == began + other.count());
+
+        // Without phase_sync the lock moves nothing.
+        for (int i = 0; i < 40; ++i)
+        {
+            const int64_t deadline = Ns(pacer.Deadline());
+            lock.Push(About(deadline - other.count(), 4'000'000, other.count()));
+            pacer.Begin(At(deadline), At(deadline), other, false);
+            pacer.Steer(lock, false);
+            REQUIRE(Ns(pacer.Deadline()) == deadline + other.count());
+        }
     }
 }
 
@@ -597,6 +716,79 @@ TEST_CASE("Phase lock takes no phase from a picture whose frame began late", "[p
     }
 }
 
+TEST_CASE("Phase lock: a late picture is one that began more than 2 ms late, unless set otherwise", "[phase-lock][stall]")
+{
+    for (int64_t period : kPeriods)
+    for (int64_t limit : {int64_t(2'000'000), int64_t(4'000'000)})
+    {
+        Settings settings;
+        if (limit != 2'000'000)
+        {
+            settings.maxLateNs = limit;
+        }
+        for (int64_t late : {limit - 100'000, limit, limit + 1, limit + 100'000})
+        {
+            Controller controller(settings);
+            controller.OnFrame(kSecond, period, late);
+            controller.Push(About(kSecond, 4'000'000, period));
+            controller.OnFrame(kSecond + period, period, 0);
+            const auto stats = controller.TakeStats();
+            CHECK(stats.offGrid == (late > limit ? 1 : 0));
+            CHECK(stats.used == (late > limit ? 0 : 1));
+        }
+    }
+}
+
+TEST_CASE("Phase lock: late pictures do not keep the lock's phase fresh, but their wake leads count", "[phase-lock][stall]")
+{
+    for (int64_t period : kPeriods)
+    {
+        Controller controller;
+        int64_t t = kSecond;
+        auto frames = [&](int64_t ns, int64_t lateNs, int64_t leadNs) {
+            for (const int64_t end = t + ns; t < end; t += period)
+            {
+                controller.OnFrame(t, period, lateNs);
+                // In time: at the lock's aim. Late: 4 ms off it, which would move the grid.
+                controller.Push(About(t, controller.AimNs() + (lateNs != 0 ? 4'000'000 : 0), period, 1, leadNs));
+            }
+        };
+        frames(5 * kSecond, 0, 27'000'000);
+        REQUIRE(controller.CurrentState() == State::Locked);
+        const int64_t offset = controller.OffsetNs();
+        frames(400'000'000, 5'000'000, 26'500'000);
+        CHECK(controller.CurrentState() == State::Locked);
+        CHECK(controller.TakeStats().leadMs == 26.5); // the headset's wake is the headset's, whatever the app does
+        frames(200'000'000, 5'000'000, 26'500'000);
+        CHECK(controller.CurrentState() == State::Holding); // no phase for staleNs
+        frames(3 * kSecond, 5'000'000, 26'500'000);
+        CHECK(controller.CurrentState() == State::NoData); // for forgetNs
+        CHECK(controller.OffsetNs() == offset);
+    }
+}
+
+TEST_CASE("Phase lock's hold ends in time although a picture comes late now and then", "[phase-lock][stall]")
+{
+    // Every half a second one frame begins 3 ms late. The phase is flat, so the start-up hold takes its 2 s and the late
+    // frames' few periods, not the 12 s it takes at most.
+    for (int64_t period : kPeriods)
+    {
+        Controller controller;
+        int64_t t = kSecond;
+        for (int i = 0; t < kSecond + 3 * kSecond; t += period, ++i)
+        {
+            const bool late = i % 45 == 44;
+            controller.OnFrame(t, period, late ? 3'000'000 : 0);
+            controller.Push(About(t, controller.AimNs(), period));
+            if (t > kSecond + kSecond && t < kSecond + 2 * kSecond)
+            {
+                REQUIRE(controller.InHold());
+            }
+        }
+        CHECK_FALSE(controller.InHold());
+    }
+}
+
 TEST_CASE("Phase lock's give-up stays as it is over a stall", "[phase-lock][stall]")
 {
     // Reports that do not follow the grid (a stuck stamp) make the lock give up; then stalls come. The grid stays where it
@@ -716,7 +908,8 @@ TEST_CASE("Frame grid: figures of the tour, old against new", "[.][stall-report]
             printf("%3.0f Hz %-9s per tour of 480 s, 24 scenes: locked %5.1f %%  grid > 1 ms off %6.1f s (after the first 2 s "
                    "of a scene %6.1f s, worst %5.2f ms)  give-ups %4.2f (%d of %d tours, %5.1f s)  repeated %5.2f %% (after "
                    "2 s: %5.2f %%)  new grids %5.1f  skips %5.1f  deadlines without a frame %4.1f a scene\n",
-                   1e9 / static_cast<double>(period), way.name, 100 * sum.lockedShare / n, sum.farSeconds / n,
+                   1e9 / static_cast<double>(period), way.name,
+                   100 * sum.lockedShare / n, sum.farSeconds / n,
                    sum.farOutsideSeconds / n, static_cast<double>(sum.worstOutsideNs) / 1e6, sum.giveUps / n, withGiveUp,
                    tours, sum.gaveUpSeconds / n, sum.repeatedPct / n, sum.repeatedOutsidePct / n, sum.seeds / n,
                    sum.skips / n, sum.missedPerScene / n);

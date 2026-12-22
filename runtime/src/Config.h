@@ -70,6 +70,7 @@ struct ConfigValues
     // began late (FrameGrid.h). false = the behaviour of before: a new grid at a random phase, and the lock starts anew.
     // Only with phase_sync. Read per frame.
     bool phaseSyncKeepOverStall = true;
+    bool KeepsGridPhase() const { return phaseSync && phaseSyncKeepOverStall; }
     // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.

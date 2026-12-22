@@ -3,6 +3,7 @@
 #pragma once
 
 #include <openxr/openxr.h>
+#include "FrameGrid.h"
 #include "GraphicsTypes.h"
 #include "LabRecorder.h"
 #include "PacingThreadPolicy.h"
@@ -332,14 +333,9 @@ private:
     // Self-correcting absolute-deadline frame-pacing grid (see WaitFrame). Anchors
     // each frame to a fixed cadence at the negotiated display period so sleep
     // overshoot does not accumulate into phase drift / a slow beat against the panel.
-    std::chrono::steady_clock::time_point nextFrameDeadline_{};
-    std::chrono::nanoseconds pacingPeriod_{0};
+    oxrsys::frame_grid::Pacer framePacer_;
     int64_t lastPhaseLockLogNs_ = 0; // the thread that waits in xrWaitFrame
-    uint32_t gridSkips_ = 0;         // since the last log line: stalls after which the grid kept its phase
-    void UpdatePhaseLock(std::chrono::steady_clock::time_point now,
-                         std::chrono::nanoseconds period,
-                         bool gridSeeded,
-                         std::chrono::nanoseconds late);
+    void UpdatePhaseLock(std::chrono::steady_clock::time_point now, bool phaseSync);
 
     // pacing_thread = "realtime": the app thread WaitFrame promoted, and its policy from before.
     oxrsys::pacing_thread::Promoted pacingThread_;

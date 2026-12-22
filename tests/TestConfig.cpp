@@ -773,6 +773,18 @@ TEST_CASE("Config parser reads phase_sync_keep_over_stall, true by default", "[c
     }
 }
 
+TEST_CASE("Config: a stall leaves the grid its phase only with phase_sync and the switch", "[config][pacing]")
+{
+    ConfigValues values;
+    CHECK(values.KeepsGridPhase());
+    values.phaseSync = false;
+    CHECK_FALSE(values.KeepsGridPhase());
+    values.phaseSyncKeepOverStall = false;
+    CHECK_FALSE(values.KeepsGridPhase());
+    values.phaseSync = true;
+    CHECK_FALSE(values.KeepsGridPhase());
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

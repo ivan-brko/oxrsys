@@ -2,8 +2,12 @@
 
 #pragma once
 
+#include "PhaseLock.h"
+
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <utility>
 
 // The deadlines Session::WaitFrame gives the frames: one every period, whatever the app does. Kept apart from the
 // waiting so that it can be tested with a made-up clock.
@@ -29,7 +33,9 @@ constexpr std::chrono::nanoseconds kKeepPhaseMax = std::chrono::seconds(10);
 struct Next
 {
     TimePoint deadline;                // of the frame after this one
-    std::chrono::nanoseconds late{0};  // how long after its own deadline the app came back for this frame (0: it waited)
+    // How long after its own deadline the app came back for this frame; 0 when it waited (the wait's own overshoot is not
+    // the app's), and always 0 with keepPhase false.
+    std::chrono::nanoseconds late{0};
     bool seeded = false;               // a new grid from here on: what was known about the old one's phase is void
     bool skipped = false;              // a stall: deadlines were left out, the phase is the same
 };
@@ -44,7 +50,11 @@ inline Next Advance(TimePoint deadline, std::chrono::nanoseconds gridPeriod, Tim
     {
         return seeded; // the first frame, or the negotiated refresh changed
     }
-    Next next = {deadline + period, std::max<std::chrono::nanoseconds>(arrived - deadline, std::chrono::nanoseconds(0))};
+    Next next = {deadline + period};
+    if (keepPhase)
+    {
+        next.late = std::max<std::chrono::nanoseconds>(arrived - deadline, std::chrono::nanoseconds(0));
+    }
     const std::chrono::nanoseconds behind = began - next.deadline;
     if (behind > kStallPeriods * period)
     {
@@ -58,5 +68,54 @@ inline Next Advance(TimePoint deadline, std::chrono::nanoseconds gridPeriod, Tim
     }
     return next;
 }
+
+// The grid of a session, and what Session::WaitFrame does with a frame's times: all of it but the waiting itself and the
+// log, so that the tests run the steps the session runs. Only the thread that calls xrWaitFrame uses it.
+class Pacer
+{
+public:
+    // Whether a frame that arrives now has to wait, until Deadline().
+    bool Waits(TimePoint arrived, std::chrono::nanoseconds period) const
+    {
+        return period_ == period && arrived < deadline_;
+    }
+    TimePoint Deadline() const { return deadline_; }
+
+    // A frame begins: arrived, began, period and keepPhase as for Advance.
+    Next Begin(TimePoint arrived, TimePoint began, std::chrono::nanoseconds period, bool keepPhase)
+    {
+        frame_ = Advance(deadline_, period_, arrived, began, period, keepPhase);
+        began_ = began;
+        deadline_ = frame_.deadline;
+        period_ = period;
+        skips_ += frame_.skipped ? 1 : 0;
+        return frame_;
+    }
+
+    // After Begin, while there is a phase lock: a new grid resets it, and with phase_sync it moves the next deadline by at
+    // most 0.1 ms.
+    void Steer(phase_lock::Controller& lock, bool phaseSync)
+    {
+        if (frame_.seeded)
+        {
+            lock.ResetGrid();
+        }
+        if (phaseSync)
+        {
+            const std::chrono::nanoseconds now = began_.time_since_epoch();
+            deadline_ += std::chrono::nanoseconds(lock.OnFrame(now.count(), period_.count(), frame_.late.count()));
+        }
+    }
+
+    // Stalls after which the grid kept its phase, since the last call.
+    uint32_t TakeSkips() { return std::exchange(skips_, 0); }
+
+private:
+    TimePoint deadline_{};               // of the next frame
+    std::chrono::nanoseconds period_{0}; // 0: no grid yet
+    TimePoint began_{};                  // the frame of the last Begin
+    Next frame_;
+    uint32_t skips_ = 0;
+};
 
 } // namespace oxrsys::frame_grid
