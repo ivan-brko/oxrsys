@@ -97,6 +97,16 @@ class Audio(client.ClientTest):
         self.assertTrue(stood and max(stood) < 950, stood)
         self.assertNotIn("no sound from the Mac", out.log)
 
+    def test_an_output_that_stops_without_an_error_ends_the_connection(self):
+        out = self.run_client(5, audio=1, audio_stops_ms=1000)
+        self.assertIn("the headset's output stopped without an error", out.log)
+        self.assertEqual((out.audio["connections"], out.audio["streams"]), (2, 2))
+        still = int(re.search(r"FAKE the audio output stands still at (\d+) ms", out.log)[1])
+        over = int(re.search(r"FAKE audio connection 1 over after \d+ ms, at (\d+) ms", out.log)[1])
+        self.assertGreater(over - still, 700)
+        self.assertLess(over - still, 1000) # the Mac plays again after that
+        self.assertGreater(out.audio["sounding_ms"], 1500)
+
     def test_outputs_that_go_away_again_and_again_are_opened_ever_more_seldom(self):
         out = self.run_client(5, audio=1, audio_lost_ms=100, audio_lost_all=1)
         asked = [int(ms) for ms in re.findall(r"FAKE audio connection \d+ asked for at (\d+) ms", out.log)]

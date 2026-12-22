@@ -35,9 +35,9 @@ constexpr int kReceivePollMs = 50; // how soon a lost stream is replaced when no
 constexpr std::chrono::milliseconds kWatchEvery{500};
 constexpr int kWatchesPerLog = 20;
 constexpr std::chrono::milliseconds kFadeOut{20};
-// An output that has not asked for sound by then is dead. The runtime takes a connection for one that plays after a
-// second of sound (kFramesBeforeMute).
-constexpr std::chrono::milliseconds kLongestSilentStart{750};
+// An output that asks for no sound for so long, while so much comes from the Mac, is dead. The runtime takes a new
+// connection for one that plays after a second of sound (kFramesBeforeMute).
+constexpr std::chrono::milliseconds kLongestStandstill{750};
 constexpr std::chrono::milliseconds kEarlyLoss{5000};
 constexpr int64_t kStopTimeoutNs = 200'000'000;
 constexpr int32_t kBurstsAtStart = 2;
@@ -207,9 +207,17 @@ bool AudioPlayer::OutputWorks(Clock::time_point now)
         return !again;
     }
     lostEarly_ = lostEarly_ && early;
-    if (givenFrames_.load(std::memory_order_acquire) == 0 && now - openedAt_ > kLongestSilentStart)
+    const int64_t given = givenFrames_.load(std::memory_order_acquire);
+    if (given != givenSeen_)
     {
-        LOGW("Headset audio: the headset's output opened, but does not run");
+        givenSeen_ = given;
+        ranAt_ = now;
+        writtenSinceRun_ = 0;
+    }
+    // Also counted in sound, because the time alone goes on while the whole app is suspended.
+    if (now - ranAt_ > kLongestStandstill && writtenSinceRun_ >= FramesFromMs(kLongestStandstill.count()))
+    {
+        LOGW("Headset audio: the headset's output %s", given == 0 ? "opened, but does not run" : "stopped without an error");
         return false;
     }
     return true;
@@ -257,6 +265,7 @@ bool AudioPlayer::Receive(int socket, bool& heard)
                                         if (stream_ != nullptr)
                                         {
                                             buffer_->Write(samples, frames, captureNs);
+                                            writtenSinceRun_ += frames;
                                         }
                                     });
     if (!good)
@@ -304,6 +313,9 @@ bool AudioPlayer::OpenStream()
         return false;
     }
     openedAt_ = Clock::now();
+    ranAt_ = openedAt_;
+    givenSeen_ = 0;
+    writtenSinceRun_ = 0;
     burstFrames_ = AAudioStream_getFramesPerBurst(stream_);
     AAudioStream_setBufferSizeInFrames(stream_, kBurstsAtStart * burstFrames_);
     xruns_ = 0;

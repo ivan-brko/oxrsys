@@ -83,6 +83,9 @@ private:
     int32_t xruns_ = 0;
     Clock::time_point openedAt_ = {};
     bool lostEarly_ = false; // the last output went away soon after it was opened
+    int64_t givenSeen_ = 0;  // givenFrames_ at the last look
+    Clock::time_point ranAt_ = {};
+    int64_t writtenSinceRun_ = 0; // frames from the Mac since the output has asked for sound
     Clock::time_point nextWatch_ = {};
     int watches_ = 0;
     double soundMinusPictureSumMs_ = 0.0;

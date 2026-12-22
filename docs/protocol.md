@@ -307,7 +307,7 @@ reserved: over Wi-Fi the runtime neither sends sound nor advertises it.
   `FOCUSED`. It needs `adb reverse tcp:9947 tcp:9947`; without it only the sound is missing. It sends
   nothing on this connection and closes it to end the sound. A newer connection replaces an older one.
 - The client opens its output at the first sound and must close the connection within 0.8 s when the
-  output does not open or does not run. It tries again after 1, 2, 4 and then every 5 s. The runtime
+  output does not open, does not run or stops. It tries again after 1, 2, 4 and then every 5 s. The runtime
   takes a connection that has accepted a second of sound as one that plays.
 - Every record is a `TcpRecordHeader` of type `Audio`, a `TcpAudioHeader`, and interleaved samples.
   The only format is 48 kHz stereo `Float32`, 1 to 8192 frames per record (about 3.1 Mbit/s). The

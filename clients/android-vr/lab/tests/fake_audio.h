@@ -121,6 +121,12 @@ static void Output(AAudioStream* stream, long number)
             stream->onError(stream, stream->context, AAUDIO_ERROR_DISCONNECTED);
             return;
         }
+        if (number == 1 && options.audio_stops_ms != 0 && SteadyNs() - start > options.audio_stops_ms * 1000000)
+        {
+            Log("FAKE the audio output stands still at %ld ms", NowMs());
+            while (!stream->stop) usleep(1000);
+            return;
+        }
         std::fill(out.begin(), out.end(), 9.0f); // the callback has to fill it all
         if (stream->onData(stream, stream->context, out.data(), kBurstFrames) != AAUDIO_CALLBACK_RESULT_CONTINUE) return;
         for (int32_t frame = 0; frame < kBurstFrames; ++frame)
