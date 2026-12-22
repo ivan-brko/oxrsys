@@ -14,8 +14,10 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 CPP = TESTS.parents[1] / "app/src/main/cpp"
+COMMON = TESTS.parents[3] / "common"
 
-# (name, test, file, right, wrong). Test: "parts" or the names of unittest cases in test_<file>.py.
+# (name, test, file, right, wrong). Test: "parts" or the names of unittest cases in test_<file>.py. File: of the client,
+# or else of common/.
 FAULTS = [
     ("order not deleted", "parts", "LabOrder.cpp", "unlink(file) != 0", "false"),
     ("order may be old", "parts", "LabOrder.cpp", "kMaxAgeS = 120", "kMaxAgeS = 1200"),
@@ -342,6 +344,25 @@ FAULTS = [
      "                injector.Replace(&packet);\n", ""),
     ("extra samples on the path one refresh late", "tracking.Tracking.test_path_drives_every_sample", "XrApp.cpp",
      "target - refresh.pathStartNs;", "target - refresh.pathStartNs - refresh.periodNs;"),
+    ("phased: the backup is never sent", "tracking.Tracking.test_sample_phase_places_a_sample_where_the_mac_wants_it",
+     "XrApp.cpp", "for (int k = 1; k < kSamples && refresh.periodNs > 0; ++k)",
+     "for (int k = kSamples - 1; k < kSamples && refresh.periodNs > 0; ++k)"),
+    ("phased: the backup 3 ms before", "tracking.Tracking.test_sample_phase_places_a_sample_where_the_mac_wants_it",
+     "SamplePhase.h", "backupNs = 1'000'000;", "backupNs = 3'000'000;"),
+    ("phased: the backup after the timed sample",
+     "tracking.Tracking.test_sample_phase_places_a_sample_where_the_mac_wants_it", "SamplePhase.h",
+     "planned.push_back(at - k * settings_.backupNs);", "planned.push_back(at + k * settings_.backupNs);"),
+    ("phased: the send cost is not subtracted",
+     "tracking.Tracking.test_sample_phase_places_a_sample_where_the_mac_wants_it", "SamplePhase.h",
+     "Wrap(phase - Median(costs_), periodNs);", "Wrap(phase, periodNs);"),
+    ("phased: other offsets than the logged ones",
+     "tracking.Tracking.test_sample_phase_places_a_sample_where_the_mac_wants_it", "XrApp.cpp",
+     "const int64_t dueNs = refresh.sampleNs + offsets[k - 1];",
+     "const int64_t dueNs = refresh.sampleNs + refresh.periodNs * k / kSamples;"),
+    ("extra samples both at the last one's time",
+     "tracking.Tracking.test_sample_phase_without_reports_keeps_the_even_spacing", "XrApp.cpp",
+     "const int64_t dueNs = refresh.sampleNs + offsets[k - 1];",
+     "const int64_t dueNs = refresh.sampleNs + offsets[kSamples - 2];"),
     ("everyday: the samples are not timed without an order", "tracking.Tracking.test_without_an_order_one_sample_is_timed",
      "LabPerf.cpp", "    Options().samplePhase = true;\n", ""),
     ("everyday: the samples are timed in a bench run without the word too",
@@ -654,6 +675,8 @@ def run(fault):
         folder = Path(folder)
         sources = folder / "cpp"
         shutil.copytree(CPP, sources)
+        if not (sources / file).exists():
+            shutil.copy(COMMON / file, sources / file)  # the compiler looks in the client's folder first
         text = (sources / file).read_text()
         if text.count(right) != 1:
             return f"BAD  {name}: the text to change is there {text.count(right)} times"
