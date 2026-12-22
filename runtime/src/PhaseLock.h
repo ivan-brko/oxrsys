@@ -41,8 +41,9 @@
 // grid: the hold's moves (at most half a period + holdAllowance, once per seeded grid) plus the budget from the end of
 // the hold. The hold begins at the first report used on a seeded grid: a retry or a new connection on the same grid has
 // none, but a grid seeded anew while the lock is given up (by the Mac: another period, a long pause) gets its hold at the
-// first report after the retry. holdAllowance is in milliseconds, not periods: it is the wake ramp's size, which is
-// Meta's in time (at 120 Hz it is 1.4 periods + half a period of acquisition, at 90 Hz 1.1).
+// first report after the retry. A stall of the app counts as a seeded grid here (see below). holdAllowance is in
+// milliseconds, not periods: it is the wake ramp's size, which is Meta's in time (at 120 Hz it is 1.4 periods + half a
+// period of acquisition, at 90 Hz 1.1).
 //
 // Wake lead (v3, FrameTiming version 2). A headset that reports its wake lead (display time - wake) says itself how much
 // later it wakes: the guard (budget, no_lock, slide) compares the grid's offsets less that change (the "explained"
@@ -59,8 +60,9 @@
 // the hold's phase rule leaves it out, and a hold that ends locked moves the no_lock reference by it (at most one).
 // Reports without a lead (version 1) explain nothing: the guard is the one above.
 //
-// The app comes back late (phase_sync_keep_over_stall, FrameGrid.h). A stall leaves the grid's phase as it is, and here
-// nothing is reset: a headset whose app shows no new picture for a while is, for the lock, one whose reports do not come.
+// The app comes back late (phase_sync_keep_over_stall, FrameGrid.h). A stall leaves the grid's phase as it is, and what
+// the lock knows stays: the reports, the offset, a give-up and its retry wait. A headset whose app shows no new picture
+// for a while is, for the lock, one whose reports do not come.
 // Where the app comes late, though, the grid does not steer it: such a frame begins when the app is ready, and its picture
 // is decoded as much later. Its report tells where the app was, not where the grid stands, and does not answer the grid's
 // moves. A scene that loads makes 40 to 60 such pictures, at any phase, and after it an app without headroom stays up to
@@ -69,11 +71,20 @@
 // starts no hold, and the time such frames take is no time in which a hold saw the phase flat. It counts in everything
 // else (repeats, leads). A caller that never says how late a frame is (lateNs 0) has the lock of before.
 //
+// What the lock judges by does not reach over a stall (JudgeAnew): the window and the timers of the target's adaptation
+// and its repeats give-up, the budget's anchor and the no_lock reference start anew, and a start-up hold follows, all as
+// after a grid seeded anew. An app that is too slow for its period repeats pictures whatever the lock does, and while no
+// picture gives a phase the grid stands still and the headset's refresh drifts away from it. With judgements that went on,
+// the lock gave up when the load had gone, for 30 to 120 s (review of da293e3: repeats after 15 s of overload; no_lock
+// after 3 minutes; budget where scenes of different load took the grid round by whole periods). The same when no frame was
+// in time for forgetNs. Both are the Mac's doing, as a seeded grid is: a peer can cause neither.
+//
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
 // A new connection does not renew any of this (anchor, give-up and its wait, the no_lock reference): a peer that
-// reconnects gets no fresh budget. Only a grid seeded anew (by the Mac: start, other period, a long pause) moves the anchor.
+// reconnects gets no fresh budget. Only the Mac moves the anchor: a grid seeded anew (start, other period, a long pause)
+// or a stall of the app.
 
 #pragma once
 
@@ -127,6 +138,9 @@ struct Settings
     // TestFrameGrid.cpp (40 tours of 24 scenes at 90 and at 120 Hz) the grid was longest in place with 1 to 2 ms, and there
     // was no give-up from 1.5 to 4 ms; without the rule there were as many as before.
     int64_t maxLateNs = 2'000'000;
+    // A frame that began more than this many periods after its deadline comes after a stall: from here on the grid leaves
+    // deadlines out (FrameGrid.h, kStallPeriods and the frame's own).
+    int64_t stallPeriods = 3;
     int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
     double periodTolerance = 0.005;  // relative difference of the display periods that is still accepted
     // Locked, with hysteresis (v3): |median error| below lockedNs enters, above unlockedNs leaves. Between the two the
@@ -366,6 +380,7 @@ private:
     int64_t DriftNs(int64_t frameNs, int64_t periodNs) const;
     void GiveUp(GiveUpReason reason, int64_t frameNs);
     void ResetGuard();
+    void JudgeAnew();
     // Start-up hold: follows the reports' median phase, ends the hold when it has been flat (or after holdMax).
     // Returns true when the lock gave up (the phase moved by more than holdAllowance).
     bool TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs);
@@ -386,6 +401,7 @@ private:
     std::array<HistoryEntry, kHistory> history_ = {};
     size_t historyCount_ = 0;
     size_t historyNext_ = 0;
+    int64_t onGridNs_ = 0; // the newest frame that began no more than maxLateNs after its deadline
     int64_t offsetNs_ = 0;
 
     std::vector<Phase> phases_; // ring of settings_.window
@@ -435,7 +451,7 @@ private:
     uint32_t giveUps_ = 0;
     GiveUpReason lastGiveUp_ = GiveUpReason::None;
     // Start-up hold (pacing thread).
-    bool holdPending_ = true;        // a seeded grid waits for its first report
+    bool holdPending_ = true;        // a seeded grid, or one after a stall, waits for its first report
     bool holdActive_ = false;
     HoldKind holdKind_ = HoldKind::Start;
     int64_t holdEndedNs_ = 0;

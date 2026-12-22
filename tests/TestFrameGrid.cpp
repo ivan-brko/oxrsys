@@ -292,7 +292,8 @@ struct Figures
     int seeds = 0, skips = 0;
 };
 
-Figures RunTour(int64_t period, uint32_t seed, bool loads, bool keepPhase = true, bool tellLate = true)
+// adaptive: the default settings' lock, whose target adapts, and a pipeline as noisy as makes it adapt.
+Figures RunTour(int64_t period, uint32_t seed, bool loads, bool keepPhase = true, bool tellLate = true, bool adaptive = false)
 {
     World world;
     world.period = period;
@@ -300,7 +301,8 @@ Figures RunTour(int64_t period, uint32_t seed, bool loads, bool keepPhase = true
     world.firstWake = period * (seed * 5 % 16) / 16;
     world.workNs = period / 2;
     AddTour(world, loads);
-    Settings settings = Everyday();
+    world.jitterMs = adaptive ? 0.8 : world.jitterMs;
+    Settings settings = adaptive ? Settings{} : Everyday();
     settings.maxLateNs = tellLate ? settings.maxLateNs : kSecond * 3600; // else every picture gives a phase, however late
     Lane lane(world, keepPhase, settings);
     lane.Run(kTourEnd);
@@ -789,6 +791,212 @@ TEST_CASE("Phase lock's hold ends in time although a picture comes late now and 
     }
 }
 
+TEST_CASE("Phase lock's misses are not judged over a stall", "[phase-lock][stall]")
+{
+    // Two refreshes in three without a new picture cost more than no lock does. For 18 s the lock gives up, as it should; with
+    // a stall in the middle it does not: neither the window of misses nor the 10 s they must last reach over it.
+    for (int64_t period : kPeriods)
+    for (bool stall : {false, true})
+    {
+        Controller controller(Everyday());
+        int64_t t = kSecond;
+        auto frames = [&](int64_t ns, uint32_t refreshes) {
+            for (const int64_t end = t + ns; t < end; t += period)
+            {
+                controller.OnFrame(t, period);
+                controller.Push(About(t, controller.AimNs(), period, refreshes));
+            }
+        };
+        frames(5 * kSecond, 1);
+        REQUIRE(controller.CurrentState() == State::Locked);
+        REQUIRE_FALSE(controller.InHold());
+        frames(9 * kSecond, 3);
+        CHECK(controller.GiveUps() == 0);
+        CHECK_FALSE(controller.AdaptationIdle());
+        if (stall)
+        {
+            t += 4 * period;
+            controller.OnFrame(t, period, 4 * period);
+            CHECK(controller.AdaptationIdle());
+            t += period;
+        }
+        frames(9 * kSecond, 3);
+        CHECK(controller.GiveUps() == (stall ? 0 : 1));
+    }
+}
+
+TEST_CASE("Phase lock is there again when a spell of overload ends", "[phase-lock][stall]")
+{
+    // The app takes longer than a period for a picture, for 20 s or 3 minutes, and then every picture is in time again, with
+    // another load than before. The grid of before had its lock again at once. Held against the lock were: the repeats of the
+    // overload (+1 ms), and the headset's drift while no picture was in time and the grid stood still (+3 ms, 3 minutes).
+    for (int64_t period : kPeriods)
+    for (const auto& [over, lasts] : {std::pair{int64_t(1'000'000), 20 * kSecond}, std::pair{int64_t(1'000'000), 180 * kSecond},
+                                      std::pair{int64_t(3'000'000), 180 * kSecond}})
+    for (int phase = 0; phase < 12; ++phase)
+    {
+        const int64_t from = 30 * kSecond, until = from + lasts;
+        World world;
+        world.period = period;
+        world.seed = static_cast<uint32_t>(phase + 1);
+        world.firstWake = period * phase / 12;
+        world.workNs = period * 6 / 10;
+        world.moreWork = [until, more = period * (phase * 5 % 12 - 6) / 20](int64_t t) { return t < until ? 0 : more; };
+        world.slow = [=, over = over](int64_t t, std::mt19937& rng) {
+            std::normal_distribution<double> gauss(0.0, 0.7e6);
+            return t >= from && t < until ? period + over + static_cast<int64_t>(gauss(rng)) : int64_t(0);
+        };
+        Lane lane(world);
+        lane.Run(until + 60 * kSecond);
+        INFO("period " << period << " over by " << over << " ns for " << lasts / kSecond << " s, phase " << phase);
+        CHECK(lane.controller.GiveUps() == 0);
+        CHECK(std::all_of(lane.frames.begin(), lane.frames.end(), [until = until](const Frame& f) {
+            return f.began < until + 3 * kSecond || f.state == State::Locked;
+        }));
+    }
+}
+
+TEST_CASE("Phase lock is there again when an app was behind the grid for minutes", "[phase-lock][stall]")
+{
+    // An app that comes at ticks of its own, 9 ms after the grid's: no stall, and no picture in time for 5 minutes.
+    for (int64_t period : kPeriods)
+    for (int phase = 0; phase < 12; ++phase)
+    {
+        const int64_t from = 30 * kSecond, until = from + 300 * kSecond;
+        World world;
+        world.period = period;
+        world.seed = static_cast<uint32_t>(phase + 1);
+        world.firstWake = period * phase / 12;
+        world.workNs = period * 6 / 10;
+        world.moreWork = [until, more = period * (phase * 5 % 12 - 6) / 20](int64_t t) { return t < until ? 0 : more; };
+        world.slow = [=, tick = int64_t(0)](int64_t t, std::mt19937&) mutable {
+            if (t < from || t >= until)
+            {
+                return int64_t(0);
+            }
+            tick = tick == 0 ? t + period + 9'000'000 : tick + period;
+            return tick - t;
+        };
+        Lane lane(world);
+        lane.Run(until);
+        INFO("period " << period << " phase " << phase);
+        REQUIRE(lane.controller.CurrentState() == State::NoData);
+        REQUIRE(std::none_of(lane.frames.begin(), lane.frames.end(), [](const Frame& f) { return f.skipped; }));
+        lane.Run(until + 60 * kSecond);
+        CHECK(lane.controller.GiveUps() == 0);
+        CHECK(std::all_of(lane.frames.begin(), lane.frames.end(), [until](const Frame& f) {
+            return f.began < until + 3 * kSecond || f.state == State::Locked;
+        }));
+    }
+}
+
+TEST_CASE("Phase lock does not run out of budget where scenes take the grid round", "[phase-lock][stall]")
+{
+    // Every 10 s a scene with another load, 0.25, 0.58 and 0.91 of a period in turn, and a stall of 60 ms before each: the lock
+    // goes a third of a period the same way each time, a whole one every three scenes.
+    for (int64_t period : kPeriods)
+    for (int phase = 0; phase < 6; ++phase)
+    {
+        World world;
+        world.period = period;
+        world.seed = static_cast<uint32_t>(phase + 1);
+        world.firstWake = period * phase / 6;
+        world.workNs = period / 4;
+        world.moreWork = [period](int64_t t) { return t / (10 * kSecond) % 3 * period / 3; };
+        world.slow = [scene = int64_t(0)](int64_t t, std::mt19937&) mutable {
+            return std::exchange(scene, t / (10 * kSecond)) != t / (10 * kSecond) ? int64_t(60'000'000) : int64_t(0);
+        };
+        Lane lane(world);
+        lane.Run(200 * kSecond);
+        INFO("period " << period << " phase " << phase);
+        CHECK(std::llabs(lane.controller.OffsetNs()) > 3 * period);
+        CHECK(lane.controller.GiveUps() == 0);
+    }
+}
+
+TEST_CASE("Phase lock with version 1 reports rides out a reconnect in a stall", "[phase-lock][stall]")
+{
+    // The headset connects anew while the app stalls for a second, and moves the app's wake later by 8 ms in 8 s; it does not
+    // report its wake lead. The hold that follows a stall is what the new grid gave before.
+    for (int64_t period : kPeriods)
+    for (int phase = 0; phase < 16; ++phase)
+    {
+        const int64_t at = 40 * kSecond;
+        World world;
+        world.period = period;
+        world.workNs = period * 6 / 10;
+        world.seed = static_cast<uint32_t>(phase + 1);
+        world.firstWake = period * phase / 16;
+        world.wakeRampNs = 8'000'000;
+        world.rampAt = at;
+        world.tamper = [](Report& report, int64_t) { report.wakeLeadNs = 0; };
+        world.slow = OneStall(at, kSecond);
+        Lane lane(world);
+        lane.Run(at);
+        lane.controller.ForgetReports();
+        lane.Run(at + 60 * kSecond);
+        INFO("period " << period << " phase " << phase);
+        CHECK(lane.controller.GiveUps() == 0);
+        CHECK(lane.controller.CurrentState() == State::Locked);
+    }
+}
+
+TEST_CASE("Phase lock's budget is renewed by a stall, not by a peer that reconnects", "[phase-lock][stall]")
+{
+    for (int64_t period : kPeriods)
+    {
+        Controller controller;
+        int64_t t = kSecond;
+        auto frame = [&](int64_t lateNs) {
+            controller.OnFrame(t, period, lateNs);
+            controller.Push(About(t, controller.AimNs(), period));
+            t += period;
+        };
+        auto lock = [&] {
+            for (const int64_t end = t + 5 * kSecond; t < end;)
+            {
+                frame(0);
+            }
+            REQUIRE(controller.CurrentState() == State::Locked);
+            REQUIRE_FALSE(controller.InHold());
+        };
+        lock();
+        const int64_t anchor = controller.References().anchorNs;
+        REQUIRE(anchor != 0);
+        // Ten new connections, each with pictures that begin late, up to 3 periods, before its first report is used.
+        for (int i = 0; i < 10; ++i)
+        {
+            controller.ForgetReports();
+            for (int n = 0; n < 5; ++n)
+            {
+                frame(3 * period - n);
+            }
+            CHECK_FALSE(controller.InHold());
+            lock();
+            CHECK(controller.References().anchorNs == anchor);
+        }
+        frame(3 * period + 1); // a stall
+        lock();
+        CHECK(controller.References().anchorNs > anchor);
+        CHECK(controller.GiveUps() == 0);
+    }
+}
+
+TEST_CASE("Phase lock with an adaptive target repeats no more in a tour than with new grids", "[phase-lock][stall]")
+{
+    for (int64_t period : kPeriods)
+    {
+        double repeated = 0, before = 0;
+        for (uint32_t seed = 1; seed <= 10; ++seed)
+        {
+            repeated += RunTour(period, seed, true, true, true, true).repeatedOutsidePct / 10;
+            before += RunTour(period, seed, true, false, true, true).repeatedOutsidePct / 10;
+        }
+        INFO("period " << period << ": repeated after the scenes' first 2 s " << repeated << " %, before " << before << " %");
+        CHECK(repeated <= before + 0.3);
+    }
+}
+
 TEST_CASE("Phase lock's give-up stays as it is over a stall", "[phase-lock][stall]")
 {
     // Reports that do not follow the grid (a stuck stamp) make the lock give up; then stalls come. The grid stays where it
@@ -881,6 +1089,7 @@ TEST_CASE("Frame grid: figures of the tour, old against new", "[.][stall-report]
         bool keep;
         bool tellLate;
     };
+    for (bool adaptive : {false, true})
     for (int64_t period : kPeriods)
     {
         for (const Way way : {Way{"old", false, false}, Way{"skip only", true, false}, Way{"new", true, true}})
@@ -889,7 +1098,7 @@ TEST_CASE("Frame grid: figures of the tour, old against new", "[.][stall-report]
             int tours = 0, withGiveUp = 0;
             for (uint32_t seed = 1; seed <= 20; ++seed)
             {
-                const Figures f = RunTour(period, seed, true, way.keep, way.tellLate);
+                const Figures f = RunTour(period, seed, true, way.keep, way.tellLate, adaptive);
                 ++tours;
                 withGiveUp += f.giveUps > 0 ? 1 : 0;
                 sum.lockedShare += f.lockedShare;
@@ -905,10 +1114,10 @@ TEST_CASE("Frame grid: figures of the tour, old against new", "[.][stall-report]
                 sum.skips += f.skips;
             }
             const double n = tours;
-            printf("%3.0f Hz %-9s per tour of 480 s, 24 scenes: locked %5.1f %%  grid > 1 ms off %6.1f s (after the first 2 s "
+            printf("%3.0f Hz %s target, %-9s per tour of 480 s, 24 scenes: locked %5.1f %%  grid > 1 ms off %6.1f s (after the first 2 s "
                    "of a scene %6.1f s, worst %5.2f ms)  give-ups %4.2f (%d of %d tours, %5.1f s)  repeated %5.2f %% (after "
                    "2 s: %5.2f %%)  new grids %5.1f  skips %5.1f  deadlines without a frame %4.1f a scene\n",
-                   1e9 / static_cast<double>(period), way.name,
+                   1e9 / static_cast<double>(period), adaptive ? "adaptive" : "fixed", way.name,
                    100 * sum.lockedShare / n, sum.farSeconds / n,
                    sum.farOutsideSeconds / n, static_cast<double>(sum.worstOutsideNs) / 1e6, sum.giveUps / n, withGiveUp,
                    tours, sum.gaveUpSeconds / n, sum.repeatedPct / n, sum.repeatedOutsidePct / n, sum.seeds / n,

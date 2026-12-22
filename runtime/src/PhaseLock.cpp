@@ -114,6 +114,21 @@ void Controller::ResetGuard()
     alignChangedNs_ = 0;
 }
 
+void Controller::JudgeAnew()
+{
+    // The frames before this one did not follow the grid, so they say nothing about the lock (see PhaseLock.h).
+    repeatCount_ = 0;
+    std::fill(repeats_.begin(), repeats_.end(), 0);
+    std::fill(skipped_.begin(), skipped_.end(), 0);
+    worseSinceNs_ = 0;
+    raiseOnTrial_ = false;
+    raiseBlockedUntilNs_ = 0;
+    raiseRetried_ = false;
+    anchorNs_ = 0; // taken where the grid is at the next move, as the no_lock reference
+    unlockedSinceValid_ = false;
+    holdPending_ = !holdActive_; // a hold in progress goes on
+}
+
 void Controller::ForgetLeads(bool carry)
 {
     // A new connection or a retry: the leads count anew, but what they explained so far stays (carry), so that the
@@ -870,6 +885,14 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs, int64_t lateNs)
         // The hold has not seen the phase since the last frame, flat or not. (Else a stall of holdFlat in the start-up ramp
         // would end the hold in the middle of it.)
         holdFlatSinceNs_ += frameNs - history_[(historyNext_ + kHistory - 1) % kHistory].frameNs;
+    }
+    if (!offGrid)
+    {
+        onGridNs_ = frameNs;
+    }
+    else if (lateNs > settings_.stallPeriods * periodNs || frameNs - onGridNs_ > settings_.forgetNs)
+    {
+        JudgeAnew(); // a stall, or no frame in time for so long that the reports are forgotten
     }
     history_[historyNext_] = {frameNs, offsetNs_, explainedNs_, offGrid};
     historyNext_ = (historyNext_ + 1) % kHistory;
