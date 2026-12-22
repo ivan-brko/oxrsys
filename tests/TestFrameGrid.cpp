@@ -791,6 +791,34 @@ TEST_CASE("Phase lock's hold ends in time although a picture comes late now and 
     }
 }
 
+TEST_CASE("Phase lock's start-up hold goes on after a stall where it was", "[phase-lock][stall]")
+{
+    // A stall after 1.5 of the 2 s in which the phase must be flat: the hold ends half a second after it, not 2 s.
+    for (int64_t period : kPeriods)
+    {
+        Controller controller;
+        int64_t t = kSecond;
+        auto frames = [&](int64_t ns) {
+            for (const int64_t end = t + ns; t < end; t += period)
+            {
+                controller.OnFrame(t, period);
+                controller.Push(About(t, controller.AimNs(), period));
+            }
+        };
+        frames(1'500'000'000);
+        REQUIRE(controller.InHold());
+        t += 10 * period;
+        controller.OnFrame(t, period, 10 * period);
+        t += period;
+        frames(300'000'000);
+        CHECK(controller.InHold());
+        frames(700'000'000);
+        CHECK_FALSE(controller.InHold());
+        CHECK(controller.CurrentState() == State::Locked);
+        CHECK(controller.GiveUps() == 0);
+    }
+}
+
 TEST_CASE("Phase lock's misses are not judged over a stall", "[phase-lock][stall]")
 {
     // Two refreshes in three without a new picture cost more than no lock does. For 18 s the lock gives up, as it should; with
@@ -963,9 +991,14 @@ TEST_CASE("Phase lock's budget is renewed by a stall, not by a peer that reconne
         lock();
         const int64_t anchor = controller.References().anchorNs;
         REQUIRE(anchor != 0);
-        // Ten new connections, each with pictures that begin late, up to 3 periods, before its first report is used.
+        // Ten new connections, each after a few frames without a report and with pictures that begin late, up to 3 periods,
+        // before its first report is used: for a moment the lock knows no report at all.
         for (int i = 0; i < 10; ++i)
         {
+            for (int n = 0; n < 5; ++n, t += period)
+            {
+                controller.OnFrame(t, period);
+            }
             controller.ForgetReports();
             for (int n = 0; n < 5; ++n)
             {
