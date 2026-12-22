@@ -180,7 +180,7 @@ struct Options
     long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
     // Lab word "colourspace".
-    long colour_ext = 1;        // the runtime has XR_FB_color_space
+    long colour_ext = 1;        // the runtime has XR_FB_color_space; 2: it says so, but has no xrSetColorSpaceFB
     long colour_709 = 1;        // 0: it does not list REC709, and refuses it as the specification says
     long colour_result = 0;     // xrSetColorSpaceFB gives this result
     long colour_list_fails = 0; // 1: xrEnumerateColorSpacesFB fails
@@ -2001,7 +2001,7 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrSetPerformanceMetricsStateMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)SetMetrics;
     if (wanted == "xrQueryPerformanceMetricsCounterMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)QueryMetric;
     if (wanted == "xrEnumerateColorSpacesFB" && colourEnabled) *function = (PFN_xrVoidFunction)ListColourSpaces;
-    if (wanted == "xrSetColorSpaceFB" && colourEnabled) *function = (PFN_xrVoidFunction)SetColourSpace;
+    if (wanted == "xrSetColorSpaceFB" && colourEnabled && options.colour_ext == 1) *function = (PFN_xrVoidFunction)SetColourSpace;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)

@@ -85,8 +85,15 @@ class Colour(ClientTest):
                 self.assertEqual(self.asked(out), [])
                 self.assertEqual(self.said(out), [
                     "LAB colour space: runtime does not have XR_FB_color_space",
-                    f"LAB colour space {word} not set: no XR_FB_color_space; the headset's default stays"])
+                    f"LAB colour space {word} not set: XR_FB_color_space cannot be used; the headset's default stays"])
                 self.assertStreamed(out)
+
+    def test_an_extension_without_its_function(self):
+        out = self.run_with("colourspace=rec709", colour_ext=2)
+        self.assertEqual(self.said(out), [
+            "LAB colour space: runtime has XR_FB_color_space",
+            "LAB colour space rec709 not set: XR_FB_color_space cannot be used; the headset's default stays"])
+        self.assertStreamed(out)
 
     def test_a_headset_that_says_nothing_about_itself(self):
         out = self.run_with("colourspace=rec709", colour_own=-1, colour_list_fails=1)

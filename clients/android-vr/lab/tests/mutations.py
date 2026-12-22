@@ -643,6 +643,8 @@ FAULTS = [
      "        LOGE(\"LAB colour space %s refused:", "        running_ = false;\n        LOGE(\"LAB colour space %s refused:"),
     ("colour: set without the extension", "colour.Colour.test_without_the_extension", "XrApp.cpp",
      "    if (xrSetColorSpaceFB_ == nullptr)\n", "    if (false)\n"),
+    ("colour: called without its function", "colour.Colour.test_an_extension_without_its_function", "XrApp.cpp",
+     "    if (xrSetColorSpaceFB_ == nullptr)\n", "    if (false)\n"),
     ("colour: extension enabled that the headset lacks", "colour.Colour.test_without_the_extension", "XrApp.cpp",
      "labColourSpaceAsked && hasExtension(XR_FB_COLOR_SPACE_EXTENSION_NAME)", "labColourSpaceAsked"),
     ("colour: an unfilled answer taken for one", "colour.Colour.test_a_headset_that_says_nothing_about_itself", "XrApp.cpp",

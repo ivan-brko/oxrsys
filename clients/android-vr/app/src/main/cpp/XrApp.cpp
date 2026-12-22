@@ -7841,7 +7841,7 @@ void XrApp::LabApplyColourSpace()
     }
     if (xrSetColorSpaceFB_ == nullptr)
     {
-        LOGE("LAB colour space %s not set: no XR_FB_color_space; the headset's default stays",
+        LOGE("LAB colour space %s not set: XR_FB_color_space cannot be used; the headset's default stays",
              lab::ColourSpaceName(asked));
         return;
     }
