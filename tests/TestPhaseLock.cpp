@@ -49,7 +49,7 @@ struct Scenario
     uint32_t seed = 1;
     int64_t stuckReportNs = -1;      // >= 0: every report says this, whatever the grid does (a stuck stamp)
     double stuckFromSeconds = 0;     // the stamp sticks from this time on
-    int64_t usableAfterOutputNs = 0; // a picture can be picked up only this long after its output stamp (review 1, F2)
+    int64_t usableAfterOutputNs = 0; // a picture can be picked up only this long after its output stamp
     double reconnectEverySeconds = 0; // > 0: a new connection this often (ForgetReports, as on every Connected)
     int64_t macPeriod = kPeriod;     // the Mac's grid (the negotiated refresh)
     // The headset's runtime moves the app's wake-up later at start (Quest 3, 18 December 2026: VrApi Prd 29 -> 23 ms,
@@ -526,7 +526,7 @@ TEST_CASE("Phase lock lowers its target again on a quiet decoder", "[phase-lock]
 }
 
 // A picture usable only L ms after its output stamp (release to the surface, the ImageReader queue): the stamp says it
-// was early enough when it was not. Review 1, F2: with the target capped at 2.5 ms the lock sat at the worst phase from
+// was early enough when it was not. With the target capped at 2.5 ms the lock sat at the worst phase from
 // L = 2 ms on. Now the target goes up to 5 ms, and the lock gives up where even that is worse than no lock.
 TEST_CASE("Phase lock raises its target for a picture that is usable late, or gives up", "[phase-lock]")
 {
@@ -559,9 +559,9 @@ TEST_CASE("Phase lock raises its target for a picture that is usable late, or gi
     }
 }
 
-// Review of v3 at 120 Hz: the lock at the highest target compared its 5 ms with half a period + 3 % of one (4.42 ms at
+// At 120 Hz: the lock at the highest target once compared its 5 ms with half a period + 3 % of one (4.42 ms at
 // 120 Hz), so it always gave up there, though a picture usable only L ms after its stamp waits L + half a period free
-// running. The reviewer's sweep: L from 3.5 to 5 ms, at 90 and at 120 Hz. The lock must hold and save time.
+// running. Here L goes from 3.5 to 5 ms, at 90 and at 120 Hz. The lock must hold and save time.
 TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]")
 {
     for (int64_t periodNs : {kPeriod, kPeriod120})
@@ -597,11 +597,11 @@ TEST_CASE("Phase lock holds at a high target at 120 Hz as at 90", "[phase-lock]"
     }
 }
 
-// Review of pl3c: the free-running side took what a picture needs from the margins the shown pictures had, and while
+// Once the free-running side took what a picture needs from the margins the shown pictures had, and while
 // locked those sit where the lock puts them (target less the pipeline's spread), not where a picture needs them. With a
 // noisy pipeline (sd 1.5 ms, tails) and 2 ms needed after the stamp the lock kept a grid worse than free running (120
 // Hz: 7.9 ms against 6.9). Both sides are now measured from the reports. Cost: mean wait plus a period per repeated
-// refresh, after the first 90 s, averaged over 4 seeds (review of pl3d: one seed is luck, single seeds missed the
+// refresh, after the first 90 s, averaged over 4 seeds (one seed is luck, single seeds missed the
 // bounds by up to 0.7 ms). The lock, with its give-ups and retries, may cost at most 0.75 ms more than no lock where
 // no lock is better, and must save at least 1 ms where the lock does (the quieter pipeline). At 90 and 120 Hz. Over
 // seeds 1-20 in groups of 4: -0.43 to +0.57 ms saved on the noisy rows, 1.31 to 1.82 ms on the quieter one.
@@ -670,7 +670,7 @@ TEST_CASE("Phase lock gives up where a noisy pipeline makes it worse than no loc
 }
 
 // The Mac knows which frames it sent (Controller::NoteSent): a repeat for a frame the app never submitted is no miss
-// of the lock's, and must not raise the target (review of pl3d). Without NoteSent an app that skips 6-10 % of its
+// of the lock's, and must not raise the target. Without NoteSent an app that skips 6-10 % of its
 // frames raised it to 1.75-2.25 ms, the picture waiting up to a millisecond longer for nothing.
 TEST_CASE("Phase lock leaves the app's missing frames out of its misses", "[phase-lock]")
 {
@@ -731,7 +731,7 @@ TEST_CASE("Phase lock gives up when even the highest target repeats more than no
     }
 }
 
-// Review 2, R3: a retry must start clean. A "worse" timer or a raise block left from before the give-up made the retry
+// A retry must start clean. A "worse" timer or a raise block left from before the give-up made the retry
 // give up again at once. With a short retry wait (5 s, inside the 60 s raise block) every retry must still get its
 // 10 s of grace.
 TEST_CASE("Phase lock retries with a clean slate after giving up", "[phase-lock]")
@@ -872,8 +872,8 @@ TEST_CASE("Phase lock waits for enough reports before the first move", "[phase-l
 }
 
 // A stuck stamp on the headset (or a peer that ignores the grid): the reports never answer the moves. The lock must give
-// up and keep the average frame rate, whatever the value. This is the review's probe 1, which ran away by up to 534 ms
-// in 60 s before.
+// up and keep the average frame rate, whatever the value. Without the give-ups the grid ran away by up to 534 ms
+// in 60 s.
 TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-lock]")
 {
     struct Case
@@ -882,7 +882,7 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
         GiveUpReason reason;
     };
     // 6 and 3 ms: far from the target, so it never locks. 0.5 and 1.9 ms: the move history pulls the corrected error
-    // to a third of the distance, so it looks locked while it slides. At 90 and 120 Hz (review of v3, SF1), from
+    // to a third of the distance, so it looks locked while it slides. At 90 and 120 Hz, from
     // several starting phases.
     for (int64_t periodNs : {kPeriod, kPeriod120})
     for (uint32_t seed : {1u, 5u, 9u})
@@ -917,7 +917,7 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
         // In practice far less: the start-up hold (up to its 12 ms of phase), then retries after 30, 60, 120, 240 s,
         // each at most 3/4 of a period (no_lock), 3 ms in 2 s or 5 x 0.6 ms in 5 s (slide). Over 600 s at most about
         // 78 ppm (3 ms at 90 Hz: 69 before v3, the hold's 12 ms against 8.3), and it falls with every retry. Per retry
-        // a sliding stamp moves at most about 8.3 ms (review SF1: 10-12 with the slower loop before the steady rule).
+        // a sliding stamp moves at most about 8.3 ms (10-12 with the slower loop before the steady rule).
         const double ppm = std::fabs(static_cast<double>(controller.OffsetNs())) / 600e9 * 1e6;
         CHECK(ppm < 80.0);
         if (c.stuckNs == 1'900'000 || c.stuckNs == 500'000)
@@ -944,7 +944,7 @@ TEST_CASE("Phase lock gives up on reports that do not follow the grid", "[phase-
             held += state == State::GaveUp ? 1 : 0;
         }
         CHECK(static_cast<double>(held) > 0.9 * static_cast<double>(r.states.size()));
-        // A new connection does not end a give-up (review 2, R1): only the retry does.
+        // A new connection does not end a give-up: only the retry does.
         if (r.states.back() == State::GaveUp)
         {
             controller.ForgetReports();
@@ -979,7 +979,7 @@ TEST_CASE("Phase lock does not give up on a real headset with a long decoder tai
     }
 }
 
-// Review 2, R1: a new connection used to renew the budget and the retry wait, so a stuck stamp that reconnects every 2 s
+// A new connection used to renew the budget and the retry wait, so a stuck stamp that reconnects every 2 s
 // moved the grid by about 5 s in 1200 s (4150 ppm). The bound must hold across connections.
 TEST_CASE("Phase lock keeps its bound for a peer that reconnects", "[phase-lock]")
 {
@@ -1326,9 +1326,9 @@ TEST_CASE("Phase lock follows the drift for 20 minutes without a false give-up",
         INFO("drift " << ppm);
         CHECK(controller.GiveUps() == 0);
         // v3f: at most 40 (was 20). The bound is there to catch a lock that keeps flickering, as with a single
-        // threshold, and it was set from a few runs with little room: the code of ed5184d already reaches 26 over
+        // threshold, and it was set from a few runs with little room: without patience the lock reaches 26 over
         // seeds 1-8 x these 3 drifts, and with patience (the grid moves slowly for 0.5 s after a lock breaks) 32.
-        // Without the hysteresis the same scenarios flip 1680-2624 times (review of ed5184d, with and without
+        // Without the hysteresis the same scenarios flip 1680-2624 times (with and without
         // patience); the check below keeps that apart.
         CHECK(LockFlips(r, 30'000'000'000) <= 40);
         // On average exactly the headset's period over the 20 minutes: the phase changes only by the target's steps
@@ -1411,7 +1411,7 @@ TEST_CASE("Phase lock follows a wake-lead change the headset reports", "[phase-l
     CHECK(stats.leadMs < 22.0);
 }
 
-// Review of 0984fd7, F1: a fast wake step of 0.6-0.75 of a period, over 1-3 frames, with the leads reported (with their
+// A fast wake step of 0.6-0.75 of a period, over 1-3 frames, with the leads reported (with their
 // jitter). The 31-lead median passes in-between values, so the explained move summed the long way while the lock
 // followed the short way, and the adjusted offset jumped by a period: no_lock in 21-36 of 36 runs. The explained move is
 // now aligned to the grid's move by whole periods, and no_lock and slide judge the smaller of the plain and the adjusted
@@ -1540,7 +1540,7 @@ TEST_CASE("Phase lock wobbles less when locked", "[phase-lock]")
 {
     // v3f: the latency is compared on the mean over 16 seeds, no longer seed by seed (+0.15 ms each). The difference
     // has a standard deviation of 0.09 ms from seed to seed, so the per-seed check failed now and then without any
-    // change: 2 of 48 seeds at the code of ed5184d, and 3 of 24 at 049bd39 (review of 049bd39 and ed5184d). The mean
+    // change (2 of 48 seeds, and 3 of 24 another time). The mean
     // of 16 has about 0.02 ms of it, and its bound is tighter than the old one (+0.10 ms).
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
@@ -1627,7 +1627,7 @@ TEST_CASE("Phase lock's step: slower near the target when locked", "[phase-lock]
     // Acquiring, the full gain: "Phase lock waits for enough reports before the first move" (0.1 ms at 4.5 ms).
 }
 
-// Review of v3, nit: a new connection during the start-up hold. Its headset wakes at another phase, and its app's wake
+// A new connection during the start-up hold. Its headset wakes at another phase, and its app's wake
 // ramp goes on: the hold's phase rule must count from the new connection's phase, not the old one's.
 TEST_CASE("Phase lock's start-up hold tracks the new connection's phase", "[phase-lock]")
 {
@@ -1652,7 +1652,7 @@ TEST_CASE("Phase lock's start-up hold tracks the new connection's phase", "[phas
     }
 }
 
-// Review of v3, SF3: the lead changes by a whole period (the runtime aims at another refresh) while the wake stays: the
+// The lead changes by a whole period (the runtime aims at another refresh) while the wake stays: the
 // change explains nothing, and the lock stays as it is.
 TEST_CASE("Phase lock takes lead changes modulo the period", "[phase-lock]")
 {
@@ -1693,7 +1693,7 @@ TEST_CASE("Phase lock takes lead changes modulo the period", "[phase-lock]")
     }
 }
 
-// Review of v3, SF2: a peer that flips its lead gets a lead hold at most once per 15 s (longer than the slide window
+// A peer that flips its lead gets a lead hold at most once per 15 s (longer than the slide window
 // and its 2 s), and the end of a lead hold renews neither the budget's anchor nor the no_lock reference.
 TEST_CASE("Phase lock: lead holds are rare and renew nothing", "[phase-lock]")
 {
@@ -1922,7 +1922,7 @@ StreamOutcome RunStream(Controller& controller, int64_t periodNs, double seconds
 // period says the drift (as the headset's does): the reference moves with it. Beyond what the budget allows (200 ppm)
 // the period explains nothing, and a drift it does not show is allowed only up to 1/8 of a period: a phase that moves
 // at 400 ppm gives up, whatever period it reports, and so does one that moves a whole period in four steps on a
-// reference that stayed for minutes (review of 049bd39: the allowance had grown to 3.6 periods in run 5308).
+// reference that stayed for minutes (without a cap the allowance grew to 3.6 periods in a measured run).
 TEST_CASE("Phase lock follows the drift through a lock that keeps breaking", "[phase-lock]")
 {
     const auto square = [](double s) { return static_cast<int64_t>(s / 1.5) % 2 == 0 ? 0 : 1'600'000; };
@@ -1976,7 +1976,7 @@ TEST_CASE("Phase lock follows the drift through a lock that keeps breaking", "[p
     }
 }
 
-// v3f: run bb30 of 18 December, at 316 s (120 Hz): the headset's lead grew by 2.5 ms (it wakes 2.5 ms earlier), and the
+// v3f: a run of 18 December, at 316 s (120 Hz): the headset's lead grew by 2.5 ms (it wakes 2.5 ms earlier), and the
 // lock went the other way round, 5.9 ms later (pictures decoded just after the earlier wake were shown a refresh later,
 // and the reports in between said later). The explained move (-2.5 ms) is then a period off the grid's (+5.9 ms), but
 // the shift that aligns them was refused, as it explained more than half a period + leadChange (5.17 ms) since the
@@ -2063,7 +2063,7 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
     }
 }
 
-// v3f: run 5308 at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
+// v3f: a measured run at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
 // (the reports came in two groups 6 ms apart, and the median flipped between them), the full gain chased it at maxStep
 // (6.9 ms in 1 s), and the lock went round. When a lock breaks, the grid now moves at the locked loop's pace for
 // patience (0.5 s): a 3 ms jump of 0.4 s moves it less than a quarter of a period at 120 Hz (2.08 ms; 1.2-1.5 ms here,
@@ -2111,7 +2111,7 @@ TEST_CASE("Phase lock does not chase a short jump of a locked lock", "[phase-loc
     }
 }
 
-// phase_margin_extra_us (lab/margin-target): the lock aims the median decodedBeforeWake at its adapted target plus a fixed
+// phase_margin_extra_us: the lock aims the median decodedBeforeWake at its adapted target plus a fixed
 // extra, so that pictures are decoded that much earlier on the headset and a hiccup of the Mac's pipeline shorter than
 // the extra no longer costs a repeat. The adaptation itself (raise, lower, the costs) keeps working on the base target.
 namespace
@@ -2205,7 +2205,7 @@ uint64_t TraceOf(const Scenario& s, Controller& controller)
 
 } // namespace
 
-// The traces of the default settings, taken at lab/sample-phase dd81b66 (before the setting existed): with the extra at
+// The traces of the default settings, taken before the setting existed: with the extra at
 // its default of 0 the lock does exactly what it did, frame by frame.
 TEST_CASE("Phase lock margin extra: the default is today's lock, frame by frame", "[phase-lock][margin-extra]")
 {
@@ -2335,7 +2335,7 @@ TEST_CASE("Phase lock margin extra: Mac hiccups shorter than the extra cost no r
     CHECK(previousShare < 0.005);
 }
 
-// phase_sync_target_fixed (lab/margin-target): the target stays where it starts for the whole stream, so that an A/B of
+// phase_sync_target_fixed: the target stays where it starts for the whole stream, so that an A/B of
 // phase_margin_extra_us shifts the aim by the extra and nothing else. Off by default: the traces above are unchanged.
 namespace
 {

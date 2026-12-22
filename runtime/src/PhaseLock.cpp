@@ -164,7 +164,7 @@ void Controller::UpdateLead(int64_t periodNs)
         leadPreviousNs_ = leadMedianNs_;
     }
     // The wake came this much later than at the previous frame (a smaller lead): the grid has to move as much later.
-    // Taken modulo the period, frame by frame (review SF3): a lead that changes by a whole period (the runtime aims at
+    // Taken modulo the period, frame by frame: a lead that changes by a whole period (the runtime aims at
     // another refresh) leaves the wake's phase where it was, and a jump of more than half a period is followed the
     // short way by the lock, as the error is wrapped; a slow ramp adds up across frames as it is followed.
     const int64_t limitNs = static_cast<int64_t>(settings_.leadDiscountPeriods * static_cast<double>(periodNs));
@@ -178,12 +178,12 @@ void Controller::AlignExplained(int64_t frameNs, int64_t periodNs)
     // The leads say how much later the headset wakes only modulo the period, and the lock follows a change either
     // way: the short way after a fast step (its errors are wrapped), the long way along a slow ramp. The explained move
     // sums the lead's changes frame by frame, so a step that the 31-lead median passes in a few frames counts the long
-    // way while the lock went the short way (review of 0984fd7, F1: a real wake step of 0.75 P gave up, no_lock). So
+    // way while the lock went the short way (a real wake step of 0.75 P gave up, no_lock). So
     // after the explained move changed by more than leadChange, it is shifted by whole periods to match the grid's own
     // move since before the change: the adjusted offset (offset - explained) stays within half a period of where it was.
     // A shift is taken when it leaves at most half a period + leadChange explained since the reference (a step near half
     // a period may be followed either way), or (v3f) when the grid's own move since the reference matches the explained
-    // move after the shift to within alignMatch: the lock may go the other way round, farther than that (run bb30 of 18
+    // move after the shift to within alignMatch: the lock may go the other way round, farther than that (measured on 18
     // December at 120 Hz: the headset woke 2.5 ms earlier, the grid went 5.9 ms later, a shift of 5.9 ms was refused,
     // and no_lock gave up at the end of the lead hold). Either way the clamp around the anchor stays, so a peer gains at
     // most one period by the leads, and the budget holds.
@@ -296,7 +296,7 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
     if (frameNs - holdFlatSinceNs_ >= settings_.holdFlatNs || frameNs - holdStartNs_ >= settings_.holdMaxNs)
     {
         // The hold ends. After the start-up hold the guard starts from here: its budget and the no_lock reference where
-        // the grid is now. A hold for a changed wake lead keeps both (review SF2): what the lead explains is already
+        // the grid is now. A hold for a changed wake lead keeps both: what the lead explains is already
         // taken off the offsets the guard compares, so the reference stays valid, and a peer that flips its lead
         // cannot renew it.
         holdActive_ = false;
@@ -381,7 +381,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
             GiveUp(GiveUpReason::Budget, frameNs);
             return true;
         }
-        // Both as is and less what the leads explain (review of 0984fd7): a wake ramp that the leads report moves the
+        // Both as is and less what the leads explain: a wake ramp that the leads report moves the
         // offset with it, but the offset less the explained move only as far as the lock lags; while a fast step is
         // followed, the explained move runs ahead of the lock for a few frames, the plain offset does not. no_lock
         // only when both moved too far. Without leads the two are the same.
@@ -428,7 +428,7 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     // The reference of no_lock: where it was when the lock last held for fastSlideWindow. Short spells of "locked" do
     // not count (with the hysteresis of lockedNs/unlockedNs a held lock no longer flickers out of them).
     // no_lock and slide judge the smaller of two moves: of the offset less what the leads explain, and of the offset as
-    // it is (review of 0984fd7). A change of the lead shows in the explained move a few frames before the lock starts to
+    // it is. A change of the lead shows in the explained move a few frames before the lock starts to
     // follow it; meanwhile only the adjusted offset jumps, the grid does not. Where the grid itself did not move that
     // far, nothing is lost by not giving up; where it did, the adjusted move judges as before. Without leads the two are
     // the same. The budget (the bound) stays on the adjusted offset.
@@ -517,9 +517,9 @@ bool Controller::Guard(int64_t frameNs, int64_t periodNs, int64_t nextOffsetNs, 
     // drift alone added up to 3/4 of a period in a minute (120 Hz: 6.25 ms in 50-80 s). So the reference moves with the
     // drift that the headset's display period says (DriftNs), and what that leaves out (the clocks' own rates, a few
     // ppm, and the pipeline's wander) is allowed: noLockPpm of the time locked since the reference, at most noLockCap
-    // periods. A stamp far from the target never looks locked, so it gets none of that. The allowance is capped (review
-    // of 049bd39, where it was not): one reference stayed from 156 to 328 s in run 5308, the allowance grew to 3.6
-    // periods, and no_lock no longer saw the lock go round by whole periods. 1/8 keeps the limit an eighth of a period
+    // periods. A stamp far from the target never looks locked, so it gets none of that. The allowance is capped:
+    // without a cap one reference stayed from 156 to 328 s in a measured run, the allowance grew to 3.6 periods, and
+    // no_lock no longer saw the lock go round by whole periods. 1/8 keeps the limit an eighth of a period
     // short of a whole one (with 1/4 it would be the whole period, and noise would decide).
     if (locked)
     {
@@ -736,8 +736,8 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     const double period = static_cast<double>(periodNs);
 
     // Locked against free running, both as the wait from decode to pick-up plus a period for each refresh without a new
-    // picture, both measured from the reports (review of pl3c: the target and the margins of the shown pictures said
-    // where the lock puts pictures, not what they need, and a noisy pipeline kept a lock worse than none).
+    // picture, both measured from the reports (the target and the margins of the shown pictures say where the
+    // lock puts pictures, not what they need: with them a noisy pipeline kept a lock worse than none).
     // Locked: the mean of the waits the window's pictures had (decodedBeforeWake: a picture that skipped a wake waited
     // that period too) and the repeated refreshes.
     // Free running: a picture waits what it needs after its stamp (usable) and half a period on average, and refreshes
@@ -801,7 +801,7 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     stats_.lockedCostMs = lockedCost / 1e6;
     stats_.freeCostMs = freeCost / 1e6;
     // Only once raising cannot help any more: at the highest target, after a raise that did not pay, or with too few
-    // misses for a raise (review of pl3d: else a lock between 1 and 4 % repeats never judged its cost).
+    // misses for a raise (else a lock between 1 and 4 % repeats would never judge its cost).
     const bool wouldRaise =
         share > settings_.raiseRepeatShare ||
         static_cast<double>(skipped) > settings_.lagSkippedShare * static_cast<double>(repeatCount_);
@@ -917,7 +917,7 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs, int64_t lateNs)
         raiseOnTrial_ = false;
         ForgetLeads(true);
         // A hold in progress goes on (its time and bounds count from where it began), but the phase it tracks is the
-        // new connection's (review nit): the old one's would make the new phase look like a move.
+        // new connection's: the old one's would make the new phase look like a move.
         holdPhaseValid_ = false;
     }
     {
@@ -1025,8 +1025,8 @@ int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs, int64_t lateNs)
     // 61 s) until the lock went round, and no_lock gave up. An error that lasts longer than patience is chased as before,
     // and a retry or the start-up acquires at full pace. The bound: cap x patience frames must stay under the margin of
     // no_lock after a lock (3/4 less the half period a lock may need, P/4: 2.1 ms at 120 Hz); 30 us x 60 frames is
-    // 1.8 ms. In the replay of the three runs of 18-19 December this removed every give-up (review of 049bd39, grid
-    // over cap 20-50 us and patience 0.2-1 s); 40 us or more lost it.
+    // 1.8 ms. In the replay of the three runs of 18-19 December this removed every give-up (tried: cap 20-50 us,
+    // patience 0.2-1 s); 40 us or more lost it.
     const bool patient = !locked_ && unlockedAtNs_ != 0 && frameNs - unlockedAtNs_ < settings_.patienceNs &&
                          frameNs >= fastUntilNs_;
     const int64_t maxStepNs =

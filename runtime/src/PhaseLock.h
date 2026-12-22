@@ -75,8 +75,8 @@
 // and its repeats give-up, the budget's anchor and the no_lock reference start anew, and a start-up hold follows, all as
 // after a grid seeded anew. An app that is too slow for its period repeats pictures whatever the lock does, and while no
 // picture gives a phase the grid stands still and the headset's refresh drifts away from it. With judgements that went on,
-// the lock gave up when the load had gone, for 30 to 120 s (review of da293e3: repeats after 15 s of overload; no_lock
-// after 3 minutes; budget where scenes of different load took the grid round by whole periods). The same when no frame was
+// the lock would give up when the load has gone, for 30 to 120 s (repeats after 15 s of overload; no_lock after 3
+// minutes; budget where scenes of different load take the grid round by whole periods). The same when no frame was
 // in time for forgetNs. Both are the Mac's doing, as a seeded grid is: a peer can cause neither.
 //
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
@@ -171,9 +171,9 @@ struct Settings
     double lagSkippedShare = 0.5; // more of the reports skipped a wake: raise by two steps at once, without a trial
     int64_t worseAfterNs = 10'000'000'000;
     // Locked must cost less than free running by this much, or it counts as worse: the window's estimates are noisy
-    // (review of pl3d: the locked side read 0.6 ms low on average, up to 2.9 ms in a noisy pipeline), and a lock that
+    // (the locked side reads 0.6 ms low on average, up to 2.9 ms in a noisy pipeline), and a lock that
     // saves less than this is not worth its moves. Over 5 seeds of 24 pipelines: the excess over the better of locked
-    // and free 0.053 -> 0.026 ms, no lock given up that saved more (r4 sweep).
+    // and free 0.053 -> 0.026 ms, no lock given up that saved more.
     int64_t keepMarginNs = 250'000;
     // Giving up (see above).
     double noLockPeriods = 0.75;             // moved this many periods since last locked
@@ -183,7 +183,7 @@ struct Settings
     int64_t slideLimitNs = 5'000'000;
     int64_t fastSlideWindowNs = 2'000'000'000; // the same over a shorter time
     int64_t fastSlideLimitNs = 3'000'000;
-    // A steady slide while locked (v3, review SF1): the offset moved more than slowSlideStepNs in the same direction in
+    // A steady slide while locked (v3): the offset moved more than slowSlideStepNs in the same direction in
     // each of slowSlideSeconds consecutive locked seconds. 600 ppm, held for 5 s: no clock, and more than a target raise
     // (0.25 ms per 2 s at most) and the drift (200 ppm) together. Simulated real headsets (Mac pipeline tail, median
     // steps, sd up to 1.6 ms, +-150 ppm, 600 s, 90 and 120 Hz) did it for at most 4 seconds in a row. A stuck stamp near
@@ -206,7 +206,7 @@ struct Settings
     // Wake lead (see above).
     double leadDiscountPeriods = 1.0;        // the most the leads explain, around their value at the grid's first anchor
     int64_t leadChangeNs = 1'000'000;        // a change of the median lead by more than this starts a hold
-    // Between the end of a hold and a hold for the lead: longer than the slide window + its 2 s (review SF2), so that a
+    // Between the end of a hold and a hold for the lead: longer than the slide window + its 2 s, so that a
     // peer that flips its lead cannot keep the slide windows from ever filling.
     int64_t leadHoldGapNs = 15'000'000'000;
     int64_t alignSettleNs = 2'000'000'000;   // after a lead change, locked this long: the explained move is settled
