@@ -19,9 +19,9 @@
 //                            and the orientation always (10 and 30 degrees stay). Logs "LAB tracking 3DOF|6DOF:
 //                            view_state_flags <n>" whenever it changes
 //   colourspace=default|rec709|p3|rec2020
-//                            XR_FB_color_space: tells the headset which colours the pictures mean, at each session
-//                            begin, and logs what the headset lists. default sets nothing and only logs: the picture to
-//                            compare with. It changes no work per refresh. The stream is made as BT.709.
+//                            XR_FB_color_space: what the headset is told that the pictures' colours mean, instead of
+//                            rec709, which every start says without this word (XrApp::TellColourSpace). default tells
+//                            it nothing: the look before that, to compare with. Also logs what the headset lists
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
 //                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
@@ -41,7 +41,7 @@ namespace lab
 // The word colourspace=. LabPerf knows no OpenXR: XrApp turns these into its XrColorSpaceFB.
 enum class ColourSpace
 {
-    NotAsked, // no word: XR_FB_color_space is not even enabled
+    NotAsked, // no word: BT.709, as in every start
     Default,  // the headset's own choice: nothing is set
     Rec709,
     P3,

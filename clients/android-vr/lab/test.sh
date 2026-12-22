@@ -41,8 +41,8 @@ FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_perf.py"
 echo "== Lab option surface: the decoder writes into a surface swapchain (lab-perf.txt), with records"
 FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_surface.py"
 
-echo "== Lab word colourspace: what the headset is told that the colours mean (lab-perf.txt)"
-FAKE_HEADSET="$OUT/records/fake_headset" python3 "$LAB_DIR/tests/test_colour.py"
+echo "== What the headset is told that the colours mean, in the normal client and with the lab word colourspace"
+FAKE_HEADSET="$OUT/records/fake_headset" FAKE_NORMAL="$OUT/normal/fake_headset" python3 "$LAB_DIR/tests/test_colour.py"
 
 echo "== The display rate of the normal client and of both lab clients"
 FAKE_HEADSET=- FAKE_NORMAL="$OUT/normal/fake_headset" FAKE_PLAIN="$OUT/records/fake_headset" \

@@ -179,7 +179,7 @@ struct Options
     long id_ahead_us = 0;       // the Mac draws for a display time this much later than the sample's
     long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
-    // Lab word "colourspace".
+    // XR_FB_color_space.
     long colour_ext = 1;        // the runtime has XR_FB_color_space; 2: it says so, but has no xrSetColorSpaceFB
     long colour_709 = 1;        // 0: it does not list REC709, and refuses it as the specification says
     long colour_result = 0;     // xrSetColorSpaceFB gives this result

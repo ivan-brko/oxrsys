@@ -267,6 +267,9 @@ private:
     bool swapchainUpdateAvailable_ = false;
     bool displayRefreshRateAvailable_ = false;
     bool compositionLayerSettingsAvailable_ = false;
+    bool colourSpaceAvailable_ = false;
+    PFN_xrSetColorSpaceFB xrSetColorSpaceFB_ = nullptr;
+    void TellColourSpace(); // after each xrBeginSession
     bool serverFoveationEyeCentered_ = false;
     PFN_xrCreateFoveationProfileFB xrCreateFoveationProfileFB_ = nullptr;
     PFN_xrDestroyFoveationProfileFB xrDestroyFoveationProfileFB_ = nullptr;
@@ -625,12 +628,10 @@ private:
     void LabApplyPerfSettings();
     PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
     PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
-    // Lab word "colourspace": XR_FB_color_space, after each xrBeginSession. Frame thread.
-    void LabApplyColourSpace();
+    // Lab word "colourspace": what the headset says about colours, once per start.
     void LabLogColourSpaces();
     bool labColourSpacesLogged_ = false;
     PFN_xrEnumerateColorSpacesFB xrEnumerateColorSpacesFB_ = nullptr;
-    PFN_xrSetColorSpaceFB xrSetColorSpaceFB_ = nullptr;
     // P2 "fence": a GPU fence instead of glFinish before the previous picture goes back to the decoder. Returns the
     // fence's fd, or -1 after glFinish when no fence could be made. Called by AcquireFrame with this XrApp.
     static int LabReleasePrevious(void* app);

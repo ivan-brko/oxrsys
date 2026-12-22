@@ -1189,6 +1189,7 @@ bool XrApp::CreateInstance(struct android_app* app)
     swapchainUpdateAvailable_ = hasExtension(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
     displayRefreshRateAvailable_ = hasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     compositionLayerSettingsAvailable_ = hasExtension(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    colourSpaceAvailable_ = hasExtension(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     const bool metaTouchControllerPlusAvailable =
         hasExtension(XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME);
     const bool picoControllerInteractionAvailable =
@@ -1224,6 +1225,10 @@ bool XrApp::CreateInstance(struct android_app* app)
     if (compositionLayerSettingsAvailable_)
     {
         extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    }
+    if (colourSpaceAvailable_)
+    {
+        extensions.push_back(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     }
     if (metaTouchControllerPlusAvailable)
     {
@@ -1291,16 +1296,6 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
     }
-    const bool labColourSpaceAsked = lab::Perf().colourSpace != lab::ColourSpace::NotAsked;
-    const bool labColourSpace = labColourSpaceAsked && hasExtension(XR_FB_COLOR_SPACE_EXTENSION_NAME);
-    if (labColourSpaceAsked)
-    {
-        LOGI("LAB colour space: runtime %s XR_FB_color_space", labColourSpace ? "has" : "does not have");
-    }
-    if (labColourSpace)
-    {
-        extensions.push_back(XR_FB_COLOR_SPACE_EXTENSION_NAME);
-    }
 #endif
     LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
 
@@ -1354,14 +1349,11 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         xrSetPerformanceMetricsStateMETA_ = nullptr;
     }
-    if (labColourSpace &&
-        (XR_FAILED(xrGetInstanceProcAddr(instance_, "xrEnumerateColorSpacesFB",
-                                         reinterpret_cast<PFN_xrVoidFunction*>(&xrEnumerateColorSpacesFB_))) ||
-         XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetColorSpaceFB",
-                                         reinterpret_cast<PFN_xrVoidFunction*>(&xrSetColorSpaceFB_)))))
+    if (colourSpaceAvailable_ && lab::Perf().colourSpace != lab::ColourSpace::NotAsked &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrEnumerateColorSpacesFB",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrEnumerateColorSpacesFB_))))
     {
         xrEnumerateColorSpacesFB_ = nullptr;
-        xrSetColorSpaceFB_ = nullptr;
     }
 #endif
 
@@ -1462,6 +1454,13 @@ bool XrApp::CreateInstance(struct android_app* app)
              passthroughSupported_ ? 1 : 0,
              xrCreatePassthroughFB_ != nullptr ? 1 : 0,
              xrCreatePassthroughLayerFB_ != nullptr ? 1 : 0);
+    }
+
+    if (colourSpaceAvailable_ &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetColorSpaceFB",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrSetColorSpaceFB_))))
+    {
+        xrSetColorSpaceFB_ = nullptr;
     }
 
     if (displayRefreshRateAvailable_)
@@ -7650,9 +7649,9 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         {
             sessionRunning_ = true;
             LOGI("Session READY -> started");
+            TellColourSpace();
 #if OXRSYS_LAB
             LabApplyPerfSettings();
-            LabApplyColourSpace();
 #endif
 
             // Attach action set to session once (OpenXR action set attachment is immutable per session)
@@ -7718,6 +7717,47 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
     default:
         break;
     }
+}
+
+// The pictures are BT.709 for every codec (the Mac's encoder says so in the stream). A runtime that is not told takes a
+// colour space of its own choice. The space belongs to the XrSession, and OpenXR does not say that xrEndSession keeps
+// it (the headset slept): told after every xrBeginSession, before the first frame. It changes the gamut only, not the
+// transfer curve. Whatever the runtime answers, the stream goes on.
+void XrApp::TellColourSpace()
+{
+    XrColorSpaceFB space = XR_COLOR_SPACE_REC709_FB;
+    const char* name = "rec709";
+    const char* prefix = "";
+#if OXRSYS_LAB
+    prefix = lab::TheRun().IsActive() ? "LAB " : "";
+    const lab::ColourSpace asked = lab::Perf().colourSpace;
+    if (asked != lab::ColourSpace::NotAsked)
+    {
+        LabLogColourSpaces();
+        name = lab::ColourSpaceName(asked);
+        space = asked == lab::ColourSpace::P3        ? XR_COLOR_SPACE_P3_FB
+                : asked == lab::ColourSpace::Rec2020 ? XR_COLOR_SPACE_REC2020_FB
+                                                     : XR_COLOR_SPACE_REC709_FB;
+    }
+    if (asked == lab::ColourSpace::Default)
+    {
+        LOGI("LAB colour space default: nothing set, the headset takes its own");
+        return;
+    }
+#endif
+    if (xrSetColorSpaceFB_ == nullptr)
+    {
+        LOGW("%scolour space %s not set: the runtime has no %s", prefix, name,
+             colourSpaceAvailable_ ? "xrSetColorSpaceFB" : XR_FB_COLOR_SPACE_EXTENSION_NAME);
+        return;
+    }
+    const XrResult result = xrSetColorSpaceFB_(session_, space);
+    if (XR_FAILED(result))
+    {
+        LOGW("%scolour space %s refused: result %d", prefix, name, static_cast<int>(result));
+        return;
+    }
+    LOGI("%scolour space %s set: result %d", prefix, name, static_cast<int>(result));
 }
 
 #if OXRSYS_LAB
@@ -7797,10 +7837,21 @@ static std::string LabColourSpaceText(XrColorSpaceFB space)
     return std::string(name) + "(" + std::to_string(static_cast<int>(space)) + ")";
 }
 
-// What the headset says about colours, once per start. The space of XrSystemColorSpacePropertiesFB is the display's own;
-// it does not tell which one the compositor takes for the pictures of an app that sets none, and nothing else does.
+// Lab word "colourspace": what the headset says about colours, once per start. The space of
+// XrSystemColorSpacePropertiesFB is the display's own; it does not tell which one the compositor takes for the pictures
+// of an app that sets none, and nothing else does.
 void XrApp::LabLogColourSpaces()
 {
+    if (labColourSpacesLogged_)
+    {
+        return;
+    }
+    labColourSpacesLogged_ = true;
+    if (!colourSpaceAvailable_)
+    {
+        LOGI("LAB colour spaces the headset lists: none, it has no XR_FB_color_space");
+        return;
+    }
     XrSystemColorSpacePropertiesFB display = {XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB};
     display.colorSpace = XR_COLOR_SPACE_MAX_ENUM_FB; // stays when the runtime does not fill it in
     XrSystemProperties properties = {XR_TYPE_SYSTEM_PROPERTIES};
@@ -7813,7 +7864,9 @@ void XrApp::LabLogColourSpaces()
 
     uint32_t count = 0;
     std::vector<XrColorSpaceFB> spaces;
-    XrResult listResult = xrEnumerateColorSpacesFB_(session_, 0, &count, nullptr);
+    XrResult listResult = xrEnumerateColorSpacesFB_ != nullptr
+                              ? xrEnumerateColorSpacesFB_(session_, 0, &count, nullptr)
+                              : XR_ERROR_FUNCTION_UNSUPPORTED;
     if (XR_SUCCEEDED(listResult) && count > 0)
     {
         spaces.resize(count, XR_COLOR_SPACE_MAX_ENUM_FB);
@@ -7827,45 +7880,6 @@ void XrApp::LabLogColourSpaces()
     }
     LOGI("LAB colour spaces the headset lists: %s, result %d", names.empty() ? "none" : names.c_str(),
          static_cast<int>(listResult));
-}
-
-// The space belongs to the XrSession, so a new session needs it again. OpenXR does not say that xrEndSession keeps it
-// (the headset slept), so it is set after every xrBeginSession, before the first frame. It changes the gamut only, not
-// the transfer curve. Whatever the runtime answers, the stream goes on.
-void XrApp::LabApplyColourSpace()
-{
-    const lab::ColourSpace asked = lab::Perf().colourSpace;
-    if (asked == lab::ColourSpace::NotAsked)
-    {
-        return;
-    }
-    if (xrSetColorSpaceFB_ == nullptr)
-    {
-        LOGE("LAB colour space %s not set: XR_FB_color_space cannot be used; the headset's default stays",
-             lab::ColourSpaceName(asked));
-        return;
-    }
-    if (!labColourSpacesLogged_)
-    {
-        labColourSpacesLogged_ = true;
-        LabLogColourSpaces();
-    }
-    if (asked == lab::ColourSpace::Default)
-    {
-        LOGI("LAB colour space default: nothing set, the headset's default stays");
-        return;
-    }
-    const XrColorSpaceFB space = asked == lab::ColourSpace::Rec709 ? XR_COLOR_SPACE_REC709_FB
-                                 : asked == lab::ColourSpace::P3   ? XR_COLOR_SPACE_P3_FB
-                                                                   : XR_COLOR_SPACE_REC2020_FB;
-    const XrResult result = xrSetColorSpaceFB_(session_, space);
-    if (XR_FAILED(result))
-    {
-        LOGE("LAB colour space %s refused: result %d; the headset's default stays", lab::ColourSpaceName(asked),
-             static_cast<int>(result));
-        return;
-    }
-    LOGI("LAB colour space %s set: result %d", lab::ColourSpaceName(asked), static_cast<int>(result));
 }
 
 int XrApp::LabReleasePrevious(void* context)
