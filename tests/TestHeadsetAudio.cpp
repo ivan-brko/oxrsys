@@ -131,6 +131,44 @@ struct Fixture
     Server server{*queue};
 };
 
+// A tone of 440 Hz that goes on from block to block, so that every block that is left out makes a jump.
+struct Tone
+{
+    std::vector<float> Next(uint32_t frames)
+    {
+        std::vector<float> block(2 * frames);
+        for (uint32_t frame = 0; frame < frames; ++frame, ++played)
+        {
+            block[2 * frame] = static_cast<float>(0.5 * std::sin(2.0 * std::numbers::pi * 440.0 * played / 48000.0));
+            block[2 * frame + 1] = -block[2 * frame];
+        }
+        return block;
+    }
+
+    double played = 0.0;
+};
+
+void CheckNoClick(const std::vector<Headset::Record>& records)
+{
+    float largestStep = 0.0f;
+    float previous = 0.0f;
+    size_t changed = 0;
+    for (const Headset::Record& record : records)
+    {
+        for (size_t frame = 0; frame < record.samples.size() / 2; ++frame)
+        {
+            const float left = record.samples[2 * frame];
+            changed += record.samples[2 * frame + 1] == -left ? 0 : 1;
+            largestStep = std::max(largestStep, std::abs(left - previous));
+            previous = left;
+        }
+    }
+    CHECK(changed == 0);
+    // The steepest step of the tone (0.029) and that of going over from one end of it to the other in 120 frames.
+    CHECK(largestStep < 0.029f + 1.0f / 120.0f);
+    CHECK(largestStep > 0.028f);
+}
+
 } // namespace
 
 // ─── Queue ───────────────────────────────────────────────────────────────────
@@ -407,43 +445,89 @@ TEST_CASE("Sound that the Mac leaves out makes no click", "[audio]")
     Headset headset(fixture.address);
     REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
     // Each third block has become too old and is left out: 256 frames are 2.3 periods of the tone.
-    constexpr double kHz = 440.0;
-    std::vector<float> block(2 * 256);
+    Tone tone;
     size_t sent = 0;
     for (int number = 0; number < 300; ++number)
     {
-        for (size_t frame = 0; frame < 256; ++frame)
-        {
-            const double phase = 2.0 * std::numbers::pi * kHz * static_cast<double>(number * 256 + frame) / 48000.0;
-            block[2 * frame] = static_cast<float>(0.5 * std::sin(phase));
-            block[2 * frame + 1] = -block[2 * frame];
-        }
         const bool old = number % 3 == 2;
         const uint64_t droppedBefore = fixture.server.GetTotals().droppedBlocks;
-        fixture.queue->Submit(block.data(), 256, 2, 48000, NowNs() - (old ? 1'000'000'000 : 0));
+        fixture.queue->Submit(tone.Next(256).data(), 256, 2, 48000, NowNs() - (old ? 1'000'000'000 : 0));
         sent += old ? 0 : 1;
         REQUIRE(Eventually([&] {
             REQUIRE(headset.Receive());
             return old ? fixture.server.GetTotals().droppedBlocks > droppedBefore : headset.records.size() == sent;
         }));
     }
-    float largestStep = 0.0f;
-    float previous = 0.0f;
-    size_t changed = 0;
-    for (const Headset::Record& record : headset.records)
+    CheckNoClick(headset.records);
+}
+
+TEST_CASE("Sound that finds the queue full makes no click", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    Tone tone;
+    for (int round = 0; round < 20; ++round)
     {
-        for (size_t frame = 0; frame < record.samples.size() / 2; ++frame)
-        {
-            const float left = record.samples[2 * frame];
-            changed += record.samples[2 * frame + 1] == -left ? 0 : 1;
-            largestStep = std::max(largestStep, std::abs(left - previous));
-            previous = left;
-        }
+        // Faster than the server takes it: more than the queue holds, less than the link does.
+        const uint64_t droppedBefore = fixture.queue->DroppedFrames();
+        REQUIRE(Eventually([&] {
+            std::vector<std::vector<float>> burst;
+            for (size_t number = 0; number < 3 * CaptureQueue::kBlocks; ++number)
+            {
+                burst.push_back(tone.Next(128));
+            }
+            for (const std::vector<float>& block : burst)
+            {
+                fixture.queue->Submit(block.data(), 128, 2, 48000, NowNs());
+            }
+            REQUIRE(headset.Receive());
+            return fixture.queue->DroppedFrames() > droppedBefore;
+        }));
+        // The sound after the gap.
+        const uint64_t sentBefore = fixture.server.GetTotals().sentFrames;
+        REQUIRE(Eventually([&] {
+            fixture.queue->Submit(tone.Next(128).data(), 128, 2, 48000, NowNs());
+            REQUIRE(headset.Receive());
+            return fixture.server.GetTotals().sentFrames > sentBefore + CaptureQueue::kBlocks * 128;
+        }));
     }
-    CHECK(changed == 0);
-    // The steepest step of the tone (0.029) and that of going over from one end of it to the other in 120 frames.
-    CHECK(largestStep < 0.029f + 1.0f / 120.0f);
-    CHECK(largestStep > 0.028f);
+    REQUIRE(Eventually([&] {
+        REQUIRE(headset.Receive());
+        return headset.records.size() * 128 == fixture.server.GetTotals().sentFrames;
+    }));
+    CHECK(fixture.server.GetTotals().droppedBlocks == 0); // only the queue left sound out
+    CheckNoClick(headset.records);
+}
+
+TEST_CASE("Sound that a standing link does not take makes no click", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address, 4096);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    Tone tone;
+    for (int round = 0; round < 20; ++round)
+    {
+        // The headset reads nothing until some blocks have been left out. (Of so small a record macOS takes all or
+        // nothing, so the connection stays.)
+        const uint64_t droppedBefore = fixture.server.GetTotals().droppedBlocks;
+        REQUIRE(Eventually([&] {
+            fixture.queue->Submit(tone.Next(128).data(), 128, 2, 48000, NowNs());
+            return fixture.server.GetTotals().droppedBlocks > droppedBefore + 2;
+        }));
+        const uint64_t sentBefore = fixture.server.GetTotals().sentFrames;
+        REQUIRE(Eventually([&] {
+            REQUIRE(headset.Receive());
+            fixture.queue->Submit(tone.Next(128).data(), 128, 2, 48000, NowNs());
+            return fixture.server.GetTotals().sentFrames > sentBefore + 10 * 128;
+        }));
+    }
+    REQUIRE(Eventually([&] {
+        REQUIRE(headset.Receive());
+        return headset.records.size() * 128 == fixture.server.GetTotals().sentFrames;
+    }));
+    CHECK(fixture.queue->DroppedFrames() == 0); // only the link left sound out
+    CheckNoClick(headset.records);
 }
 
 TEST_CASE("Stopping ends at once, also with a headset that reads nothing", "[audio]")
