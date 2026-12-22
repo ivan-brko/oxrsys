@@ -213,6 +213,11 @@ const SizeCase kSizes[] = {
     {"exactly 4 to 3", MTLPixelFormatRGBA8Unorm, false, 160, 120, 120, 90},
     {"scale 0.5", MTLPixelFormatBGRA8Unorm, false, 160, 120, 80, 60},
     {"enlarged", MTLPixelFormatRGBA8Unorm_sRGB, true, 60, 44, 96, 64},
+    // An eye's whole width and height in strips, and beyond 512 pixels both ways: a tile far from the picture's origin
+    // has to find its pixels as well as the first one.
+    {"an eye's whole width", MTLPixelFormatRGBA8Unorm_sRGB, true, 1512, 48, 1520, 48},
+    {"an eye's whole height", MTLPixelFormatRGBA8Unorm, false, 48, 1680, 48, 1680},
+    {"beyond 512 pixels both ways", MTLPixelFormatBGRA8Unorm_sRGB, true, 600, 560, 640, 600},
 };
 constexpr float kAmounts[] = {0.5f, 1.5f, 2.0f};
 } // namespace
@@ -456,6 +461,76 @@ TEST_CASE("Sharpening never reaches across the border between the eyes, and writ
             {
                 Release(texture);
             }
+        }
+    }
+}
+
+TEST_CASE("Beside the other eye an eye gets the picture it gets alone, colour included", "[sharpening][metal]")
+{
+    @autoreleasepool
+    {
+        SharpenGpu gpu;
+        REQUIRE(gpu.Ready());
+        const uint32_t eyeWidth = 58, height = 40;
+        for (const uint32_t sourceWidth : {58u, 57u})
+        {
+            INFO("source width " << sourceWidth);
+            // The same bytes read as RGBA and as BGRA: the eyes differ in colour nearly everywhere.
+            id<MTLTexture> eyes[2] = {StrokesSource(gpu, MTLPixelFormatRGBA8Unorm_sRGB, sourceWidth, height, 9),
+                                      StrokesSource(gpu, MTLPixelFormatBGRA8Unorm_sRGB, sourceWidth, height, 9)};
+            // [0]: both eyes side by side; [1] and [2]: each eye in a picture of its own.
+            id<MTLTexture> luma[3], chroma[3], bgra[3];
+            for (int i = 0; i < 3; ++i)
+            {
+                const uint32_t width = i == 0 ? 2 * eyeWidth : eyeWidth;
+                luma[i] = gpu.Texture(MTLPixelFormatR8Unorm, width, height);
+                chroma[i] = gpu.Texture(MTLPixelFormatRG8Unorm, width / 2, height / 2);
+                bgra[i] = gpu.Texture(MTLPixelFormatBGRA8Unorm, width, height);
+            }
+            for (int eye = 0; eye < 2; ++eye)
+            {
+                gpu.Run(gpu.sharpenNv12, eyes[eye], luma[0], chroma[0], eye * eyeWidth, eyeWidth, height, true, 1.0f);
+                gpu.Run(gpu.sharpenNv12, eyes[eye], luma[1 + eye], chroma[1 + eye], 0, eyeWidth, height, true, 1.0f);
+                gpu.Run(gpu.sharpen, eyes[eye], bgra[0], nil, eye * eyeWidth, eyeWidth, height, true, 1.0f);
+                gpu.Run(gpu.sharpen, eyes[eye], bgra[1 + eye], nil, 0, eyeWidth, height, true, 1.0f);
+            }
+            // Pixels of the shared picture that differ from the eye's own, and pixels in which the eyes differ.
+            auto compare = [&](id<MTLTexture> const* textures, uint32_t bytesPerPixel, size_t& wrong, size_t& eyesDiffer) {
+                const std::vector<uint8_t> shared = Read<uint8_t>(textures[0], bytesPerPixel);
+                const std::vector<uint8_t> alone[2] = {Read<uint8_t>(textures[1], bytesPerPixel),
+                                                       Read<uint8_t>(textures[2], bytesPerPixel)};
+                const size_t width = textures[1].width, rows = textures[1].height;
+                wrong = eyesDiffer = 0;
+                for (size_t i = 0; i < width * rows; ++i)
+                {
+                    const size_t x = i % width, row = i / width;
+                    for (size_t eye = 0; eye < 2; ++eye)
+                    {
+                        wrong += !std::equal(&alone[eye][i * bytesPerPixel], &alone[eye][i * bytesPerPixel] + bytesPerPixel,
+                                             &shared[(row * 2 * width + eye * width + x) * bytesPerPixel]);
+                    }
+                    eyesDiffer += !std::equal(&alone[0][i * bytesPerPixel], &alone[0][i * bytesPerPixel] + bytesPerPixel,
+                                              &alone[1][i * bytesPerPixel]);
+                }
+                return width * rows;
+            };
+            size_t wrong = 0, eyesDiffer = 0;
+            compare(luma, 1, wrong, eyesDiffer);
+            CHECK(wrong == 0);
+            const size_t blocks = compare(chroma, 2, wrong, eyesDiffer);
+            CHECK(wrong == 0);
+            CHECK(eyesDiffer > blocks / 2); // one eye's colour in the other's place would show
+            const size_t pixels = compare(bgra, 4, wrong, eyesDiffer);
+            CHECK(wrong == 0);
+            CHECK(eyesDiffer > pixels / 2);
+            for (int i = 0; i < 3; ++i)
+            {
+                Release(luma[i]);
+                Release(chroma[i]);
+                Release(bgra[i]);
+            }
+            Release(eyes[0]);
+            Release(eyes[1]);
         }
     }
 }
