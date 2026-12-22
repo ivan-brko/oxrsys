@@ -224,6 +224,30 @@ TEST_CASE("A full queue drops the newest sound and never waits", "[audio]")
     CHECK(queue->Front() == nullptr);
 }
 
+TEST_CASE("The first block after sound that found no room says so", "[audio]")
+{
+    auto queue = std::make_unique<CaptureQueue>();
+    queue->SetState(kEnabled | kHeadsetListens);
+    const std::vector<float> block(2 * 256, 0.25f);
+    for (size_t number = 0; number < CaptureQueue::kBlocks + 1; ++number)
+    {
+        queue->Submit(block.data(), 256, 2, 48000, 1);
+    }
+    REQUIRE(queue->DroppedFrames() == 256);
+    while (const CaptureQueue::Block* waiting = queue->Front())
+    {
+        CHECK_FALSE(waiting->afterGap);
+        queue->Pop();
+    }
+    for (const bool afterGap : {true, false})
+    {
+        queue->Submit(block.data(), 256, 2, 48000, 1);
+        REQUIRE(queue->Front() != nullptr);
+        CHECK(queue->Front()->afterGap == afterGap);
+        queue->Pop();
+    }
+}
+
 // ─── Server ──────────────────────────────────────────────────────────────────
 
 TEST_CASE("The headset gets the application's blocks with their times", "[audio]")
@@ -258,7 +282,10 @@ TEST_CASE("The headset gets the application's blocks with their times", "[audio]
         CHECK(record.timeNs > last);
         last = record.timeNs;
         REQUIRE(record.samples.size() == 2 * 512);
-        CHECK(record.samples[0] == submitted[record.timeNs]);
+        if (fixture.queue->DroppedFrames() == 0 && fixture.server.GetTotals().droppedBlocks == 0)
+        {
+            CHECK(record.samples[0] == submitted[record.timeNs]); // else the block after a gap begins with a fade
+        }
         CHECK(record.samples[1023] == -submitted[record.timeNs]);
     }
     CHECK(fixture.server.GetTotals().sentFrames >= 50 * 512);
@@ -372,6 +399,51 @@ TEST_CASE("A headset that reads nothing costs sound, not time", "[audio]")
         REQUIRE(fresh.Receive());
         return !fresh.records.empty();
     }));
+}
+
+TEST_CASE("Sound that the Mac leaves out makes no click", "[audio]")
+{
+    Fixture fixture;
+    Headset headset(fixture.address);
+    REQUIRE(Eventually([&] { return fixture.server.HeadsetListens(); }));
+    // Each third block has become too old and is left out: 256 frames are 2.3 periods of the tone.
+    constexpr double kHz = 440.0;
+    std::vector<float> block(2 * 256);
+    size_t sent = 0;
+    for (int number = 0; number < 300; ++number)
+    {
+        for (size_t frame = 0; frame < 256; ++frame)
+        {
+            const double phase = 2.0 * std::numbers::pi * kHz * static_cast<double>(number * 256 + frame) / 48000.0;
+            block[2 * frame] = static_cast<float>(0.5 * std::sin(phase));
+            block[2 * frame + 1] = -block[2 * frame];
+        }
+        const bool old = number % 3 == 2;
+        const uint64_t droppedBefore = fixture.server.GetTotals().droppedBlocks;
+        fixture.queue->Submit(block.data(), 256, 2, 48000, NowNs() - (old ? 1'000'000'000 : 0));
+        sent += old ? 0 : 1;
+        REQUIRE(Eventually([&] {
+            REQUIRE(headset.Receive());
+            return old ? fixture.server.GetTotals().droppedBlocks > droppedBefore : headset.records.size() == sent;
+        }));
+    }
+    float largestStep = 0.0f;
+    float previous = 0.0f;
+    size_t changed = 0;
+    for (const Headset::Record& record : headset.records)
+    {
+        for (size_t frame = 0; frame < record.samples.size() / 2; ++frame)
+        {
+            const float left = record.samples[2 * frame];
+            changed += record.samples[2 * frame + 1] == -left ? 0 : 1;
+            largestStep = std::max(largestStep, std::abs(left - previous));
+            previous = left;
+        }
+    }
+    CHECK(changed == 0);
+    // The steepest step of the tone (0.029) and that of going over from one end of it to the other in 120 frames.
+    CHECK(largestStep < 0.029f + 1.0f / 120.0f);
+    CHECK(largestStep > 0.028f);
 }
 
 TEST_CASE("Stopping ends at once, also with a headset that reads nothing", "[audio]")

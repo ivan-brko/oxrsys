@@ -13,6 +13,7 @@
 
 #include <dispatch/dispatch.h>
 
+#include <AudioFraming.h>
 #include <AudioResampler.h>
 
 #include "RuntimeSockets.h"
@@ -47,6 +48,7 @@ public:
         int64_t captureNs = 0; // steady clock, when the application handed over the first frame
         uint32_t frames = 0;
         uint32_t sampleRateHz = 0;
+        bool afterGap = false; // the application gave sound before it that found no room
         std::array<float, 2 * kBlockFrames> samples;
     };
 
@@ -80,6 +82,7 @@ private:
     std::atomic<uint64_t> read_{0};
     std::atomic<uint32_t> state_{0};
     std::atomic<bool> submitting_{false};
+    std::atomic<bool> gap_{false}; // the next block comes after a gap
     std::atomic<uint64_t> droppedFrames_{0};
     std::atomic<uint64_t> refusedBlocks_{0};
     dispatch_semaphore_t arrived_;
@@ -117,6 +120,8 @@ private:
     bool ClientIsThere(runtime_socket::SocketHandle client) const;
     bool SendBlock(runtime_socket::SocketHandle client, const CaptureQueue::Block& block);
     bool SendRecord(runtime_socket::SocketHandle client, size_t size, uint32_t frames);
+    void NoteGap();
+    void JoinAfterGap(float* samples, uint32_t frames);
 
     CaptureQueue& queue_;
     runtime_socket::SocketHandle listenSocket_ = runtime_socket::InvalidSocket;
@@ -131,6 +136,9 @@ private:
     std::unique_ptr<oxr::audio::StereoResampler> resampler_;
     uint32_t resamplerRateHz_ = 0;
     int64_t blockedSinceNs_ = 0;
+    std::array<float, oxr::audio::kChannels> lastSent_ = {}; // the last frame that the headset got
+    std::array<float, oxr::audio::kChannels> joinFrom_ = {};
+    uint32_t joinLeft_ = 0; // frames that still go over from joinFrom_ into the sound after a gap
 };
 
 } // namespace oxrsys::headset_audio

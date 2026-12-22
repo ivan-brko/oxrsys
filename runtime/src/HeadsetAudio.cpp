@@ -9,7 +9,6 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 
-#include <AudioFraming.h>
 #include <spdlog/spdlog.h>
 
 namespace oxrsys::headset_audio
@@ -28,6 +27,7 @@ constexpr int64_t kBlockedClientNs = 1'000'000'000; // then the connection ends,
 // The headset opens its output at the first sound, and ends the connection within 0.8 s if it does not run. So after
 // this much sound the headset plays, and only then the Mac falls silent.
 constexpr uint64_t kFramesBeforeMute = oxr::audio::kSampleRateHz;
+constexpr uint32_t kJoinFrames = 120; // 2.5 ms, as the headset's fades
 
 int64_t SteadyClockNowNs()
 {
@@ -63,6 +63,7 @@ uint32_t CaptureQueue::Submit(const float* samples, uint32_t frames, uint32_t ch
     if (submitting_.exchange(true, std::memory_order_acquire))
     {
         droppedFrames_.fetch_add(frames, std::memory_order_relaxed); // a second thread at the same time
+        gap_.store(true, std::memory_order_relaxed);
         return state;
     }
 
@@ -72,11 +73,13 @@ uint32_t CaptureQueue::Submit(const float* samples, uint32_t frames, uint32_t ch
         if (written - read_.load(std::memory_order_acquire) == kBlocks)
         {
             droppedFrames_.fetch_add(frames - done, std::memory_order_relaxed);
+            gap_.store(true, std::memory_order_relaxed);
             break;
         }
         Block& block = blocks_[written % kBlocks];
         block.frames = std::min(frames - done, kBlockFrames);
         block.sampleRateHz = sampleRateHz;
+        block.afterGap = gap_.exchange(false, std::memory_order_relaxed);
         block.captureNs = captureNs + static_cast<int64_t>(done) * 1'000'000'000 / sampleRateHz;
         if (channels == 2)
         {
@@ -190,6 +193,8 @@ void Server::Loop(bool muteMac)
         queue_.Clear();
         resamplerRateHz_ = 0;
         blockedSinceNs_ = 0;
+        lastSent_ = {};
+        joinLeft_ = 0;
         queue_.SetState(kEnabled | kHeadsetListens);
         Serve(client, muteMac);
         queue_.SetState(kEnabled);
@@ -220,6 +225,7 @@ void Server::Serve(runtime_socket::SocketHandle client, bool muteMac)
             if (SteadyClockNowNs() - block->captureNs > kStaleBlockNs)
             {
                 droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+                NoteGap();
             }
             else
             {
@@ -265,10 +271,15 @@ bool Server::SendBlock(runtime_socket::SocketHandle client, const CaptureQueue::
         frames = static_cast<uint32_t>(resampler_->OutputFramesUsingUp(block.frames, step));
         resampler_->Process(block.samples.data(), block.frames, samples, frames, step);
     }
+    if (block.afterGap)
+    {
+        NoteGap();
+    }
     if (frames == 0)
     {
         return true;
     }
+    JoinAfterGap(samples, frames);
     const auto header = oxr::audio::MakeRecordHeader(frames, block.captureNs);
     std::memcpy(record_.data(), header.data(), header.size());
     return SendRecord(client, header.size() + frames * oxr::audio::kBytesPerFrame, frames);
@@ -294,6 +305,7 @@ bool Server::SendRecord(runtime_socket::SocketHandle client, size_t size, uint32
         {
             // The link stands still. This block is dropped whole, so that the records stay readable.
             droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+            NoteGap();
             const int64_t nowNs = SteadyClockNowNs();
             blockedSinceNs_ = blockedSinceNs_ == 0 ? nowNs : blockedSinceNs_;
             return nowNs - blockedSinceNs_ < kBlockedClientNs;
@@ -305,8 +317,30 @@ bool Server::SendRecord(runtime_socket::SocketHandle client, size_t size, uint32
         }
     }
     blockedSinceNs_ = 0;
+    std::memcpy(lastSent_.data(), record_.data() + size - oxr::audio::kBytesPerFrame, oxr::audio::kBytesPerFrame);
     sentFrames_.fetch_add(frames, std::memory_order_relaxed);
     return true;
+}
+
+void Server::NoteGap()
+{
+    joinFrom_ = lastSent_;
+    joinLeft_ = kJoinFrames;
+}
+
+// Sound is missing before it. The headset does not know that, so it would click: go over from the last frame that it
+// got into the new sound.
+void Server::JoinAfterGap(float* samples, uint32_t frames)
+{
+    for (uint32_t frame = 0; frame < frames && joinLeft_ > 0; ++frame, --joinLeft_)
+    {
+        const float old = static_cast<float>(joinLeft_) / kJoinFrames;
+        for (size_t channel = 0; channel < oxr::audio::kChannels; ++channel)
+        {
+            float& sample = samples[frame * oxr::audio::kChannels + channel];
+            sample += (joinFrom_[channel] - sample) * old;
+        }
+    }
 }
 
 } // namespace oxrsys::headset_audio

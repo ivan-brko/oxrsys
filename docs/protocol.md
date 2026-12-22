@@ -320,6 +320,8 @@ When the link does not keep up the runtime drops sound: whole blocks when nothin
 older than 100 ms, and the connection when nothing has gone through for a second. Audio has its own
 socket and threads on both sides, so no thread of the video, tracking or control waits for it. It does
 share the USB link with them (about 3 Mbit/s of it). What that costs the video is not measured yet.
+After a gap the runtime goes over from the last frame it sent into the new sound within 2.5 ms, so a
+receiver needs no mark for it.
 
 The client holds back about 10 ms at the emptiest point of its buffer. After a block came late it raises
 that, to at most 30 ms, and lowers it again by 1 ms for every five minutes in which nothing needed it.
