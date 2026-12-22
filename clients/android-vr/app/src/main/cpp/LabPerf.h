@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// Lab options that cut the client's own work per refresh, so that the runtime can wake the app later. Off unless the
-// file lab-perf.txt in the app's external files folder asks for them; it is read once at process start, only when an
-// order was accepted, and kept, so that a series of bench runs uses the same options. Without the file, or without an
-// order, a lab build behaves as before.
+// Lab options that cut the client's own work per refresh, so that the runtime can wake the app later.
+//
+// With an accepted order (a bench run) only the words in the file lab-perf.txt in the app's external files folder
+// count: an option without its word is off, and without the file all are off. The file is read once at process start and
+// kept, so that a series of bench runs uses the same options.
+//
+// Without an accepted order (everyday use, also after a refused one) the file is not read. Then samplephase is on, as
+// in the runs that the figures of these builds come from, and every other option is off.
 //
 // One line of words, separated by spaces or commas:
 //   cpu=save|low|high|boost  XR_EXT_performance_settings: level of the CPU (power savings, sustained low/high, boost)
@@ -67,8 +71,9 @@ enum class PerfFileResult
 // Reads the file, and does not delete it.
 PerfFileResult ReadPerfOptions(const char* file, PerfOptions* options, std::string* reason);
 
-// The options of this process. TakePerfOptions once at process start, before XrApp starts; Perf() from then on.
-void TakePerfOptions(const char* filesFolder);
+// The options of this process. One of these two once at process start, before XrApp starts; Perf() from then on.
+void TakePerfOptions(const char* filesFolder); // with an accepted order
+void UseEverydayOptions();                     // without one
 const PerfOptions& Perf();
 const char* PerfLevelName(int level);
 

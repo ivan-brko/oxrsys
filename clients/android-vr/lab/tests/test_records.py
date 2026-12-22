@@ -511,7 +511,8 @@ class Records(ClientTest):
 
     def test_normal_start_without_order(self):
         out = self.client(None, refreshes=1500, drop_at=300, pause_at=1000)
-        self.assertNotIn("LAB", out.log)
+        # One line at the start, and nothing else of the lab.
+        self.assertEqual(re.findall("LAB.*", out.log), ["LAB everyday: samplephase on (no accepted order)"])
         self.assertFalse((out.files / "lab").exists())
         self.assertIn("Reconnecting to server", out.log)
         self.assertIn("android_main returned", out.log)

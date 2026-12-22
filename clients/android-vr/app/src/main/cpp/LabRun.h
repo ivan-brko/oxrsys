@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // One lab run: from the order file to the closed record files. Without an accepted order nothing here has any effect and
-// the app behaves like a normal OXRSys app. Design: VRL-4, sections 2 and 5.3; order.md of the lab contracts.
+// the app behaves like a normal OXRSys app, with one tracking sample timed (UseEverydayOptions, LabPerf.h). Design: VRL-4,
+// sections 2 and 5.3; order.md of the lab contracts.
 
 #pragma once
 

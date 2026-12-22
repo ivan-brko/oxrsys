@@ -103,10 +103,14 @@ void android_main(struct android_app* app)
     AppState appState;
 #if OXRSYS_LAB
     lab::TheRun().TakeOrder(app->activity->externalDataPath);
-    if (lab::TheRun().IsActive()) // without an accepted order a lab build is the normal app
+    if (lab::TheRun().IsActive())
     {
         lab::TakePerfOptions(app->activity->externalDataPath);
         lab::TheRun().SetAllow3dof(lab::Perf().allow3dof);
+    }
+    else // a lab build is the normal app then, but its tracking samples are timed as in the bench runs
+    {
+        lab::UseEverydayOptions();
     }
 #endif
 

@@ -203,6 +203,13 @@ void TakePerfOptions(const char* filesFolder)
     }
 }
 
+void UseEverydayOptions()
+{
+    Options() = {};
+    Options().samplePhase = true;
+    LOGI("LAB everyday: %s on (no accepted order)", Options().Describe().c_str());
+}
+
 const PerfOptions& Perf() { return Options(); }
 
 bool PerfStats::Due(int64_t nowNs, int64_t periodNs)

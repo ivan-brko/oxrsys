@@ -342,6 +342,13 @@ FAULTS = [
      "                injector.Replace(&packet);\n", ""),
     ("extra samples on the path one refresh late", "tracking.Tracking.test_path_drives_every_sample", "XrApp.cpp",
      "target - refresh.pathStartNs;", "target - refresh.pathStartNs - refresh.periodNs;"),
+    ("everyday: the samples are not timed without an order", "tracking.Tracking.test_without_an_order_one_sample_is_timed",
+     "LabPerf.cpp", "    Options().samplePhase = true;\n", ""),
+    ("everyday: the samples are timed in a bench run without the word too",
+     "tracking.Tracking.test_sample_phase_reports_to_a_client_without_the_word_change_nothing", "LabPerf.h",
+     "bool samplePhase = false;", "bool samplePhase = true;"),
+    ("everyday: the file counts without an order", "perf.Perf.test_without_an_order_the_file_is_not_read", "main.cpp",
+     "        lab::UseEverydayOptions();", "        lab::TakePerfOptions(app->activity->externalDataPath);"),
     # A decoder that stops working (DecoderHealth.h)
     ("no wait for the first input buffer", "records.Records.test_first_input_is_waited_for", "VideoDecoder.cpp",
      "constexpr int64_t kFirstInputWaitUs = 10000;", "constexpr int64_t kFirstInputWaitUs = 0;"),

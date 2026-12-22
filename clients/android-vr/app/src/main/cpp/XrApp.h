@@ -617,8 +617,8 @@ private:
 #if OXRSYS_LAB_MOTION
     lab::Injector labInjector_;
 #endif
-    // Lab word "samplephase" (SamplePhase.h): the Mac's reports place one tracking sample of each refresh just before its
-    // pose read. Reports come on a control thread, the plan is made on the tracking thread.
+    // Lab word "samplephase", and without an order (SamplePhase.h): the Mac's reports place one tracking sample of each
+    // refresh just before its pose read. Reports come on a control thread, the plan is made on the tracking thread.
     std::mutex samplePhaseMutex_;
     oxr::sample_phase::Scheduler samplePhase_;         // guarded by samplePhaseMutex_
     std::atomic<int64_t> samplePhasePeriodNs_{0};     // the display period, from the tracking thread

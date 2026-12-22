@@ -3,7 +3,8 @@
 goes out at once from the tracking thread, and two more follow, a third and two thirds of a refresh later. Each is
 predicted as far ahead as the frame loop's, so its id (timestampNs) is its sample time plus the same lead, and the ids
 keep growing. The records hold every sample, and the path drives the poses of all of them. With the lab word
-"samplephase" the Mac's SamplePhase reports move one extra sample to where the Mac wants it, and a backup 1 ms before it.
+"samplephase", and without an order, the Mac's SamplePhase reports move one extra sample to where the Mac wants it, and
+a backup 1 ms before it.
 FAKE_HEADSET: such a build with the path (OXRSYS_LAB_MOTION); FAKE_RECORDS: one with records only. The fake runs in real
 time here, one refresh per period, because the thread's samples are timed by the clock."""
 import os
@@ -36,10 +37,10 @@ class Tracking(client.ClientTest):
     check_refresh = test_motion.Motion.check_refresh
     check_packet = test_motion.Motion.check_packet
 
-    def run_records(self, **options):
+    def run_records(self, order=True, **options):
         client.PROGRAM = os.environ["FAKE_RECORDS"]
         try:
-            return self.client(client.order_text(), real_time=1, **options)
+            return self.client(client.order_text() if order is True else order, real_time=1, **options)
         finally:
             client.PROGRAM = os.environ["FAKE_HEADSET"]
 
@@ -149,6 +150,7 @@ class Tracking(client.ClientTest):
         # extra 1 ms before it as a backup.
         out = self.run_records(refreshes=1000, mac_sample_phase_us=6000, prepare=perf("samplephase"))
         self.assertIn("LAB perf options: samplephase", out.log)
+        self.assertNotIn("LAB everyday", out.log)
         self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
         phased = [int(m) for m in re.findall(r"LAB samplephase .* phased_refreshes=(\d+)", out.log)]
         self.assertGreater(max(phased, default=0), 0, out.log[-2000:])  # the line every 10 s, after the first
@@ -159,6 +161,47 @@ class Tracking(client.ClientTest):
         # Still unique, growing ids, each predicted as far as the frame loop's sample.
         ids = [s["id"] for s in out.records["samples"]]
         self.assertEqual(ids, sorted(set(ids)))
+
+    def packet_offsets(self, out, settle):
+        """As sent_offsets, from the packets and the fake's times of sending: without an order there are no records."""
+        offsets = {1: [], 2: []}
+        sent = [{"id": p[0], "sent_ns": out.calls["send", p[0]][0]} for p in out.packets if ("send", p[0]) in out.calls]
+        for r in self.series(sent)[settle:-5]:
+            if len(r) == 3:
+                for k, s in enumerate(r[1:], 1):
+                    offsets[k].append(s["sent_ns"] - r[0]["sent_ns"])
+        return offsets
+
+    def test_without_an_order_one_sample_is_timed(self):
+        # Everyday use of a lab build: as with the word in a bench run, and the file does not count.
+        out = self.run_records(order=None, refreshes=1000, mac_sample_phase_us=6000, prepare=perf("p1 p2 surface"))
+        self.assertEqual(out.log.count("LAB everyday: samplephase on (no accepted order)"), 1)
+        self.assertNotIn("LAB perf", out.log)
+        self.assertNotIn("LAB surface", out.log)
+        self.assertNotIn("FAKE performance level", out.log)
+        self.assertFalse((out.files / "lab").exists())
+        self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        phased = [int(m) for m in re.findall(r"LAB samplephase .* phased_refreshes=(\d+)", out.log)]
+        self.assertGreater(max(phased, default=0), 0, out.log[-2000:])
+        offsets = self.packet_offsets(out, settle=150)
+        self.assertGreater(len(offsets[2]), 300)
+        self.assertLess(abs(statistics.median(offsets[2]) - 6_000_000), 700_000, statistics.median(offsets[2]))
+        self.assertLess(abs(statistics.median(offsets[1]) - 5_000_000), 700_000, statistics.median(offsets[1]))
+        ids = [p[0] for p in out.packets]
+        self.assertEqual(ids, sorted(set(ids)))
+
+    def test_after_a_refused_order_the_samples_are_as_without_one(self):
+        # This Mac has no sample_phase: the client asks, nothing comes, and the samples stay evenly spaced.
+        out = self.run_records(order=client.order_text(created=-121), refreshes=500, prepare=perf("p1"))
+        self.assertIn("LAB order refused: ", out.log)
+        self.assertEqual(out.log.count("LAB everyday: samplephase on (no accepted order)"), 1)
+        self.assertNotIn("LAB perf", out.log)
+        self.assertTrue(capabilities(out) and all(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+        self.assertRegex(out.log, r"LAB samplephase .* reports_used=0 .* phased_refreshes=0 ")
+        offsets = self.packet_offsets(out, settle=20)
+        for k in (1, 2):
+            self.assertGreater(len(offsets[k]), 100)
+            self.assertLess(abs(statistics.median(offsets[k]) - k * PERIOD / 3), PERIOD / 3, k)
 
     def test_sample_phase_with_a_display_period_that_jitters(self):
         # On a Quest, xrWaitFrame's predictedDisplayPeriod differs by a few hundred ns from refresh to refresh (a 120 Hz
@@ -191,15 +234,19 @@ class Tracking(client.ClientTest):
             self.assertLess(statistics.median(offsets[k]), k * PERIOD / 3 + PERIOD / 3, k)
 
     def test_sample_phase_reports_to_a_client_without_the_word_change_nothing(self):
-        # A client without the lab word does not ask, and drops the reports of a Mac that sends them anyway.
-        out = self.run_records(refreshes=500, mac_sample_phase_us=6000)
-        self.assertTrue(capabilities(out))
-        self.assertFalse(any(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
-        self.assertNotIn("LAB samplephase", out.log)
-        offsets = self.sent_offsets(out, settle=20, field="sample_ns")
-        for k in (1, 2):
-            self.assertGreater(min(offsets[k]), k * PERIOD / 3 - 100_000, k)
-            self.assertLess(statistics.median(offsets[k]), k * PERIOD / 3 + PERIOD / 3, k)
+        # In a bench run a client without the lab word does not ask, and drops the reports of a Mac that sends them
+        # anyway: without the file, and with one that has other words.
+        for prepare in (None, perf("cache")):
+            with self.subTest(file=prepare is not None):
+                out = self.run_records(refreshes=500, mac_sample_phase_us=6000, prepare=prepare)
+                self.assertTrue(capabilities(out))
+                self.assertFalse(any(c & SAMPLE_PHASE_BIT for c in capabilities(out)))
+                self.assertNotIn("LAB samplephase", out.log)
+                self.assertNotIn("LAB everyday", out.log)
+                offsets = self.sent_offsets(out, settle=20, field="sample_ns")
+                for k in (1, 2):
+                    self.assertGreater(min(offsets[k]), k * PERIOD / 3 - 100_000, k)
+                    self.assertLess(statistics.median(offsets[k]), k * PERIOD / 3 + PERIOD / 3, k)
 
 
 if __name__ == "__main__":

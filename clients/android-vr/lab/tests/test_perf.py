@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Lab options that cut the client's own work per refresh (LabPerf.h), switched by lab-perf.txt in the app's files
-folder, read only when an order is accepted. Without the file, or without an order, nothing changes. P1: performance levels (XR_EXT_performance_settings). P2: a GPU fence instead
-of glFinish before the previous picture goes back to the decoder ("fence"), and one EGLImage per decoder buffer
-("cache"). P3: the frame loop's thread for the runtime (XR_KHR_android_thread_settings). The fake headset counts every
-picture that goes back to the decoder while the GPU may still read it. FAKE_HEADSET: a build with records."""
+folder, read only when an order is accepted. Without the file nothing changes. Without an order only the timed tracking
+sample is on (test_tracking.py). P1: performance levels (XR_EXT_performance_settings). P2: a GPU fence instead of
+glFinish before the previous picture goes back to the decoder ("fence"), and one EGLImage per decoder buffer ("cache").
+P3: the frame loop's thread for the runtime (XR_KHR_android_thread_settings). The fake headset counts every picture that
+goes back to the decoder while the GPU may still read it. FAKE_HEADSET: a build with records."""
 import re
 import unittest
 
@@ -49,11 +50,12 @@ class Perf(ClientTest):
     def test_without_the_file_nothing_changes(self):
         out = self.run_with(None)
         self.assertIn("LAB perf options: none (no lab-perf.txt)", out.log)
+        self.assertNotIn("LAB everyday", out.log)
         self.assertAsBefore(out)
 
     def test_without_an_order_the_file_is_not_read(self):
-        out = self.run_with("p1 p2 p3", order=False)
-        self.assertNotIn("LAB", out.log)
+        out = self.run_with("p1 p2 p3 surface metrics", order=False)
+        self.assertEqual(re.findall("LAB.*", out.log), ["LAB everyday: samplephase on (no accepted order)"])
         self.assertAsBefore(out)
 
     def test_an_unknown_word_refuses_the_whole_file(self):
