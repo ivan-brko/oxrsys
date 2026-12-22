@@ -82,7 +82,7 @@ TEST_CASE("Stall watchdog trips once when 80 % of 2 s are above max(1.5 x early,
 
 TEST_CASE("Stall watchdog: the speed preset's slow state after a rival (12-13 ms from 5.8) trips", "[encoder][watchdog]")
 {
-    // Early 5.8 ms: threshold max(8.7, 9.8) = 9.8 ms. Rival-run levels as in records-review/e3 (12-13 ms).
+    // Early 5.8 ms: threshold max(8.7, 9.8) = 9.8 ms. Levels as measured beside a second encoder (12-13 ms).
     for (const auto& [mean, sd] : std::vector<std::pair<double, double>>{{12.5, 1.0}, {12.5, 2.5}, {12.0, 1.5}, {13.0, 3.0}})
     {
         CAPTURE(mean, sd);

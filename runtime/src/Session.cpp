@@ -524,9 +524,7 @@ void Session::RestorePacingThreadLocked()
     spdlog::info("OXRSys: Session pacing_thread previous policy restored={}", ok);
 }
 
-void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
-                              std::chrono::nanoseconds period,
-                              bool gridSeeded)
+void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now)
 {
     std::shared_lock streamingLock(streamingServerMutex_);
     oxrsys::phase_lock::Controller* phaseLock =
@@ -535,16 +533,9 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
     {
         return;
     }
-    if (gridSeeded)
-    {
-        phaseLock->ResetGrid();
-    }
+    framePacer_.Steer(*phaseLock);
     const int64_t nowNs =
         std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-    if (Config::Get().GetValues().phaseSync)
-    {
-        nextFrameDeadline_ += std::chrono::nanoseconds(phaseLock->OnFrame(nowNs, period.count()));
-    }
 
     // Once a second: the phase error and what the lock did, also when it has nothing to do.
     if (nowNs - lastPhaseLockLogNs_ >= 1'000'000'000)
@@ -554,6 +545,7 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
         if (stats.reports > 0 || stats.invalid > 0 ||
             stats.state != oxrsys::phase_lock::State::NoData)
         {
+            const uint32_t gridSkips = framePacer_.TakeSkips();
             spdlog::info("OXRSys: phase_sync state={} error={}ms (min {} max {}) target={:.2f}ms "
                          "moved={:+.3f}ms offset={:+.3f}ms reports={} used={} unmatched={} "
                          "period_mismatch={} invalid={} repeated={}/{} late={} skipped={}{}{}",
@@ -573,8 +565,13 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                                      stats.leadKnown ? fmt::format(" wake_lead={:.2f}ms explained={:+.3f}ms",
                                                                    stats.leadMs, stats.explainedMs)
                                                      : std::string(),
-                                     stats.invalidLeads > 0 ? fmt::format(" invalid_leads={}", stats.invalidLeads)
-                                                            : std::string()),
+                                     fmt::format("{}{}{}", stats.invalidLeads > 0
+                                                               ? fmt::format(" invalid_leads={}", stats.invalidLeads)
+                                                               : std::string(),
+                                                 stats.offGrid > 0 ? fmt::format(" off_grid={}", stats.offGrid)
+                                                                   : std::string(),
+                                                 gridSkips > 0 ? fmt::format(" grid_skips={}", gridSkips)
+                                                               : std::string())),
                          stats.state == oxrsys::phase_lock::State::GaveUp || stats.gaveUp > 0
                              ? fmt::format(" gave_up={} reason={} retry_in={:.0f}s", stats.gaveUp,
                                            oxrsys::phase_lock::GiveUpReasonName(stats.lastGiveUp),
@@ -637,38 +634,23 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     // variance. targetFrameTime comes from the client-reported (negotiated) refresh.
     auto targetFrameTime = std::chrono::nanoseconds(1000000000ll / targetRefreshHz);
     UpdatePacingThread(targetFrameTime);
-    auto now = std::chrono::steady_clock::now();
-
-    bool gridSeeded = false;
-    if (nextFrameDeadline_.time_since_epoch().count() == 0 || pacingPeriod_ != targetFrameTime)
+    const ConfigValues config = Config::Get().GetValues();
+    const auto arrived = std::chrono::steady_clock::now();
+    auto now = arrived;
+    if (framePacer_.Waits(arrived, targetFrameTime))
     {
-        // First frame, or the negotiated refresh changed: (re)seed the grid.
-        pacingPeriod_ = targetFrameTime;
-        nextFrameDeadline_ = now + targetFrameTime;
-        gridSeeded = true;
+        std::this_thread::sleep_until(framePacer_.Deadline());
+        now = std::chrono::steady_clock::now();
     }
-    else
-    {
-        if (now < nextFrameDeadline_)
-        {
-            std::this_thread::sleep_until(nextFrameDeadline_);
-            now = std::chrono::steady_clock::now();
-        }
-        nextFrameDeadline_ += targetFrameTime;
-
-        // If we fell far behind (a hitch, a stall, or the app pausing), snap the grid
-        // back to the present rather than firing a burst of catch-up frames.
-        if (now - nextFrameDeadline_ > 2 * targetFrameTime)
-        {
-            nextFrameDeadline_ = now + targetFrameTime;
-            gridSeeded = true;
-        }
-    }
+    // The first frame and a new negotiated refresh seed the grid. If we fell far behind (a hitch, a stall, or the app
+    // pausing), the missed deadlines are left out rather than firing a burst of catch-up frames, and the grid keeps its
+    // phase (FrameGrid.h), or starts anew from now where the settings say so (ConfigValues::KeepsGridPhase).
+    framePacer_.Begin(arrived, now, targetFrameTime, config);
 
     // phase_sync: shift the grid towards the headset's refresh, by at most 0.1 ms per frame
     // (PhaseLock.h). Without timing reports from the headset the shift is 0 and the grid is the
     // plain one above.
-    UpdatePhaseLock(now, targetFrameTime, gridSeeded);
+    UpdatePhaseLock(now);
 
     // Frame-pacing diagnostic: actual inter-WaitFrame interval statistics prove the
     // cadence locks to the negotiated period (e.g. ~13.9ms @72Hz, ~11.1ms @90Hz)

@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "PeerToPeerBridge.h"
 #include "PeerToPeerFraming.h"
+#include "PhaseLockConfig.h"
 #include "RefreshRate.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
@@ -572,17 +573,8 @@ StreamingServer::StreamingServer()
     : frameQueue_([this](StreamingFrame& frame) { ReleaseStreamingFrame(frame); }),
       packetDispatchState_(std::make_shared<PacketDispatchState>())
 {
-    oxrsys::phase_lock::Settings phaseSettings;
-    const float targetMs = Config::Get().GetValues().phaseSyncTargetMs;
-    phaseSettings.targetNs = static_cast<int64_t>(std::llround(static_cast<double>(targetMs) * 1.0e6));
-    // The target adapts between 1 and 5 ms, or around a target set outside that range.
-    phaseSettings.minTargetNs = std::min<int64_t>(phaseSettings.minTargetNs, phaseSettings.targetNs);
-    phaseSettings.maxTargetNs = std::max<int64_t>(phaseSettings.maxTargetNs, phaseSettings.targetNs);
-    // phase_margin_extra_us: aim that much above the adapted target (pictures decoded earlier, latency + as much).
-    phaseSettings.targetExtraNs = static_cast<int64_t>(Config::Get().GetValues().phaseMarginExtraUs) * 1000;
-    // phase_sync_target_fixed: the target stays at phase_sync_target_ms (no adaptation).
-    phaseSettings.targetFixed = Config::Get().GetValues().phaseSyncTargetFixed;
-    phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(phaseSettings);
+    phaseLock_ = std::make_unique<oxrsys::phase_lock::Controller>(
+        oxrsys::phase_lock::FromConfig(Config::Get().GetValues()));
 }
 
 StreamingServer::~StreamingServer()

@@ -759,6 +759,48 @@ TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[con
     }
 }
 
+TEST_CASE("Config parser reads phase_sync_keep_over_stall, false by default", "[config][pacing]")
+{
+    {
+        std::istringstream input("[streaming]\nphase_sync = true\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_keep_over_stall = false\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_keep_over_stall = true\n");
+        CHECK(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+}
+
+TEST_CASE("Config: a stall leaves the grid its phase only with phase_sync and the switch", "[config][pacing]")
+{
+    ConfigValues values;
+    for (bool sync : {false, true})
+    for (bool keep : {false, true})
+    {
+        values.phaseSync = sync;
+        values.phaseSyncKeepOverStall = keep;
+        CHECK(values.KeepsGridPhase() == (sync && keep));
+    }
+    CHECK_FALSE(ConfigValues{}.KeepsGridPhase()); // a settings file without the key
+}
+
+TEST_CASE("Config parser reads phase_sync_late_limit_us, 2000 by default, and clamps it", "[config][pacing]")
+{
+    auto limit = [](const char* line) {
+        std::istringstream input(std::string("[streaming]\n") + line + "\n");
+        return ParseConfigToml(input).phaseSyncLateLimitUs;
+    };
+    CHECK(limit("phase_sync = true") == 2000);
+    CHECK(limit("phase_sync_late_limit_us = 3000") == 3000);
+    CHECK(limit("phase_sync_late_limit_us = 0") == 500);
+    CHECK(limit("phase_sync_late_limit_us = 900000") == 20000);
+    CHECK(limit("phase_sync_late_limit_us = late") == 2000);
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

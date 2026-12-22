@@ -108,6 +108,14 @@ phase_sync_target_fixed = false
 # hiccup shorter than it no longer costs a repeated refresh; the Mac renders that much earlier (its pose read too), so
 # the latency grows by as much. The log's phase_sync line shows target_extra=. 0 = off.
 phase_margin_extra_us = 0
+# Lab: when the app comes back late (a scene that loads), true lets the frame grid leave out the missed deadlines and keep
+# its phase to the headset, and the lock keeps what it knows. The log's phase_sync line shows grid_skips= and off_grid=
+# (reports of pictures that began late: they say nothing about the phase). false = a new grid at a random phase, which the
+# lock has to find again. Off until it has been measured on a headset with the settings of this file.
+phase_sync_keep_over_stall = false
+# Lab: how late (us, 500-20000) a frame may begin after its deadline for its picture to still say something about the
+# phase. Only with phase_sync_keep_over_stall = true.
+phase_sync_late_limit_us = 2000
 
 # Lab: while streaming, one background thread busy keep_cpu_warm_pct % of every 10 ms (and asleep the rest), the
 # same load as the bench's `macload cpu1@N`. Such a load keeps the Mac's CPU out of a slow state that adds latency
