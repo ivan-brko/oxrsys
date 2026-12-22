@@ -335,9 +335,11 @@ private:
     std::chrono::steady_clock::time_point nextFrameDeadline_{};
     std::chrono::nanoseconds pacingPeriod_{0};
     int64_t lastPhaseLockLogNs_ = 0; // the thread that waits in xrWaitFrame
+    uint32_t gridSkips_ = 0;         // since the last log line: stalls after which the grid kept its phase
     void UpdatePhaseLock(std::chrono::steady_clock::time_point now,
                          std::chrono::nanoseconds period,
-                         bool gridSeeded);
+                         bool gridSeeded,
+                         std::chrono::nanoseconds late);
 
     // pacing_thread = "realtime": the app thread WaitFrame promoted, and its policy from before.
     oxrsys::pacing_thread::Promoted pacingThread_;

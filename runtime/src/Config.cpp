@@ -583,6 +583,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseMarginExtraUs = std::clamp(val, 0, 5000);
             }
         }
+        else if (key == "phase_sync_keep_over_stall")
+        {
+            values.phaseSyncKeepOverStall = ParseBool(value);
+        }
         else if (key == "keep_cpu_warm_pct")
         {
             int val;

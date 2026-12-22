@@ -40,7 +40,7 @@
 // anchor and the no_lock reference are taken where the hold ends, so after it everything is as before. The bound over a
 // grid: the hold's moves (at most half a period + holdAllowance, once per seeded grid) plus the budget from the end of
 // the hold. The hold begins at the first report used on a seeded grid: a retry or a new connection on the same grid has
-// none, but a grid seeded anew while the lock is given up (by the Mac: another period, a hitch) gets its hold at the
+// none, but a grid seeded anew while the lock is given up (by the Mac: another period, a long pause) gets its hold at the
 // first report after the retry. holdAllowance is in milliseconds, not periods: it is the wake ramp's size, which is
 // Meta's in time (at 120 Hz it is 1.4 periods + half a period of acquisition, at 90 Hz 1.1).
 //
@@ -58,11 +58,22 @@
 // In it one whole period is no move (v3f): the lock may go round by a period that the clamped leads cannot explain, so
 // the hold's phase rule leaves it out, and a hold that ends locked moves the no_lock reference by it (at most one).
 // Reports without a lead (version 1) explain nothing: the guard is the one above.
+//
+// The app comes back late (phase_sync_keep_over_stall, FrameGrid.h). A stall leaves the grid's phase as it is, and here
+// nothing is reset: a headset whose app shows no new picture for a while is, for the lock, one whose reports do not come.
+// Where the app comes late, though, the grid does not steer it: such a frame begins when the app is ready, and its picture
+// is decoded as much later. Its report tells where the app was, not where the grid stands, and does not answer the grid's
+// moves. A scene that loads makes 40 to 60 such pictures, at any phase, and after it an app without headroom stays up to
+// three periods behind for seconds: the lock chased them until it gave up (no_lock; 5 of 48 scene changes on 22
+// December). So a report whose frame began more than maxLateNs after its deadline (OnFrame's lateNs) gives no phase and
+// starts no hold, and the time such frames take is no time in which a hold saw the phase flat. It counts in everything
+// else (repeats, leads). A caller that never says how late a frame is (lateNs 0) has the lock of before.
+//
 // The budget is the proof: between anchors |moves| <= period + 200 ppm x elapsed, so the mean frame period over any
 // stretch from an anchor differs from the grid's by at most period / elapsed + 200 ppm, whatever the reports say
 // (60 s at 90 Hz: 0.04 %). The give-up rules keep a stuck or hostile peer far below that bound in practice.
 // A new connection does not renew any of this (anchor, give-up and its wait, the no_lock reference): a peer that
-// reconnects gets no fresh budget. Only a grid seeded anew (by the Mac: start, other period, a hitch) moves the anchor.
+// reconnects gets no fresh budget. Only a grid seeded anew (by the Mac: start, other period, a long pause) moves the anchor.
 
 #pragma once
 
@@ -111,6 +122,11 @@ struct Settings
     size_t window = 31;              // reports in the median
     size_t minReports = 8;           // before the first move
     int64_t staleNs = 500'000'000;   // no move when the newest report is older
+    // A frame that began later than this after its deadline is off the grid (see above). Small lateness stays in: the
+    // median is made for it, and an app that is often a little late needs a grid that allows for it. In the tour of
+    // TestFrameGrid.cpp (40 tours of 24 scenes at 90 and at 120 Hz) the grid was longest in place with 1 to 2 ms, and there
+    // was no give-up from 1.5 to 4 ms; without the rule there were as many as before.
+    int64_t maxLateNs = 2'000'000;
     int64_t forgetNs = 3'000'000'000; // the reports are dropped after this long without new ones
     double periodTolerance = 0.005;  // relative difference of the display periods that is still accepted
     // Locked, with hysteresis (v3): |median error| below lockedNs enters, above unlockedNs leaves. Between the two the
@@ -232,6 +248,7 @@ struct Stats
     State state = State::NoData;
     uint32_t reports = 0;          // received
     uint32_t used = 0;             // matched to a frame of the grid
+    uint32_t offGrid = 0;          // matched to a frame that began too late (Settings::maxLateNs): no phase taken from it
     uint32_t unmatched = 0;        // frame too old or from before a grid reset
     uint32_t periodMismatches = 0;
     uint32_t invalid = 0;          // out of bounds
@@ -283,9 +300,12 @@ public:
 
     // Pacing thread, once per frame, right after the wait for the deadline: frameNs is the time of this frame (the Mac's
     // steady clock), periodNs the grid's period. Returns the time to add to the next deadline, in [-maxStep, maxStep].
-    int64_t OnFrame(int64_t frameNs, int64_t periodNs);
+    // lateNs: how long after its deadline the app came back for this frame; 0 when it waited (the wait's own overshoot
+    // is not the app's).
+    int64_t OnFrame(int64_t frameNs, int64_t periodNs, int64_t lateNs = 0);
 
-    // Pacing thread: the grid was seeded anew (first frame, another period, a hitch). What is known is about the old grid.
+    // Pacing thread: the grid was seeded anew (first frame, another period, a stall too long to keep the phase, or any
+    // stall with phase_sync_keep_over_stall = false). What is known is about the old grid.
     void ResetGrid();
 
     // Any thread: a new connection. Its headset wakes at another phase, so the reports so far count no more. The grid,
@@ -323,6 +343,7 @@ private:
         int64_t frameNs = 0;
         int64_t offsetNs = 0; // sum of the moves before this frame
         int64_t explainedNs = 0;
+        bool offGrid = false; // began more than maxLateNs after its deadline
     };
     struct Phase
     {
@@ -330,7 +351,6 @@ private:
         int64_t arrivedNs = 0;
     };
 
-    bool OffsetAt(int64_t timeNs, int64_t* offsetNs) const;
     double StepFor(int64_t errorNs, bool locked) const; // before the clamp to maxStepNs
     bool AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const; // offset less what the leads explained then
     const HistoryEntry* HistoryAt(int64_t timeNs) const; // the newest frame that began at or before timeNs

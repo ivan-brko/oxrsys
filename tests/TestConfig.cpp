@@ -757,6 +757,22 @@ TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[con
     }
 }
 
+TEST_CASE("Config parser reads phase_sync_keep_over_stall, true by default", "[config][pacing]")
+{
+    {
+        std::istringstream input("[streaming]\nphase_sync = true\n");
+        CHECK(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_keep_over_stall = false\n");
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+    {
+        std::istringstream input("[streaming]\nphase_sync_keep_over_stall = true\n");
+        CHECK(ParseConfigToml(input).phaseSyncKeepOverStall);
+    }
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

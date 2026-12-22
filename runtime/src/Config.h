@@ -65,6 +65,11 @@ struct ConfigValues
     // this much earlier, and the motion-to-photon latency grows by as much. A Mac hiccup shorter than the extra no longer
     // costs a repeat. 0 = the lock of before. Read when streaming starts.
     int phaseMarginExtraUs = 0;
+    // phase_sync_keep_over_stall: when the app comes back late (a scene that loads), the frame grid leaves out the
+    // missed deadlines and keeps its phase, and the lock keeps what it knows and takes no phase from the pictures that
+    // began late (FrameGrid.h). false = the behaviour of before: a new grid at a random phase, and the lock starts anew.
+    // Only with phase_sync. Read per frame.
+    bool phaseSyncKeepOverStall = true;
     // keep_cpu_warm_pct (lab): while the stream runs (StreamingServer Start to Stop), one background thread is busy this
     // % of every 10 ms and sleeps the rest, like the bench's `macload cpu1@N`, so the Mac's CPU stays out of its slow
     // state. 0 = off (no thread), 1-100. Read when streaming starts.

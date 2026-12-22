@@ -598,21 +598,6 @@ bool Controller::AdjustedOffsetAt(int64_t timeNs, int64_t* adjustedNs) const
     return false;
 }
 
-bool Controller::OffsetAt(int64_t timeNs, int64_t* offsetNs) const
-{
-    // The newest frame that began before the picture was submitted.
-    for (size_t i = 0; i < historyCount_; ++i)
-    {
-        const HistoryEntry& entry = history_[(historyNext_ + kHistory - 1 - i) % kHistory];
-        if (entry.frameNs <= timeNs)
-        {
-            *offsetNs = entry.offsetNs;
-            return true;
-        }
-    }
-    return false;
-}
-
 void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
 {
     ++stats_.reports;
@@ -629,14 +614,16 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
                                settings_.periodTolerance * static_cast<double>(periodNs)
                            ? static_cast<double>(report.displayPeriodNs)
                            : displayPeriodNs_ + (static_cast<double>(report.displayPeriodNs) - displayPeriodNs_) / 64.0;
-    int64_t offsetNs = 0;
-    if (report.presentationTimeNs > nowNs || !OffsetAt(report.presentationTimeNs, &offsetNs))
+    // The newest frame that began before the picture was submitted.
+    const HistoryEntry* frame = report.presentationTimeNs > nowNs ? nullptr : HistoryAt(report.presentationTimeNs);
+    if (frame == nullptr)
     {
         ++stats_.unmatched;
         return;
     }
-    ++stats_.used;
-    if (holdPending_ && gaveUpUntilNs_ == 0)
+    const bool onGrid = !frame->offGrid;
+    ++(onGrid ? stats_.used : stats_.offGrid);
+    if (onGrid && holdPending_ && gaveUpUntilNs_ == 0)
     {
         // The first report on a seeded grid: the start-up hold begins.
         holdPending_ = false;
@@ -655,17 +642,20 @@ void Controller::Use(const Report& report, int64_t nowNs, int64_t periodNs)
         leadNext_ = (leadNext_ + 1) % settings_.window;
     }
 
-    const Phase phase = {report.decodedBeforeWakeNs + offsetNs, nowNs};
-    if (phases_.size() < settings_.window)
+    if (onGrid)
     {
-        phases_.push_back(phase);
+        const Phase phase = {report.decodedBeforeWakeNs + frame->offsetNs, nowNs};
+        if (phases_.size() < settings_.window)
+        {
+            phases_.push_back(phase);
+        }
+        else
+        {
+            phases_[phaseNext_] = phase;
+        }
+        phaseNext_ = (phaseNext_ + 1) % settings_.window;
+        newestArrivalNs_ = nowNs;
     }
-    else
-    {
-        phases_[phaseNext_] = phase;
-    }
-    phaseNext_ = (phaseNext_ + 1) % settings_.window;
-    newestArrivalNs_ = nowNs;
 
     // Late: decoded after the wake-up it was aimed at, so it was shown one refresh later than planned.
     const bool late = AimNs() + Wrap(report.decodedBeforeWakeNs - AimNs(), periodNs) < 0;
@@ -871,10 +861,17 @@ bool Controller::AdaptTarget(int64_t nowNs, int64_t periodNs)
     return false;
 }
 
-int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs)
+int64_t Controller::OnFrame(int64_t frameNs, int64_t periodNs, int64_t lateNs)
 {
     ++stats_.frames;
-    history_[historyNext_] = {frameNs, offsetNs_, explainedNs_};
+    const bool offGrid = lateNs > settings_.maxLateNs;
+    if (offGrid && holdActive_ && historyCount_ > 0)
+    {
+        // The hold has not seen the phase since the last frame, flat or not. (Else a stall of holdFlat in the start-up ramp
+        // would end the hold in the middle of it.)
+        holdFlatSinceNs_ += frameNs - history_[(historyNext_ + kHistory - 1) % kHistory].frameNs;
+    }
+    history_[historyNext_] = {frameNs, offsetNs_, explainedNs_, offGrid};
     historyNext_ = (historyNext_ + 1) % kHistory;
     historyCount_ = std::min(historyCount_ + 1, kHistory);
 
