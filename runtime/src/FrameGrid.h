@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "Config.h"
 #include "PhaseLock.h"
 
 #include <algorithm>
@@ -81,10 +82,12 @@ public:
     }
     TimePoint Deadline() const { return deadline_; }
 
-    // A frame begins: arrived, began, period and keepPhase as for Advance.
-    Next Begin(TimePoint arrived, TimePoint began, std::chrono::nanoseconds period, bool keepPhase)
+    // A frame begins: arrived, began and period as for Advance. Whether a stall leaves the grid its phase, and whether the
+    // lock moves the grid, is up to the settings of this moment.
+    Next Begin(TimePoint arrived, TimePoint began, std::chrono::nanoseconds period, const ConfigValues& config)
     {
-        frame_ = Advance(deadline_, period_, arrived, began, period, keepPhase);
+        frame_ = Advance(deadline_, period_, arrived, began, period, config.KeepsGridPhase());
+        phaseSync_ = config.phaseSync;
         began_ = began;
         deadline_ = frame_.deadline;
         period_ = period;
@@ -94,13 +97,13 @@ public:
 
     // After Begin, while there is a phase lock: a new grid resets it, and with phase_sync it moves the next deadline by at
     // most 0.1 ms.
-    void Steer(phase_lock::Controller& lock, bool phaseSync)
+    void Steer(phase_lock::Controller& lock)
     {
         if (frame_.seeded)
         {
             lock.ResetGrid();
         }
-        if (phaseSync)
+        if (phaseSync_)
         {
             const std::chrono::nanoseconds now = began_.time_since_epoch();
             deadline_ += std::chrono::nanoseconds(lock.OnFrame(now.count(), period_.count(), frame_.late.count()));
@@ -115,6 +118,7 @@ private:
     std::chrono::nanoseconds period_{0}; // 0: no grid yet
     TimePoint began_{};                  // the frame of the last Begin
     Next frame_;
+    bool phaseSync_ = false;             // as set at the last Begin
     uint32_t skips_ = 0;
 };
 

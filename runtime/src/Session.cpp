@@ -524,7 +524,7 @@ void Session::RestorePacingThreadLocked()
     spdlog::info("OXRSys: Session pacing_thread previous policy restored={}", ok);
 }
 
-void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now, bool phaseSync)
+void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now)
 {
     std::shared_lock streamingLock(streamingServerMutex_);
     oxrsys::phase_lock::Controller* phaseLock =
@@ -533,7 +533,7 @@ void Session::UpdatePhaseLock(std::chrono::steady_clock::time_point now, bool ph
     {
         return;
     }
-    framePacer_.Steer(*phaseLock, phaseSync);
+    framePacer_.Steer(*phaseLock);
     const int64_t nowNs =
         std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
 
@@ -645,12 +645,12 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     // The first frame and a new negotiated refresh seed the grid. If we fell far behind (a hitch, a stall, or the app
     // pausing), the missed deadlines are left out rather than firing a burst of catch-up frames, and the grid keeps its
     // phase (FrameGrid.h), or starts anew from now where the settings say so (ConfigValues::KeepsGridPhase).
-    framePacer_.Begin(arrived, now, targetFrameTime, config.KeepsGridPhase());
+    framePacer_.Begin(arrived, now, targetFrameTime, config);
 
     // phase_sync: shift the grid towards the headset's refresh, by at most 0.1 ms per frame
     // (PhaseLock.h). Without timing reports from the headset the shift is 0 and the grid is the
     // plain one above.
-    UpdatePhaseLock(now, config.phaseSync);
+    UpdatePhaseLock(now);
 
     // Frame-pacing diagnostic: actual inter-WaitFrame interval statistics prove the
     // cadence locks to the negotiated period (e.g. ~13.9ms @72Hz, ~11.1ms @90Hz)

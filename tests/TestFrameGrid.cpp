@@ -6,6 +6,7 @@
 
 #include "FrameGrid.h"
 #include "PhaseLock.h"
+#include "PhaseLockConfig.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +37,15 @@ constexpr int64_t kPeriods[] = {11'111'111, 8'333'333}; // 90 and 120 Hz
 
 TimePoint At(int64_t ns) { return TimePoint(std::chrono::nanoseconds(ns)); }
 int64_t Ns(TimePoint t) { return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count(); }
+
+// The settings that matter to the Pacer.
+ConfigValues ConfigWith(bool keepPhase, bool phaseSync = true)
+{
+    ConfigValues config;
+    config.phaseSync = phaseSync;
+    config.phaseSyncKeepOverStall = keepPhase;
+    return config;
+}
 
 // What the headset's display and the pipeline do in a Lane.
 struct World
@@ -110,8 +120,8 @@ struct Lane
                                       ? Ns(pacer.Deadline()) + static_cast<int64_t>(unit(rng) * world.wakeJitterMs * 1e6)
                                       : arrived;
             ShowUntil(began);
-            const Next next = pacer.Begin(At(arrived), At(began), period, keepPhase);
-            pacer.Steer(controller, true);
+            const Next next = pacer.Begin(At(arrived), At(began), period, ConfigWith(keepPhase));
+            pacer.Steer(controller);
             const int64_t deadline = Ns(pacer.Deadline());
 
             frames.push_back({began, deadline, Error(deadline), next.late.count(), controller.CurrentState(), next.seeded,
@@ -462,8 +472,8 @@ TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[fra
             for (int i = 0; i < 20; ++i)
             {
                 REQUIRE_FALSE(pacer.Waits(At(began), p));
-                pacer.Begin(At(began), At(began), p, keepPhase);
-                pacer.Steer(lock, true);
+                pacer.Begin(At(began), At(began), p, ConfigWith(keepPhase));
+                pacer.Steer(lock);
                 lock.Push(About(began, 4'000'000, period));
                 began = Ns(pacer.Deadline()) + 3'000'000;
             }
@@ -479,8 +489,8 @@ TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[fra
                 REQUIRE_FALSE(pacer.Waits(pacer.Deadline(), p));
                 const int64_t deadline = Ns(pacer.Deadline());
                 const int64_t offset = lock.OffsetNs();
-                pacer.Begin(At(deadline - 1), At(deadline), p, keepPhase);
-                pacer.Steer(lock, true);
+                pacer.Begin(At(deadline - 1), At(deadline), p, ConfigWith(keepPhase));
+                pacer.Steer(lock);
                 REQUIRE(Ns(pacer.Deadline()) == deadline + period + lock.OffsetNs() - offset);
                 lock.Push(About(deadline, 4'000'000 - lock.OffsetNs(), period));
             }
@@ -490,8 +500,8 @@ TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[fra
             CHECK(pacer.TakeSkips() == 0);
             const int64_t before = Ns(pacer.Deadline());
             const int64_t offset = lock.OffsetNs();
-            pacer.Begin(At(before + 10 * period + 1), At(before + 10 * period + 1), p, keepPhase);
-            pacer.Steer(lock, true);
+            pacer.Begin(At(before + 10 * period + 1), At(before + 10 * period + 1), p, ConfigWith(keepPhase));
+            pacer.Steer(lock);
             CHECK(pacer.TakeSkips() == (keepPhase ? 1 : 0));
             CHECK(pacer.TakeSkips() == 0);
             if (keepPhase)
@@ -514,27 +524,30 @@ TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[fra
         int64_t began = kSecond;
         for (int i = 0; i < 40; ++i)
         {
-            pacer.Begin(At(began), At(began), p, true);
-            pacer.Steer(lock, true);
+            pacer.Begin(At(began), At(began), p, ConfigWith(true));
+            pacer.Steer(lock);
             lock.Push(About(began, 4'000'000 - lock.OffsetNs(), period));
             began = Ns(pacer.Deadline());
         }
         REQUIRE(lock.OffsetNs() > 1'000'000);
         CHECK_FALSE(pacer.Waits(At(began - 1), other));
-        pacer.Begin(At(began), At(began), other, true);
-        pacer.Steer(lock, true);
+        pacer.Begin(At(began), At(began), other, ConfigWith(true));
+        pacer.Steer(lock);
         CHECK(lock.OffsetNs() == 0);
         CHECK(Ns(pacer.Deadline()) == began + other.count());
 
-        // Without phase_sync the lock moves nothing.
+        // Without phase_sync the lock moves nothing, and a stall gets a new grid whatever phase_sync_keep_over_stall says.
         for (int i = 0; i < 40; ++i)
         {
             const int64_t deadline = Ns(pacer.Deadline());
             lock.Push(About(deadline - other.count(), 4'000'000, other.count()));
-            pacer.Begin(At(deadline), At(deadline), other, false);
-            pacer.Steer(lock, false);
+            pacer.Begin(At(deadline), At(deadline), other, ConfigWith(true, false));
+            pacer.Steer(lock);
             REQUIRE(Ns(pacer.Deadline()) == deadline + other.count());
         }
+        const int64_t late = Ns(pacer.Deadline()) + 10 * other.count() + 1;
+        CHECK(pacer.Begin(At(late), At(late), other, ConfigWith(true, false)).seeded);
+        CHECK(Ns(pacer.Deadline()) == late + other.count());
     }
 }
 
@@ -547,30 +560,59 @@ TEST_CASE("Pacer tells the lock when a frame began, not when the app came for it
         const std::chrono::nanoseconds p(period);
         Pacer pacer;
         Controller lock;
-        pacer.Begin(At(kSecond), At(kSecond), p, true);
-        pacer.Steer(lock, true);
+        pacer.Begin(At(kSecond), At(kSecond), p, ConfigWith(true));
+        pacer.Steer(lock);
         for (int i = 0; i < 20; ++i)
         {
             const int64_t late = Ns(pacer.Deadline()) + 3'000'000;
-            pacer.Begin(At(late), At(late), p, true);
-            pacer.Steer(lock, true);
+            pacer.Begin(At(late), At(late), p, ConfigWith(true));
+            pacer.Steer(lock);
             const int64_t deadline = Ns(pacer.Deadline());
             const int64_t arrived = deadline - 2'000'000;
             REQUIRE(pacer.Waits(At(arrived), p));
             Report report = About(late, 4'000'000, period);
             report.presentationTimeNs = arrived + 1'000'000;
-            pacer.Begin(At(arrived), At(deadline + 100'000), p, true);
-            pacer.Steer(lock, true);
+            pacer.Begin(At(arrived), At(deadline + 100'000), p, ConfigWith(true));
+            pacer.Steer(lock);
             lock.Push(report);
         }
         const int64_t last = Ns(pacer.Deadline());
-        pacer.Begin(At(last), At(last), p, true);
-        pacer.Steer(lock, true);
+        pacer.Begin(At(last), At(last), p, ConfigWith(true));
+        pacer.Steer(lock);
         const auto stats = lock.TakeStats();
         CHECK(stats.offGrid == 20);
         CHECK(stats.used == 0);
         CHECK(stats.unmatched == 0);
     }
+}
+
+TEST_CASE("Phase lock's settings come from the settings file", "[phase-lock][config]")
+{
+    using oxrsys::phase_lock::FromConfig;
+    ConfigValues config;
+    config.phaseSyncTargetMs = 1.5f;
+    config.phaseSyncTargetFixed = true;
+    config.phaseMarginExtraUs = 2000;
+    config.phaseSyncLateLimitUs = 3000;
+    Settings settings = FromConfig(config);
+    CHECK(settings.targetNs == 1'500'000);
+    CHECK(settings.targetFixed);
+    CHECK(settings.targetExtraNs == 2'000'000);
+    CHECK(settings.maxLateNs == 3'000'000);
+    CHECK(settings.minTargetNs == Settings{}.minTargetNs);
+    CHECK(settings.maxTargetNs == Settings{}.maxTargetNs);
+
+    // A target outside the range in which it adapts widens the range.
+    config.phaseSyncTargetMs = 0.5f;
+    CHECK(FromConfig(config).minTargetNs == 500'000);
+    config.phaseSyncTargetMs = 7.0f;
+    CHECK(FromConfig(config).maxTargetNs == 7'000'000);
+
+    // A file without these keys.
+    settings = FromConfig(ConfigValues{});
+    CHECK_FALSE(settings.targetFixed);
+    CHECK(settings.targetExtraNs == 0);
+    CHECK(settings.maxLateNs == Settings{}.maxLateNs);
 }
 
 TEST_CASE("Phase lock goes on after a stall where it was", "[phase-lock][stall]")

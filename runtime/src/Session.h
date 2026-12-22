@@ -335,7 +335,7 @@ private:
     // overshoot does not accumulate into phase drift / a slow beat against the panel.
     oxrsys::frame_grid::Pacer framePacer_;
     int64_t lastPhaseLockLogNs_ = 0; // the thread that waits in xrWaitFrame
-    void UpdatePhaseLock(std::chrono::steady_clock::time_point now, bool phaseSync);
+    void UpdatePhaseLock(std::chrono::steady_clock::time_point now);
 
     // pacing_thread = "realtime": the app thread WaitFrame promoted, and its policy from before.
     oxrsys::pacing_thread::Promoted pacingThread_;
