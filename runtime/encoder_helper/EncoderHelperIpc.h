@@ -102,7 +102,21 @@ enum class ProfileCode : uint32_t
 
 // Init flags (v3). A bit the helper does not know fails the handshake.
 inline constexpr uint32_t kInitFlagRealTimeUnset = 1u << 0; // leave kVTCompressionPropertyKey_RealTime unset
-inline constexpr uint32_t kInitFlagsKnown = kInitFlagRealTimeUnset;
+// Bits 8 to 15: encoder_min_qp, the lowest quantiser (kVTCompressionPropertyKey_MinAllowedFrameQP), 0 = none. A helper
+// from before it refuses such a handshake; without the setting the Init is byte for byte what it was.
+inline constexpr uint32_t kInitFlagMinQpShift = 8;
+inline constexpr uint32_t kInitFlagMinQpMask = 0xFFu << kInitFlagMinQpShift;
+inline constexpr int kHighestMinQp = 40; // above it no picture is worth sending
+inline constexpr uint32_t kInitFlagsKnown = kInitFlagRealTimeUnset | kInitFlagMinQpMask;
+
+inline constexpr uint32_t InitFlagsForMinQp(int minQp)
+{
+    return minQp > 0 ? (uint32_t)(minQp < kHighestMinQp ? minQp : kHighestMinQp) << kInitFlagMinQpShift : 0u;
+}
+inline constexpr int MinQpFromInitFlags(uint32_t flags)
+{
+    return (int)((flags & kInitFlagMinQpMask) >> kInitFlagMinQpShift);
+}
 
 // InitAck status codes — reported so the parent log can say exactly where the
 // helper failed rather than a generic "unavailable".
@@ -292,7 +306,8 @@ inline bool DeserializeInit(const uint8_t* data, size_t size, InitPayload& out)
         return false;
     }
     if (preset > (uint32_t)PresetCode::Quality || codec > (uint32_t)CodecCode::H264 ||
-        profile > (uint32_t)ProfileCode::Main10 || (flags & ~kInitFlagsKnown) != 0)
+        profile > (uint32_t)ProfileCode::Main10 || (flags & ~kInitFlagsKnown) != 0 ||
+        MinQpFromInitFlags(flags) > kHighestMinQp)
     {
         return false;
     }

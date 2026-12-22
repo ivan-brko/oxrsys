@@ -834,6 +834,22 @@ TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", 
     }
 }
 
+TEST_CASE("Config parser reads encoder_min_qp, 0 by default, and clamps it", "[config][encoder]")
+{
+    const auto parsed = [](const std::string& line) {
+        std::istringstream input("[streaming]\n" + line + "\n");
+        return ParseConfigToml(input).encoderMinQp;
+    };
+    CHECK(ConfigValues{}.encoderMinQp == 0);
+    CHECK(parsed("bitrate_mbps = 50") == 0);
+    CHECK(parsed("encoder_min_qp = 0") == 0);
+    CHECK(parsed("encoder_min_qp = 18") == 18);
+    CHECK(parsed("encoder_min_qp = 40") == 40);
+    CHECK(parsed("encoder_min_qp = 51") == 40);
+    CHECK(parsed("encoder_min_qp = -3") == 0);
+    CHECK(parsed("encoder_min_qp = small") == 0);
+}
+
 TEST_CASE("Config parser reads send pacing windows and clamps them", "[config][pacing]")
 {
     {

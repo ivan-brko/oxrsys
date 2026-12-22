@@ -252,7 +252,7 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
         init.preset = (PresetCode)config.preset;
         init.codec = (CodecCode)config.codec;
         init.profile = (ProfileCode)config.profile;
-        init.flags = config.realTimeUnset ? kInitFlagRealTimeUnset : 0u;
+        init.flags = (config.realTimeUnset ? kInitFlagRealTimeUnset : 0u) | InitFlagsForMinQp(config.minQp);
         const std::vector<uint8_t> p = SerializeInit(init);
         if (!SendFramed((uint16_t)MsgType::Init, p))
         {

@@ -1385,6 +1385,38 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
 
+    // encoder_min_qp: a floor under the quantiser, against single large pictures. The rate control above keeps an average
+    // and saves while the view is still; when it starts to move, four pictures of 277 to 550 KB follow each other at an
+    // average of 69 KB, and every key frame has about 570. The floor takes the saving away, because no picture gets finer
+    // than it. Compared on an M3 Pro with macOS 26.6 (3040x1680 NV12, 90 Hz, "speed", 50 Mb/s), because Apple's
+    // documentation promises more than the encoder keeps:
+    //  - a second pair in DataRateLimits over 0.5 to 12 pictures: sizes swing between 5 and 350 KB, single pictures are
+    //    still over the limit, and the average falls to 32 to 47 Mb/s;
+    //  - ConstantBitRate, VariableBitRate and the VBV properties: the large pictures stay (and one first key frame of 3 MB);
+    //  - Quality: constant without a rate, so without any limit (110 Mb/s at 0.85), and ignored next to a rate or a limit;
+    //  - low-latency rate control: a movement starts with 297 KB instead of 550 and a key frame has 155, but it takes
+    //    13 ms instead of 7 to encode, and in earlier runs it dropped up to three of four pictures;
+    //  - BaseFrameQP per picture: ignored.
+    // MinAllowedFrameQP is kept, but only the value from before the session starts: a change while it runs returns noErr
+    // and does nothing. No picture was dropped with it.
+    if (config.encoderMinQp > 0)
+    {
+        const int minQp = config.encoderMinQp;
+        CFNumberRef minQpRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minQp);
+        const OSStatus minQpStatus = VTSessionSetProperty(compressionSession,
+            kVTCompressionPropertyKey_MinAllowedFrameQP, minQpRef);
+        CFRelease(minQpRef);
+        if (minQpStatus != noErr)
+        {
+            spdlog::warn("VideoEncoder: encoder_min_qp = {} not accepted by the encoder ({}); single pictures are not "
+                         "held down", minQp, minQpStatus);
+        }
+        else
+        {
+            spdlog::info("VideoEncoder: lowest quantiser {} (encoder_min_qp)", minQp);
+        }
+    }
+
     uint32_t keyframeIntervalSec = config.keyframeIntervalSec;
     int keyframeInterval = keyframeIntervalSec * std::max(fps, 1u);
     CFNumberRef intervalRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &keyframeInterval);
@@ -1648,6 +1680,7 @@ bool VideoEncoder::TryStartHelper()
                                ? EncoderHelperClient::Profile::Main10
                                : EncoderHelperClient::Profile::Main;
     helperConfig.realTimeUnset = realTimeUnset_;
+    helperConfig.minQp = config.encoderMinQp;
     helperConfig.helperPath = helperPath;
 
     auto client = std::make_shared<EncoderHelperClient>();

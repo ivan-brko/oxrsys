@@ -56,6 +56,7 @@ public:
         Codec codec = Codec::H265;
         Profile profile = Profile::Main;
         bool realTimeUnset = false; // encoder_realtime = "unset"
+        int minQp = 0;              // encoder_min_qp, 0 = none
         std::string helperPath;
     };
 

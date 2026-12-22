@@ -84,6 +84,14 @@ encoder_input = "bgra"
 # Best with resolution_scale = 1.0. Not used with foveated encoding or Quest Link. Re-read while streaming.
 encode_sharpening = 0.0
 
+# Lowest quantiser (QP) for any picture, 1-40; 0 = off. Holds single large pictures down. The encoder keeps an average only:
+# it saves while the view is still and spends that at once when it moves. Measured on an M3 Pro at 3040x1680, 90 Hz and
+# 50 Mbit/s: the largest picture at the start of a movement falls from 550 KB to 111 with 18 and to 74 with 20, a key frame
+# from 570 to 390 and 294. Price: a still view gets less fine (44.3 dB, 41.0 with 18, 40.1 with 20); a moving one stays the
+# same with 18 and loses 0.6 dB with 20. Higher values soften the picture. It is no limit in bytes: a cut to a very
+# detailed view is as large as before. Applies when the encoder starts.
+encoder_min_qp = 0
+
 # Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
 # H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false

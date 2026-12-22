@@ -542,6 +542,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.encodeSharpening = std::clamp(val, 0.0f, 1.0f);
             }
         }
+        else if (key == "encoder_min_qp")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.encoderMinQp = std::clamp(val, 0, 40); // kHighestMinQp in EncoderHelperIpc.h
+            }
+        }
         else if (key == "encoder_10bit")
         {
             values.encoder10Bit = ParseBool(value);

@@ -1309,6 +1309,87 @@ TEST_CASE("SetSharpening changes the encoded picture of both eyes from the next 
     [device release];
 }
 
+TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the encoder that VideoToolbox really gives",
+          "[video][encoder][videotoolbox][minqp]")
+{
+    // The way from the setting to the stream. Noise at 100 Mbit/s: the rate control alone gives every picture all it may.
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+    constexpr uint32_t kEye = 256;
+    constexpr int kPictures = 6;
+    const auto noise = [&](uint32_t seed) {
+        FrameImageSource source = MakeSource(device, kEye, kEye, MTLPixelFormatBGRA8Unorm);
+        std::vector<uint32_t> pixels(static_cast<size_t>(kEye) * kEye);
+        for (uint32_t& pixel : pixels)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            pixel = 0xff000000u | (seed >> 8);
+        }
+        [(id<MTLTexture>)source.image.get() replaceRegion:MTLRegionMake2D(0, 0, kEye, kEye)
+                                               mipmapLevel:0
+                                                 withBytes:pixels.data()
+                                               bytesPerRow:kEye * sizeof(uint32_t)];
+        return source;
+    };
+
+    bool hardware = true;
+    const auto bytesWith = [&](int minQp) {
+        std::mutex mutex;
+        size_t bytes = 0;
+        int encoded = 0;
+        VideoEncoder::SessionSettings settings;
+        settings.width = 2 * kEye;
+        settings.height = kEye;
+        settings.fps = 90;
+        settings.bitrateMbps = 100;
+        settings.codec = oxr::protocol::VideoCodec::H265;
+        settings.config = Config::Get().GetValues();
+        settings.config.encoderHelperMode = "false"; // the in-process session; the helper's part is in TestEncoderHelperIpc
+        settings.config.encoderMinQp = minQp;
+        VideoEncoder encoder;
+        REQUIRE(encoder.InitializeFrom(settings, graphics));
+        CHECK(encoder.GetSessionSettings().config.encoderMinQp == minQp);
+        hardware = hardware && encoder.InProcessSessionUsesHardware();
+        for (int i = 0; i < kPictures; ++i)
+        {
+            FrameSource frame = {};
+            frame.left = noise(1 + 2 * i);
+            frame.right = noise(2 + 2 * i);
+            REQUIRE(encoder.EncodeStereo(
+                std::move(frame),
+                static_cast<int64_t>(i + 1) * 11'111'111,
+                [&](const uint8_t*, size_t size, bool, int64_t) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    bytes += size;
+                },
+                [&](const VideoEncoder::FrameMetrics& metrics) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    encoded += metrics.frameDropped ? 0 : 1;
+                }));
+            encoder.FlushPendingFrames();
+        }
+        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(encoded == kPictures); // the floor costs no picture
+        return bytes;
+    };
+    const size_t off = bytesWith(0);
+    const size_t low = bytesWith(40);
+    [queue release];
+    [device release];
+    if (!hardware)
+    {
+        SKIP("no hardware encoder here; the software encoder need not know the setting");
+    }
+    INFO("bytes without the setting " << off << ", with 40 " << low);
+    CHECK(low > 0);
+    CHECK(low < off / 2);
+}
+
 TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-free metrics",
           "[video][encoder][videotoolbox]")
 {

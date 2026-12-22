@@ -39,6 +39,12 @@ struct ConfigValues
     // encoder_input formats; not with foveated encoding (its own kernel) and not for Quest Link. Read per frame, so it
     // can be changed while streaming. Unlike client_sharpening it costs the headset nothing.
     float encodeSharpening = 0.0f;
+    // encoder_min_qp: the lowest quantiser (QP) the encoder may use for any picture, 0 = off (the encoder's own choice),
+    // else 1 to 40. It is what holds single large pictures down: VideoToolbox keeps only an average, saves while the view
+    // is still and spends that at once when it moves. The average and its limit over a second stay as they are, and above
+    // the floor the rate control works as before. No limit in bytes: there is none in VideoToolbox (VideoEncoder.mm).
+    // Read when an encoder session starts; the encoder takes no change while it runs.
+    int encoderMinQp = 0;
     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
     // of handing them to the socket as one burst (an AP queue under contention drops a burst's

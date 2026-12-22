@@ -95,6 +95,7 @@ struct HelperState
     CodecCode codec = CodecCode::H265;
     ProfileCode profile = ProfileCode::Main;
     bool realTimeUnset = false;
+    int minQp = 0; // encoder_min_qp, 0 = none
 
     IOSurfaceRef surfaces[kMaxSlots] = {};
     CVPixelBufferRef pixelBuffers[kMaxSlots] = {};
@@ -509,6 +510,19 @@ InitStatus CreateSession()
     NSArray* limits = @[ @(peakBytesPerSecond), @(1.0) ];
     VTSessionSetProperty(s, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
 
+    // encoder_min_qp, at the same place as in the in-process session (VideoEncoder.mm says what it does).
+    if (g.minQp > 0)
+    {
+        const int32_t minQp = g.minQp;
+        CFNumberRef minQpRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &minQp);
+        const OSStatus minQpStatus = VTSessionSetProperty(s, kVTCompressionPropertyKey_MinAllowedFrameQP, minQpRef);
+        CFRelease(minQpRef);
+        if (minQpStatus != noErr)
+            LOGW("lowest quantiser %d not accepted (%d); single pictures are not held down", (int)minQp, (int)minQpStatus);
+        else
+            LOGI("lowest quantiser %d", (int)minQp);
+    }
+
     int32_t keyInterval = (int32_t)(g.keyframeIntervalSec * (g.fps > 0 ? g.fps : 1));
     SetNumberProp(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyInterval);
     double keyDur = (double)g.keyframeIntervalSec;
@@ -638,6 +652,7 @@ int main(int argc, char** argv)
         g.codec = init.codec;
         g.profile = init.profile;
         g.realTimeUnset = (init.flags & kInitFlagRealTimeUnset) != 0;
+        g.minQp = MinQpFromInitFlags(init.flags);
     }
     LOGI("Init: %s/%s %ux%u @%ufps %uMbps key=%us slots=%u preset=%u realtime=%s", CodecName(g.codec),
          g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,

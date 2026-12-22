@@ -173,6 +173,47 @@ TEST_CASE("Encoder helper Init carries encoder_realtime and refuses unknown flag
     CHECK_FALSE(DeserializeInit(realTimeUnset.data(), realTimeUnset.size() - 4, received));
 }
 
+TEST_CASE("Encoder helper Init carries encoder_min_qp, and nothing new without it", "[encoder_helper]")
+{
+    InitPayload sent;
+    sent.width = 3040;
+    sent.height = 1680;
+    sent.slotCount = 3;
+    InitPayload received;
+
+    // Off: the flags word is what it was before the setting, for both values of encoder_realtime.
+    CHECK(InitFlagsForMinQp(0) == 0u);
+    CHECK(InitFlagsForMinQp(-1) == 0u);
+    const std::vector<uint8_t> off = SerializeInit(sent);
+    sent.flags = kInitFlagRealTimeUnset | InitFlagsForMinQp(0);
+    CHECK(sent.flags == 1u);
+    REQUIRE(DeserializeInit(off.data(), off.size(), received));
+    CHECK(MinQpFromInitFlags(received.flags) == 0);
+
+    // On: the value arrives, and encoder_realtime beside it is untouched.
+    for (const int minQp : {1, 18, 40})
+    {
+        CAPTURE(minQp);
+        sent.flags = kInitFlagRealTimeUnset | InitFlagsForMinQp(minQp);
+        const std::vector<uint8_t> on = SerializeInit(sent);
+        CHECK(on.size() == off.size());
+        REQUIRE(DeserializeInit(on.data(), on.size(), received));
+        CHECK(MinQpFromInitFlags(received.flags) == minQp);
+        CHECK((received.flags & kInitFlagRealTimeUnset) != 0u);
+        sent.flags = InitFlagsForMinQp(minQp);
+        const std::vector<uint8_t> alone = SerializeInit(sent);
+        REQUIRE(DeserializeInit(alone.data(), alone.size(), received));
+        CHECK(MinQpFromInitFlags(received.flags) == minQp);
+        CHECK((received.flags & kInitFlagRealTimeUnset) == 0u);
+    }
+    CHECK(MinQpFromInitFlags(InitFlagsForMinQp(99)) == kHighestMinQp);
+
+    // A value no runtime sends fails the handshake.
+    sent.flags = static_cast<uint32_t>(kHighestMinQp + 1) << kInitFlagMinQpShift;
+    const std::vector<uint8_t> tooHigh = SerializeInit(sent);
+    CHECK_FALSE(DeserializeInit(tooHigh.data(), tooHigh.size(), received));
+}
+
 TEST_CASE("Encoder helper Init rejects payloads it cannot honour", "[encoder_helper]")
 {
     InitPayload valid;
