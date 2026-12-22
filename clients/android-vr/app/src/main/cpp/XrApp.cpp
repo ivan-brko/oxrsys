@@ -1189,6 +1189,7 @@ bool XrApp::CreateInstance(struct android_app* app)
     swapchainUpdateAvailable_ = hasExtension(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
     displayRefreshRateAvailable_ = hasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     compositionLayerSettingsAvailable_ = hasExtension(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    colourSpaceAvailable_ = hasExtension(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     const bool metaTouchControllerPlusAvailable =
         hasExtension(XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME);
     const bool picoControllerInteractionAvailable =
@@ -1224,6 +1225,10 @@ bool XrApp::CreateInstance(struct android_app* app)
     if (compositionLayerSettingsAvailable_)
     {
         extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    }
+    if (colourSpaceAvailable_)
+    {
+        extensions.push_back(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     }
     if (metaTouchControllerPlusAvailable)
     {
@@ -1344,6 +1349,12 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         xrSetPerformanceMetricsStateMETA_ = nullptr;
     }
+    if (colourSpaceAvailable_ && lab::Perf().colourSpace != lab::ColourSpace::NotAsked &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrEnumerateColorSpacesFB",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrEnumerateColorSpacesFB_))))
+    {
+        xrEnumerateColorSpacesFB_ = nullptr;
+    }
 #endif
 
     // Get the system (headset)
@@ -1443,6 +1454,13 @@ bool XrApp::CreateInstance(struct android_app* app)
              passthroughSupported_ ? 1 : 0,
              xrCreatePassthroughFB_ != nullptr ? 1 : 0,
              xrCreatePassthroughLayerFB_ != nullptr ? 1 : 0);
+    }
+
+    if (colourSpaceAvailable_ &&
+        XR_FAILED(xrGetInstanceProcAddr(instance_, "xrSetColorSpaceFB",
+                                        reinterpret_cast<PFN_xrVoidFunction*>(&xrSetColorSpaceFB_))))
+    {
+        xrSetColorSpaceFB_ = nullptr;
     }
 
     if (displayRefreshRateAvailable_)
@@ -5870,6 +5888,14 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
         UpdateShellPose();
     }
 
+#if OXRSYS_LAB
+    // Not at once: the first pictures of a scene may be black.
+    if (lab::Perf().yuvMatrix && !labYuvProbed_ && hasVideo && decodedFrameCount_ >= 120)
+    {
+        LabProbeYuvMatrix();
+    }
+#endif
+
     bool renderedAllEyes = true;
     for (int eye = 0; eye < 2; eye++)
     {
@@ -7650,6 +7676,7 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         {
             sessionRunning_ = true;
             LOGI("Session READY -> started");
+            TellColourSpace();
 #if OXRSYS_LAB
             LabApplyPerfSettings();
 #endif
@@ -7719,6 +7746,47 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
     }
 }
 
+// The pictures are BT.709 for every codec (the Mac's encoder says so in the stream). A runtime that is not told takes a
+// colour space of its own choice. The space belongs to the XrSession, and OpenXR does not say that xrEndSession keeps
+// it (the headset slept): told after every xrBeginSession, before the first frame. It changes the gamut only, not the
+// transfer curve. Whatever the runtime answers, the stream goes on.
+void XrApp::TellColourSpace()
+{
+    XrColorSpaceFB space = XR_COLOR_SPACE_REC709_FB;
+    const char* name = "rec709";
+    const char* prefix = "";
+#if OXRSYS_LAB
+    prefix = lab::TheRun().IsActive() ? "LAB " : "";
+    const lab::ColourSpace asked = lab::Perf().colourSpace;
+    if (asked != lab::ColourSpace::NotAsked)
+    {
+        LabLogColourSpaces();
+        name = lab::ColourSpaceName(asked);
+        space = asked == lab::ColourSpace::P3        ? XR_COLOR_SPACE_P3_FB
+                : asked == lab::ColourSpace::Rec2020 ? XR_COLOR_SPACE_REC2020_FB
+                                                     : XR_COLOR_SPACE_REC709_FB;
+    }
+    if (asked == lab::ColourSpace::Default)
+    {
+        LOGI("LAB colour space default: nothing set, the headset takes its own");
+        return;
+    }
+#endif
+    if (xrSetColorSpaceFB_ == nullptr)
+    {
+        LOGW("%scolour space %s not set: the runtime has no %s", prefix, name,
+             colourSpaceAvailable_ ? "xrSetColorSpaceFB" : XR_FB_COLOR_SPACE_EXTENSION_NAME);
+        return;
+    }
+    const XrResult result = xrSetColorSpaceFB_(session_, space);
+    if (XR_FAILED(result))
+    {
+        LOGW("%scolour space %s refused: result %d", prefix, name, static_cast<int>(result));
+        return;
+    }
+    LOGI("%scolour space %s set: result %d", prefix, name, static_cast<int>(result));
+}
+
 #if OXRSYS_LAB
 // ─── Lab records ─────────────────────────────────────────────────────────────
 
@@ -7774,6 +7842,139 @@ void XrApp::LabApplyPerfSettings()
             xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, thread);
         LOGI("LAB perf thread renderer-main: result %d", static_cast<int>(result));
     }
+}
+
+// ─── Lab word "colourspace" (LabPerf.h, XR_FB_color_space) ───────────────────
+
+static std::string LabColourSpaceText(XrColorSpaceFB space)
+{
+    const char* name = "?";
+    switch (space)
+    {
+    case XR_COLOR_SPACE_UNMANAGED_FB: name = "unmanaged"; break;
+    case XR_COLOR_SPACE_REC2020_FB: name = "rec2020"; break;
+    case XR_COLOR_SPACE_REC709_FB: name = "rec709"; break;
+    case XR_COLOR_SPACE_RIFT_CV1_FB: name = "rift_cv1"; break;
+    case XR_COLOR_SPACE_RIFT_S_FB: name = "rift_s"; break;
+    case XR_COLOR_SPACE_QUEST_FB: name = "quest"; break;
+    case XR_COLOR_SPACE_P3_FB: name = "p3"; break;
+    case XR_COLOR_SPACE_ADOBE_RGB_FB: name = "adobe_rgb"; break;
+    case XR_COLOR_SPACE_MAX_ENUM_FB: break;
+    }
+    return std::string(name) + "(" + std::to_string(static_cast<int>(space)) + ")";
+}
+
+// Draws the same points of the picture into two small images, once as the driver's RGB and once as the decoder's YUV
+// (GL_EXT_YUV_target: Y, Cb, Cr in r, g, b, not converted), and compares them. Neither image is sRGB, so the values
+// come back as they were sampled.
+void XrApp::LabProbeYuvMatrix()
+{
+    labYuvProbed_ = true;
+    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (extensions == nullptr || strstr(extensions, "GL_EXT_YUV_target") == nullptr)
+    {
+        LOGW("LAB yuv matrix: not measured, the driver has no GL_EXT_YUV_target");
+        return;
+    }
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {} // errors from before are not the probe's
+
+    static const char* const kSamplers[2][2] = {{"GL_OES_EGL_image_external_essl3", "samplerExternalOES"},
+                                                {"GL_EXT_YUV_target", "__samplerExternal2DY2YEXT"}};
+    std::array<uint8_t, lab::kYuvFitGrid * lab::kYuvFitGrid * 4> points[2] = {};
+    GLuint framebuffer = 0;
+    GLuint image = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glGenRenderbuffers(1, &image);
+    glBindRenderbuffer(GL_RENDERBUFFER, image);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, lab::kYuvFitGrid, lab::kYuvFitGrid);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, image);
+    bool read = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glViewport(0, 0, lab::kYuvFitGrid, lab::kYuvFitGrid);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
+    glBindVertexArray(blitVao_);
+    for (int raw = 0; raw < 2 && read; ++raw)
+    {
+        const std::string shader = std::string("#version 300 es\n#extension ") + kSamplers[raw][0] +
+            " : require\nprecision highp float;\nin vec2 vUV;\nout vec4 fragColor;\nuniform highp " +
+            kSamplers[raw][1] + " uTexture;\nuniform vec2 uMin;\nuniform vec2 uMax;\n"
+            "void main() { fragColor = vec4(texture(uTexture, mix(uMin, uMax, vUV)).rgb, 1.0); }\n";
+        const GLuint program = CreateBlitProgram(shader.c_str());
+        read = program != 0;
+        if (!read)
+        {
+            break;
+        }
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "uTexture"), 0);
+        glUniform2f(glGetUniformLocation(program, "uMin"), videoContentUMin_, videoContentVMin_);
+        glUniform2f(glGetUniformLocation(program, "uMax"), videoContentUMax_, videoContentVMax_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glReadPixels(0, 0, lab::kYuvFitGrid, lab::kYuvFitGrid, GL_RGBA, GL_UNSIGNED_BYTE, points[raw].data());
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    const GLenum error = glGetError();
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteRenderbuffers(1, &image);
+    if (!read || error != GL_NO_ERROR)
+    {
+        LOGW("LAB yuv matrix: not measured, the picture could not be read (GL error 0x%x)", error);
+        return;
+    }
+    const lab::YuvFit fit = lab::FitYuvMatrix(points[0].data(), points[1].data(), lab::kYuvFitGrid * lab::kYuvFitGrid);
+    LOGI("LAB yuv matrix: %s", fit.Describe().c_str());
+}
+
+// Lab word "colourspace": what the headset says about colours, once per start. The space of
+// XrSystemColorSpacePropertiesFB is the display's own; it does not tell which one the compositor takes for the pictures
+// of an app that sets none, and nothing else does.
+void XrApp::LabLogColourSpaces()
+{
+    if (labColourSpacesLogged_)
+    {
+        return;
+    }
+    labColourSpacesLogged_ = true;
+    if (!colourSpaceAvailable_)
+    {
+        LOGI("LAB colour spaces the headset lists: none, it has no XR_FB_color_space");
+        return;
+    }
+    XrSystemColorSpacePropertiesFB display = {XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB};
+    display.colorSpace = XR_COLOR_SPACE_MAX_ENUM_FB; // stays when the runtime does not fill it in
+    XrSystemProperties properties = {XR_TYPE_SYSTEM_PROPERTIES};
+    properties.next = &display;
+    const XrResult displayResult = xrGetSystemProperties(instance_, systemId_, &properties);
+    LOGI("LAB colour space of the display itself (not what the compositor takes for our pictures): %s, result %d",
+         XR_SUCCEEDED(displayResult) && display.colorSpace != XR_COLOR_SPACE_MAX_ENUM_FB
+             ? LabColourSpaceText(display.colorSpace).c_str() : "not given",
+         static_cast<int>(displayResult));
+
+    uint32_t count = 0;
+    std::vector<XrColorSpaceFB> spaces;
+    XrResult listResult = xrEnumerateColorSpacesFB_ != nullptr
+                              ? xrEnumerateColorSpacesFB_(session_, 0, &count, nullptr)
+                              : XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (XR_SUCCEEDED(listResult) && count > 0)
+    {
+        spaces.resize(count, XR_COLOR_SPACE_MAX_ENUM_FB);
+        listResult = xrEnumerateColorSpacesFB_(session_, count, &count, spaces.data());
+        spaces.resize(XR_SUCCEEDED(listResult) ? std::min<size_t>(count, spaces.size()) : 0);
+    }
+    std::string names;
+    for (const XrColorSpaceFB space : spaces)
+    {
+        names += (names.empty() ? "" : " ") + LabColourSpaceText(space);
+    }
+    LOGI("LAB colour spaces the headset lists: %s, result %d", names.empty() ? "none" : names.c_str(),
+         static_cast<int>(listResult));
 }
 
 int XrApp::LabReleasePrevious(void* context)

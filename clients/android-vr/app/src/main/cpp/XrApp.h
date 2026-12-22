@@ -28,6 +28,7 @@
 #include <SamplePhase.h>
 #include "LabRun.h"
 #include "LabSurface.h"
+#include "LabYuvFit.h"
 #if OXRSYS_LAB_MOTION
 #include "LabMotion.h"
 #endif
@@ -268,6 +269,9 @@ private:
     bool swapchainUpdateAvailable_ = false;
     bool displayRefreshRateAvailable_ = false;
     bool compositionLayerSettingsAvailable_ = false;
+    bool colourSpaceAvailable_ = false;
+    PFN_xrSetColorSpaceFB xrSetColorSpaceFB_ = nullptr;
+    void TellColourSpace(); // after each xrBeginSession
     bool serverFoveationEyeCentered_ = false;
     PFN_xrCreateFoveationProfileFB xrCreateFoveationProfileFB_ = nullptr;
     PFN_xrDestroyFoveationProfileFB xrDestroyFoveationProfileFB_ = nullptr;
@@ -628,6 +632,13 @@ private:
     void LabApplyPerfSettings();
     PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
     PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
+    // Lab word "yuvmatrix" (LabYuvFit.h): once per start, on the picture that is about to be drawn.
+    void LabProbeYuvMatrix();
+    bool labYuvProbed_ = false;
+    // Lab word "colourspace": what the headset says about colours, once per start.
+    void LabLogColourSpaces();
+    bool labColourSpacesLogged_ = false;
+    PFN_xrEnumerateColorSpacesFB xrEnumerateColorSpacesFB_ = nullptr;
     // P2 "fence": a GPU fence instead of glFinish before the previous picture goes back to the decoder. Returns the
     // fence's fd, or -1 after glFinish when no fence could be made. Called by AcquireFrame with this XrApp.
     static int LabReleasePrevious(void* app);

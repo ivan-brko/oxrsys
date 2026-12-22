@@ -28,6 +28,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -195,6 +196,19 @@ struct Options
     long audio_xruns = 0;       // the output runs dry while its buffer has fewer bursts than this
     long off_at = 0;            // the headset is taken off: the session goes to SYNCHRONIZED
     long on_at = 0;             // and put on again
+    // XR_FB_color_space.
+    long colour_ext = 1;        // the runtime has XR_FB_color_space; 2: it says so, but has no xrSetColorSpaceFB,
+                                // 3: no xrEnumerateColorSpacesFB
+    long colour_709 = 1;        // 0: it does not list REC709, and refuses it as the specification says
+    long colour_result = 0;     // xrSetColorSpaceFB gives this result
+    long colour_list_fails = 0; // 1: xrEnumerateColorSpacesFB fails
+    long colour_own = 6;        // the display's own space (XrSystemColorSpacePropertiesFB); -1: not filled in
+    long yuv_ext = 1;           // the GPU's driver has GL_EXT_YUV_target
+    long yuv_matrix = 709;      // the matrix it takes for samplerExternalOES: 709 or 601
+    long yuv_grey = 0;          // 1: the pictures have no colours
+    long yuv_error = 0;         // 1: glReadPixels fails
+    long focus_at = 0;          // the session becomes focused, loses the focus to the system menu and has it again
+    long wake_at = 0;           // the headset sleeps: the session stops, and is ready again before the next refresh
 } options;
 
 static std::string folder;
@@ -1622,6 +1636,9 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name)
     const auto found = functions.find(wanted);
     return (__eglMustCastToProperFunctionPointerType)(found != functions.end() ? found->second : (void*)AnyHandle);
 }
+static bool sourceIsRawYuv = false;    // the shader source last given samples the picture's YUV as it is
+static GLuint programInUse = 0;
+static GLenum glError = GL_NO_ERROR;
 void glActiveTexture(GLenum) {}
 void glAttachShader(GLuint, GLuint) {}
 void glBindBuffer(GLenum, GLuint) {}
@@ -1633,7 +1650,7 @@ void glBufferData(GLenum, GLsizeiptr, const void*, GLenum) {}
 void glClear(GLbitfield) {}
 void glClearColor(GLfloat, GLfloat, GLfloat, GLfloat) {}
 void glCompileShader(GLuint) {}
-GLuint glCreateProgram() { return 1; }
+GLuint glCreateProgram() { return sourceIsRawYuv ? 2 : 1; }
 GLuint glCreateShader(GLenum) { return 1; }
 void glDeleteBuffers(GLsizei, const GLuint*) {}
 void glDeleteFramebuffers(GLsizei, const GLuint*) {}
@@ -1673,13 +1690,52 @@ void glGetProgramiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
 void glGetShaderiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
 GLint glGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void glLinkProgram(GLuint) {}
-void glShaderSource(GLuint, GLsizei, const GLchar* const*, const GLint*) {}
+void glShaderSource(GLuint, GLsizei, const GLchar* const* source, const GLint*)
+{
+    sourceIsRawYuv = strstr(source[0], "__samplerExternal2DY2YEXT") != nullptr;
+}
 void glTexParameteri(GLenum, GLenum, GLint) {}
 void glUniform1f(GLint, GLfloat) {}
 void glUniform1i(GLint, GLint) {}
 void glUniform2f(GLint, GLfloat, GLfloat) {}
 void glUniformMatrix4fv(GLint, GLsizei, GLboolean, const GLfloat*) {}
-void glUseProgram(GLuint) {}
+void glUseProgram(GLuint program) { programInUse = program; }
+// Lab word "yuvmatrix": the points of a picture as YUV, or as the RGB this driver makes of them.
+const GLubyte* glGetString(GLenum)
+{
+    return (const GLubyte*)(options.yuv_ext ? "GL_OES_EGL_image_external_essl3 GL_EXT_YUV_target" : "GL_OES_EGL_image_external_essl3");
+}
+GLenum glGetError() { const GLenum error = glError; glError = GL_NO_ERROR; return error; }
+void glGenRenderbuffers(GLsizei n, GLuint* names) { Names(n, names); }
+void glBindRenderbuffer(GLenum, GLuint) {}
+void glRenderbufferStorage(GLenum, GLenum, GLsizei, GLsizei) {}
+void glFramebufferRenderbuffer(GLenum, GLenum, GLenum, GLuint) {}
+void glDeleteRenderbuffers(GLsizei, const GLuint*) {}
+GLenum glCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
+void glReadPixels(GLint, GLint, GLsizei width, GLsizei height, GLenum, GLenum, void* pixels)
+{
+    {
+        std::lock_guard<std::mutex> lock(gpu.mutex);
+        Log("FAKE glReadPixels %dx%d as %s, a picture bound %d, %ld refreshes", width, height,
+            programInUse == 2 ? "yuv" : "rgb", gpu.boundBuffer >= 0, refresh);
+    }
+    if (options.yuv_error)
+    {
+        glError = GL_INVALID_OPERATION;
+        return;
+    }
+    const bool bt709 = options.yuv_matrix == 709;
+    for (int i = 0; i < width * height; ++i)
+    {
+        const double y = 60 + i % 16 * 8, u = options.yuv_grey ? 0 : (i % 7 - 3) * 10, v = options.yuv_grey ? 0 : (i % 5 - 2) * 14;
+        const double raw[4] = {y, 128 + u, 128 + v, 255};
+        const double rgb[4] = {1.1644 * (y - 16) + (bt709 ? 1.7927 : 1.5960) * v,
+                               1.1644 * (y - 16) - (bt709 ? 0.2132 * u + 0.5329 * v : 0.3918 * u + 0.8130 * v),
+                               1.1644 * (y - 16) + (bt709 ? 2.1124 : 2.0172) * u, 255};
+        for (int c = 0; c < 4; ++c)
+            ((uint8_t*)pixels)[4 * i + c] = (uint8_t)std::lround(std::clamp((programInUse == 2 ? raw : rgb)[c], 0.0, 255.0));
+    }
+}
 void glVertexAttribPointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) {}
 void glViewport(GLint, GLint, GLsizei, GLsizei) {}
 }
@@ -1812,6 +1868,34 @@ static XrResult QueryMetric(XrSession, XrPath path, XrPerformanceMetricsCounterM
     return XR_SUCCESS;
 }
 static bool perfEnabled = false, threadEnabled = false;
+static bool colourEnabled = false;
+static long sessionBegins = 0;
+static std::vector<XrColorSpaceFB> ColourSpaces()
+{
+    std::vector<XrColorSpaceFB> spaces = {XR_COLOR_SPACE_REC2020_FB, XR_COLOR_SPACE_RIFT_CV1_FB, XR_COLOR_SPACE_QUEST_FB, XR_COLOR_SPACE_P3_FB};
+    if (options.colour_709) spaces.push_back(XR_COLOR_SPACE_REC709_FB);
+    return spaces;
+}
+static XrResult ListColourSpaces(XrSession session, uint32_t capacity, uint32_t* count, XrColorSpaceFB* spaces)
+{
+    if (session == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (options.colour_list_fails) return XR_ERROR_RUNTIME_FAILURE;
+    const std::vector<XrColorSpaceFB> known = ColourSpaces();
+    *count = (uint32_t)known.size();
+    if (capacity == 0) return XR_SUCCESS;
+    if (capacity < known.size()) return XR_ERROR_SIZE_INSUFFICIENT;
+    std::copy(known.begin(), known.end(), spaces);
+    return XR_SUCCESS;
+}
+static XrResult SetColourSpace(XrSession session, const XrColorSpaceFB space)
+{
+    Log("FAKE colour space %d asked for: session %s, begun %ld times, %ld refreshes", (int)space,
+        session == XR_NULL_HANDLE ? "missing" : "there", sessionBegins, refresh);
+    if (session == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (options.colour_result != 0) return (XrResult)options.colour_result;
+    const std::vector<XrColorSpaceFB> known = ColourSpaces();
+    return std::find(known.begin(), known.end(), space) != known.end() ? XR_SUCCESS : XR_ERROR_COLOR_SPACE_UNSUPPORTED_FB;
+}
 static int perfNoticesSent = 0;
 static std::atomic<int> nextThreadNumber{1000};
 extern "C" pid_t gettid(void)
@@ -1998,6 +2082,8 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrEnumeratePerformanceMetricsCounterPathsMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)EnumerateMetrics;
     if (wanted == "xrSetPerformanceMetricsStateMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)SetMetrics;
     if (wanted == "xrQueryPerformanceMetricsCounterMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)QueryMetric;
+    if (wanted == "xrEnumerateColorSpacesFB" && colourEnabled && options.colour_ext != 3) *function = (PFN_xrVoidFunction)ListColourSpaces;
+    if (wanted == "xrSetColorSpaceFB" && colourEnabled && options.colour_ext != 2) *function = (PFN_xrVoidFunction)SetColourSpace;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
@@ -2008,6 +2094,7 @@ XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, 
     if (options.surface_ext != 0) names.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
     if (options.surface_ext == 1) names.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
     if (options.meta_metrics) names.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+    if (options.colour_ext) names.push_back(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     *count = (uint32_t)names.size();
     for (uint32_t i = 0; i < capacity && i < *count; ++i)
     {
@@ -2017,6 +2104,9 @@ XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, 
 }
 XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance)
 {
+    std::string asked;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) asked += std::string(" ") + info->enabledExtensionNames[i];
+    Log("FAKE extensions asked for:%s", asked.c_str());
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
     {
         timespecEnabled |= strcmp(info->enabledExtensionNames[i], kExtensions[2]) == 0;
@@ -2025,8 +2115,10 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance
         surfaceKhrEnabled |= strcmp(info->enabledExtensionNames[i], XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME) == 0;
         surfaceFbEnabled |= strcmp(info->enabledExtensionNames[i], XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME) == 0;
         metricsEnabled |= strcmp(info->enabledExtensionNames[i], XR_META_PERFORMANCE_METRICS_EXTENSION_NAME) == 0;
+        colourEnabled |= strcmp(info->enabledExtensionNames[i], XR_FB_COLOR_SPACE_EXTENSION_NAME) == 0;
     }
     surfaceAsked = surfaceKhrEnabled;
+    if (colourEnabled) Log("FAKE colour space extension enabled");
     if (surfaceKhrEnabled || surfaceFbEnabled)
     {
         Log("FAKE surface extensions enabled: khr=%d fb=%d", surfaceKhrEnabled, surfaceFbEnabled);
@@ -2055,6 +2147,11 @@ XrResult xrGetSystemProperties(XrInstance, XrSystemId, XrSystemProperties* prope
         {
             ((XrSystemHandTrackingPropertiesEXT*)next)->supportsHandTracking = XR_TRUE;
         }
+        if (next->type == XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB)
+        {
+            if (!colourEnabled) return XR_ERROR_VALIDATION_FAILURE;
+            if (options.colour_own >= 0) ((XrSystemColorSpacePropertiesFB*)next)->colorSpace = (XrColorSpaceFB)options.colour_own;
+        }
     }
     return XR_SUCCESS;
 }
@@ -2081,7 +2178,7 @@ XrResult xrCreateSession(XrInstance, const XrSessionCreateInfo*, XrSession* sess
     return XR_SUCCESS;
 }
 XrResult xrDestroySession(XrSession) { return XR_SUCCESS; }
-XrResult xrBeginSession(XrSession, const XrSessionBeginInfo*) { return XR_SUCCESS; }
+XrResult xrBeginSession(XrSession, const XrSessionBeginInfo*) { ++sessionBegins; return XR_SUCCESS; }
 XrResult xrEndSession(XrSession) { return XR_SUCCESS; }
 XrResult xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* info, XrSpace* space) { *space = (XrSpace)(uintptr_t)(info->referenceSpaceType + 10); return XR_SUCCESS; }
 XrResult xrDestroySpace(XrSpace) { return XR_SUCCESS; }
@@ -2194,6 +2291,17 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
     if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
+    if (refresh == options.focus_at)
+    {
+        for (const XrSessionState state : {XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED,
+                                           XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED})
+            sessionStates.push_back(state);
+    }
+    if (refresh == options.wake_at)
+    {
+        for (const XrSessionState state : {XR_SESSION_STATE_STOPPING, XR_SESSION_STATE_IDLE, XR_SESSION_STATE_READY})
+            sessionStates.push_back(state);
+    }
     if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
     if (refresh == options.off_at)
     {
@@ -2470,7 +2578,8 @@ int main(int count, char** arguments)
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
         OPTION(meta_metrics),
         OPTION(audio), OPTION(audio_reverse), OPTION(audio_silent), OPTION(audio_ends_ms), OPTION(audio_bad_ms), OPTION(audio_lost_ms), OPTION(audio_lost_all), OPTION(audio_dead), OPTION(audio_stops_ms),
-        OPTION(audio_open_fails), OPTION(audio_xruns), OPTION(off_at), OPTION(on_at)};
+        OPTION(audio_open_fails), OPTION(audio_xruns), OPTION(off_at), OPTION(on_at),
+        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(yuv_ext), OPTION(yuv_matrix), OPTION(yuv_grey), OPTION(yuv_error), OPTION(focus_at), OPTION(wake_at)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

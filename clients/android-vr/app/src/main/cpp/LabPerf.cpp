@@ -38,6 +38,18 @@ int LevelOf(const std::string& name)
 
 bool TakeWord(const std::string& word, PerfOptions* options)
 {
+    if (word.rfind("colourspace=", 0) == 0)
+    {
+        for (const ColourSpace space : {ColourSpace::Default, ColourSpace::Rec709, ColourSpace::P3, ColourSpace::Rec2020})
+        {
+            if (word.substr(12) == ColourSpaceName(space))
+            {
+                options->colourSpace = space;
+                return true;
+            }
+        }
+        return false;
+    }
     if (word.rfind("cpu=", 0) == 0 || word.rfind("gpu=", 0) == 0)
     {
         const int level = LevelOf(word.substr(4));
@@ -74,6 +86,7 @@ bool TakeWord(const std::string& word, PerfOptions* options)
                  : word == "samplephase" ? &options->samplePhase
                  : word == "allow3dof" ? &options->allow3dof
                  : word == "audioexclusive" ? &options->audioExclusive
+                 : word == "yuvmatrix" ? &options->yuvMatrix
                  : word == "p3"     ? &options->thread
                                     : nullptr;
     if (flag == nullptr)
@@ -98,6 +111,19 @@ const char* PerfLevelName(int level)
     }
 }
 
+const char* ColourSpaceName(ColourSpace space)
+{
+    switch (space)
+    {
+    case ColourSpace::Default: return "default";
+    case ColourSpace::Rec709: return "rec709";
+    case ColourSpace::P3: return "p3";
+    case ColourSpace::Rec2020: return "rec2020";
+    case ColourSpace::NotAsked: break;
+    }
+    return "unset";
+}
+
 std::string PerfOptions::Describe() const
 {
     std::string text;
@@ -113,6 +139,8 @@ std::string PerfOptions::Describe() const
     if (samplePhase) add("samplephase");
     if (allow3dof) add("allow3dof");
     if (audioExclusive) add("audioexclusive");
+    if (yuvMatrix) add("yuvmatrix");
+    if (colourSpace != ColourSpace::NotAsked) add(std::string("colourspace=") + ColourSpaceName(colourSpace));
     if (latchLeadMs >= 0) add("lead=" + std::to_string(latchLeadMs));
     return text.empty() ? "none" : text;
 }
