@@ -55,7 +55,8 @@ class Colour(ClientTest):
                 self.assertEqual(self.said(out), [start + SET])
                 self.assertStreamed(out)
                 if not order:
-                    self.assertNotIn("LAB", out.log)
+                    self.assertEqual(re.findall("LAB.*", out.log),
+                                     [] if normal else ["LAB everyday: samplephase on (no accepted order)"])
         self.assertIn("LAB perf options refused: unknown word 'colourspace=srgb'; none used", out.log)
 
     def test_no_other_extension(self):
