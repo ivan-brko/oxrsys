@@ -171,6 +171,12 @@ class Perf(ClientTest):
         self.assertNotIn("FAKE thread type", out.log)
         self.assertSafe(out)
 
+    def test_exclusive_sound(self):
+        for text, exclusive in (("fence", 0), ("audioexclusive", 1)):
+            out = self.run_with(text, refreshes=144, real_time=1, audio=1)
+            self.assertIn(f"LAB perf options: {text}\n", out.log)
+            self.assertIn(f"low_latency=1 exclusive={exclusive}\n", out.log)
+
 
 if __name__ == "__main__":
     unittest.main()
