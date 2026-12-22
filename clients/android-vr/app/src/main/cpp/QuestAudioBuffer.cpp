@@ -217,7 +217,7 @@ bool JitterBuffer::TryStart(size_t frames)
     // A block has just arrived: with this level the next one finds the margin in the buffer.
     const int64_t wanted = marginFrames_ + lastBlockFrames_.load(std::memory_order_relaxed);
     const auto level = static_cast<int64_t>(written - read_);
-    if (level == 0 || level < wanted)
+    if (level == 0 || level < wanted || tailFrames_ > 0) // the last sound still fades: a start now would cut it off
     {
         return false;
     }

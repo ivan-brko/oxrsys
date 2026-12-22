@@ -28,8 +28,9 @@ struct BufferSettings
     int64_t marginFrames = FramesFromMs(10);
     int64_t maxMarginFrames = FramesFromMs(30);
     // It comes down again by a step each time that so much was played without a block that needed it: one that came
-    // when the level had fallen below the reserve.
-    int64_t quietFrames = FramesFromMs(30'000);
+    // when the level had fallen below the reserve. Slowly, so that it still covers pauses that come once in a minute or
+    // two: with 30 s nearly each of them would make a gap again.
+    int64_t quietFrames = FramesFromMs(300'000);
     int64_t lowerStepFrames = FramesFromMs(1);
     int64_t reserveFrames = FramesFromMs(5);
     // More than this above the margin, for a whole window, is a backlog after a stall. It is skipped at once: the speed

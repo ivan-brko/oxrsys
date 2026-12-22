@@ -448,24 +448,53 @@ TEST_CASE("Pauses that the margin does cover raise it, and it stays", "[audio][u
     CHECK(stats.underruns <= early.underruns + 2);
 }
 
-TEST_CASE("One late block in ten minutes: the margin comes down again", "[audio][underrun]")
+TEST_CASE("One late block: the margin comes down again, a millisecond in five minutes", "[audio][underrun]")
 {
     Link link;
+    link.burstFrames = 240; // for the speed of the test
     link.Run(10.0);
     link.DelayNextBlock(0.025);
     link.Run(20.0);
     const float raisedMs = link.buffer->Stats().marginMs;
     REQUIRE(raisedMs > 20.0f);
-    // Slowly: a millisecond in 30 s.
-    link.Run(60.0);
+    REQUIRE(raisedMs < 26.0f);
+    link.Run(600.0);
     CHECK(link.buffer->Stats().marginMs <= raisedMs - 1.9f);
-    CHECK(link.buffer->Stats().marginMs >= raisedMs - 3.1f);
-    link.Run(510.0);
+    CHECK(link.buffer->Stats().marginMs >= raisedMs - 2.1f);
+    link.Run(15 * 300.0);
     CHECK(link.buffer->Stats().marginMs == 10.0f);
     CHECK(link.buffer->Stats().underruns == 1);
     link.ForgetLatency();
     link.Run(10.0);
-    CHECK(std::abs(link.MeanLatencyMs() - 15.5) < 1.0);
+    // As without a late block, and the burst is 3 ms longer.
+    CHECK(std::abs(link.MeanLatencyMs() - 18.5) < 1.0);
+}
+
+TEST_CASE("Rare pauses that the margin covers make a gap only once or twice in an hour", "[audio][underrun]")
+{
+    // 25 ms, at random times, on average every 100 s.
+    for (const uint32_t seed : {1u, 2u, 3u})
+    {
+        std::mt19937 random(seed);
+        std::exponential_distribution<double> wait(1.0 / 100.0);
+        Link link;
+        link.burstFrames = 240;
+        link.Run(10.0);
+        link.ForgetLatency();
+        int pauses = 0;
+        for (double left = 3600.0; left > 0.0; ++pauses)
+        {
+            const double next = std::min(left, 0.5 + wait(random));
+            link.Run(next);
+            link.DelayNextBlock(0.025);
+            left -= next;
+        }
+        const BufferStats stats = link.buffer->Stats();
+        CAPTURE(seed, pauses, stats.underruns, stats.marginMs, link.MeanLatencyMs());
+        CHECK(pauses > 20);
+        CHECK(stats.underruns >= 1);
+        CHECK(stats.underruns <= 3);
+    }
 }
 
 TEST_CASE("The gap of an underrun fades: no click", "[audio][underrun]")
@@ -519,6 +548,90 @@ TEST_CASE("Sound that was left out for a full buffer makes no click", "[audio][u
             CHECK(link.latencyMaxS * 1000.0 < 18.0 + 21.4);
         }
     }
+}
+
+TEST_CASE("Sound that comes back while the last one still fades cuts nothing off", "[audio][underrun]")
+{
+    // The late blocks come at each time within the 2.5 ms fade, and some before and after it.
+    const std::vector<float> block(2 * 512, 0.25f);
+    std::vector<float> out(2 * 24);
+    int within = 0;
+    for (int wait = 0; wait < 10; ++wait)
+    {
+        auto buffer = std::make_unique<JitterBuffer>();
+        float previous = 0.0f;
+        float largestStep = 0.0f;
+        const auto read = [&] {
+            buffer->Read(out.data(), 24); // half a millisecond
+            for (size_t frame = 0; frame < 24; ++frame)
+            {
+                largestStep = std::max(largestStep, std::abs(out[2 * frame] - previous));
+                previous = out[2 * frame];
+            }
+        };
+        const auto write = [&](int blocks) {
+            for (int number = 0; number < blocks; ++number)
+            {
+                buffer->Write(block.data(), 512, 1);
+            }
+        };
+        write(2);
+        for (int round = 0; round < 1000; ++round)
+        {
+            read();
+            write((round + 1) * 24 / 512 - round * 24 / 512);
+        }
+        REQUIRE(previous > 0.24f);
+        while (buffer->Stats().underruns == 0)
+        {
+            read();
+        }
+        for (int more = 0; more < wait; ++more)
+        {
+            read();
+        }
+        within += previous > 0.0f ? 1 : 0;
+        write(4);
+        for (int more = 0; more < 40; ++more)
+        {
+            read();
+        }
+        CAPTURE(wait, largestStep);
+        CHECK(previous > 0.24f);
+        CHECK(largestStep < 0.25f / 100.0f);
+    }
+    CHECK(within >= 3);
+}
+
+TEST_CASE("When sound is missing further on, what is left before it fades out and is not played", "[audio][underrun]")
+{
+    auto buffer = std::make_unique<JitterBuffer>();
+    const std::vector<float> block(2 * 1024, 0.25f);
+    std::vector<float> out(2 * 256);
+    for (int round = 0; round < 100; ++round)
+    {
+        buffer->Write(block.data(), 1024, 1);
+        for (int read = 0; read < 4; ++read)
+        {
+            buffer->Read(out.data(), 256);
+        }
+    }
+    REQUIRE(out[2 * 255] > 0.24f);
+    // The device stands still for a second, and the ring overflows.
+    for (int number = 0; number < 47; ++number)
+    {
+        buffer->Write(block.data(), 1024, 1);
+    }
+    REQUIRE(buffer->Stats().droppedFrames > 0);
+    buffer->Read(out.data(), 256);
+    float previous = 0.25f;
+    for (size_t frame = 0; frame < 256; ++frame)
+    {
+        CHECK(std::abs(out[2 * frame] - previous) < 0.25f / 100.0f);
+        previous = out[2 * frame];
+    }
+    CHECK(previous == 0.0f); // 5 ms, not the third of a second that the ring holds
+    CHECK(buffer->Stats().skippedFrames > 14 * 1024);
 }
 
 TEST_CASE("The sound comes up slowly at a connection and after a long stop, and at once after a gap", "[audio]")

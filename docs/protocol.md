@@ -322,10 +322,10 @@ socket and threads on both sides, so no thread of the video, tracking or control
 share the USB link with them (about 3 Mbit/s of it). What that costs the video is not measured yet.
 
 The client holds back about 10 ms at the emptiest point of its buffer. After a block came late it raises
-that, to at most 30 ms, and lowers it again by 1 ms for every 30 s in which nothing needed it. Pauses of
-the link that 30 ms do not cover make a gap and do not raise it. The client plays up to 0.5 % faster or
-slower to follow the Mac's audio clock. The sound comes up over half a second when a connection starts
-and after a stop of more than a second. The client uses AAudio's shared mode. Its log
+that, to at most 30 ms, and lowers it again by 1 ms for every five minutes in which nothing needed it.
+Pauses of the link that 30 ms do not cover make a gap and do not raise it. The client plays up to 0.5 %
+faster or slower to follow the Mac's audio clock. The sound comes up over half a second when a
+connection starts and after a stop of more than a second. The client uses AAudio's shared mode. Its log
 line `Headset audio: low_ms=...` (every 10 s) has the buffer level, clock drift, underruns, and how much
 later the sound is heard than the picture of the same moment is seen.
 
