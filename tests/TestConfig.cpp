@@ -65,6 +65,7 @@ passthrough_enabled = true
 app_alpha_blend_passthrough = true
 occlusion_mode = "environment_depth"
 headset_audio = true
+headset_audio_mute_mac = false
 wifi_peer_to_peer = true
 
 [spatial]
@@ -102,6 +103,7 @@ quest_logcat = yes
     CHECK(values.appAlphaBlendPassthrough == true);
     CHECK(values.occlusionMode == "environment_depth");
     CHECK(values.headsetAudio == true);
+    CHECK(values.headsetAudioMuteMac == false);
     CHECK(values.wifiPeerToPeer == true);
     CHECK(values.spatialEnabled == true);
     CHECK(values.spatialAnchors == true);

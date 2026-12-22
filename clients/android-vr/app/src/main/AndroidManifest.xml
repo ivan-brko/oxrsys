@@ -22,7 +22,7 @@
         android:required="true" />
     <uses-feature
         android:name="android.hardware.vr.headtracking"
-        android:required="true"
+        android:required="${oxrsysHeadtrackingRequired}"
         android:version="1" />
     <uses-feature
         android:name="oculus.software.handtracking"
@@ -45,7 +45,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name">
+        android:label="${oxrsysLabel}">
 
         <meta-data
             android:name="com.oculus.supportedDevices"

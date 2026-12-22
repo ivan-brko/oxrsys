@@ -921,6 +921,8 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
                      totals.periods, totals.busy.count() / 1000000, totals.elapsed.count() / 1000000);
     }
 
+    headsetAudio_.Stop();
+
     const bool wasConnected = state_.load() == State::Connected;
     InvalidateCallbackAccess();
     running_.store(false);
@@ -1244,8 +1246,10 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
     // fail-closed until a valid app depth layer, headset depth, or scene mesh
     // source is connected to the compositor path.
     // Spatial flags remain fail-closed until a real backend is attached.
-    // Headset audio is part of the wire protocol, but the stream is advertised
-    // only once an actual capture/playback path is attached.
+    if (reliableControlTransport && headsetAudio_.Running())
+    {
+        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_HEADSET_AUDIO; // USB ADB only
+    }
 
     announce.audioPort = oxr::protocol::AUDIO_PORT;
     announce.foveatedEncodingPreset = foveationPreset;
@@ -1392,6 +1396,7 @@ bool StreamingServer::StartUsbTcpListeners()
         return false;
     }
 
+    StartHeadsetAudio(); // before the control thread, which announces it
     tcpControlThread_ = std::thread(&StreamingServer::TcpControlThread, this);
     tcpVideoThread_ = std::thread(&StreamingServer::TcpVideoThread, this);
     tcpTrackingThread_ = std::thread(&StreamingServer::TcpTrackingThread, this);
@@ -1410,6 +1415,24 @@ bool StreamingServer::StartUsbTcpListeners()
                   oxr::protocol::TRACKING_PORT,
                   oxrsys::runtime_socket::IsValid(tcpSpatialListenSocket_) ? "/9948" : "");
     return true;
+}
+
+void StreamingServer::StartHeadsetAudio()
+{
+    const ConfigValues config = Config::Get().GetValues();
+    if (!config.headsetAudio)
+    {
+        return;
+    }
+    const SocketHandle listenSocket = CreateLoopbackListener(oxr::protocol::AUDIO_PORT);
+    if (!oxrsys::runtime_socket::IsValid(listenSocket))
+    {
+        spdlog::warn("Headset audio: localhost port {} unavailable; continuing without sound in the headset",
+                     oxr::protocol::AUDIO_PORT);
+        return;
+    }
+    headsetAudio_.Start(listenSocket, config.headsetAudioMuteMac);
+    spdlog::info("Headset audio: waiting for a headset on localhost port {}", oxr::protocol::AUDIO_PORT);
 }
 
 void StreamingServer::SendUsbDisconnectBestEffort()
@@ -2035,7 +2058,7 @@ void StreamingServer::EncodeThread()
                         stats.passthroughEnabled && stats.passthroughSupported;
                     stats.occlusionMode = "off";
                     stats.spatialEnabled = false;
-                    stats.headsetAudio = false;
+                    stats.headsetAudio = server->headsetAudio_.HeadsetListens();
                     stats.serverPipelineLatencyMs = server->serverPipelineLatencyMs_.load();
                     stats.clientPipelineLatencyMs = server->clientPipelineLatencyMs_.load();
                     stats.clientReceiveToSubmitMs = server->clientReceiveToSubmitMs_.load();

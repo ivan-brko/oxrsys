@@ -21,7 +21,7 @@
 
 - [x] Play headset haptic commands on visionOS for paired spatial controllers.
 - [ ] Play headset haptic commands on the simulator clients.
-- [ ] Implement headset audio capture, transport, and playback.
+- [ ] Validate headset audio over USB ADB on hardware, offer it in Home, and add it to Wi-Fi.
 - [ ] Implement spatial anchors, scene queries, and persistence.
 - [ ] Implement environment-depth and scene-mesh occlusion.
 

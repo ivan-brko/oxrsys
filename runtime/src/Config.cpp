@@ -729,6 +729,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         {
             values.headsetAudio = ParseBool(value);
         }
+        else if (key == "headset_audio_mute_mac")
+        {
+            values.headsetAudioMuteMac = ParseBool(value);
+        }
         else if (key == "enabled")
         {
             values.spatialEnabled = ParseBool(value);
@@ -883,7 +887,7 @@ bool Config::ReloadIfChangedLocked(bool force)
         uint32_t baseEyeHeight = 0;
         RenderBaseEyeResolution(newValues, baseEyeWidth, baseEyeHeight);
         spdlog::info(
-            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} realtime={} input={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
+            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} realtime={} input={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} audio_mute_mac={} quest_logcat={})",
             configFilePath,
             newValues.runtimeEnabled,
             newValues.bitrateMbps,
@@ -916,6 +920,7 @@ bool Config::ReloadIfChangedLocked(bool force)
             newValues.spatialScene,
             newValues.spatialPersistence,
             newValues.headsetAudio,
+            newValues.headsetAudioMuteMac,
             newValues.questLogcat);
     }
 
@@ -1055,7 +1060,7 @@ void Config::SetupLogging()
     spdlog::info("OXRSys Runtime starting (config from {})", configFilePath);
     spdlog::info("  runtime_enabled={} file_logging={} quest_logcat={}",
                   values_.runtimeEnabled, values_.fileLogging, values_.questLogcat);
-    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} realtime={} input={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
+    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} realtime={} input={} transport={} usb_only={} wifi_peer_to_peer={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} audio_mute_mac={}",
                   values_.renderDevice, baseEyeWidth, baseEyeHeight,
                   values_.bitrateMbps, values_.fovDegrees, values_.refreshRateHz,
                   values_.resolutionScale, values_.dynamicResolutionMinScale,
@@ -1067,7 +1072,7 @@ void Config::SetupLogging()
                   values_.abrMode, values_.passthroughEnabled,
                   values_.appAlphaBlendPassthrough, values_.occlusionMode,
                   values_.spatialEnabled, values_.spatialAnchors, values_.spatialScene,
-                  values_.spatialPersistence, values_.headsetAudio);
+                  values_.spatialPersistence, values_.headsetAudio, values_.headsetAudioMuteMac);
 }
 
 // ─── Quest logcat capture ────────────────────────────────────────────────────

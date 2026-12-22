@@ -112,7 +112,8 @@ struct ConfigValues
     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
     bool appAlphaBlendPassthrough = false; // Advertise OpenXR alpha blend for explicit MR apps
     std::string occlusionMode = "off"; // "off", "scene_mesh", "environment_depth"
-    bool headsetAudio = false;       // Stream server audio to the headset
+    bool headsetAudio = false;       // Play the application's sound in the headset (USB ADB only)
+    bool headsetAudioMuteMac = true; // Ask the application to silence its own output meanwhile
 
     bool spatialEnabled = false;
     bool spatialAnchors = false;

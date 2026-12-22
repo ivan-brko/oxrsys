@@ -89,11 +89,11 @@ ADB reverse streaming and USB network (`usb_ncm`) do not require an Android `Usb
 ## Display Refresh
 
 The runtime announces the preferred display refresh selected in Home/config. The Android client
-requests that value through `XR_FB_display_refresh_rate` when the extension is available, reads the
-active headset rate again immediately before `ClientConnect`, then reports that value in
-`ClientConnect.refreshRateHz`. Home exposes `60`, `72`, `80`, `90`, and `120` Hz. Client and server
-logs include the requested/server target and the active/negotiated rate so USB cadence mismatches can
-be diagnosed from logs.
+requests that value through `XR_FB_display_refresh_rate` when the extension is available, holds
+`ClientConnect` until the requested rate is active or 500 ms have passed, then reports the active
+headset rate in `ClientConnect.refreshRateHz`. Home exposes `60`, `72`, `80`, `90`, and `120` Hz.
+Client and server logs include the requested/server target and the active/negotiated rate so USB
+cadence mismatches can be diagnosed from logs.
 
 The repository still keeps a build-configured fallback used before a server is discovered. The
 default value is `72`, and you can override it per build with a Gradle property:
@@ -322,7 +322,7 @@ default network and the notice clears on its own.
 - Runtime ABR full mode can reconfigure the encoded stream resolution over USB TCP through `StreamConfigUpdate/Ack` without resizing the OpenXR application's swapchains.
 - The client applies frame-exact render poses for projection submission so headset compositor reprojection has the pose used to render the displayed frame, and can reuse short missing-frame gaps with bounded client reprojection.
 - Dynamic client foveation, shader upscaling, foveated-encoding decompression, app-requested passthrough during streaming, and encoded-resolution reconfiguration are present as evolving paths and should be validated regularly on hardware.
-- Headset speaker audio has protocol fields reserved, but the Quest client does not yet play a runtime audio stream.
+- The client plays the application's sound over USB ADB with low-latency AAudio when the runtime has `headset_audio` on (`adb reverse tcp:9947 tcp:9947`; see `docs/protocol.md`, Audio Stream). It still needs on-headset validation, and there is no sound over WiFi.
 
 ## Known Limits
 

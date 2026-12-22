@@ -25,6 +25,7 @@
 #include "PhaseLock.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
+#include "HeadsetAudio.h"
 #include "KeepWarm.h"
 #include "KeyframeRequestPolicy.h"
 #include "NackRetransmitCache.h"
@@ -552,6 +553,7 @@ private:
     void ReleaseIdleSleepAssertion();
     static void RecordEncodedFrame(const EncodedVideoFrame& frame, const VideoEncoder::FrameMetrics& metrics);
     bool StartUsbTcpListeners();
+    void StartHeadsetAudio();
     void SendUsbDisconnectBestEffort();
     void SendWifiDisconnectBestEffort();
     bool WifiDiscoveryHeld() const;
@@ -671,6 +673,7 @@ private:
     std::thread samplePhaseThread_;
     // keep_cpu_warm_pct (lab): the duty-cycle thread, from the end of a successful Start to the start of Stop.
     oxrsys::keep_warm::Worker keepWarm_;
+    oxrsys::headset_audio::Server headsetAudio_{oxrsys::headset_audio::ApplicationQueue()};
     std::atomic<bool> running_{false};
     StreamingFrameQueue frameQueue_;
     std::shared_ptr<PacketDispatchState> packetDispatchState_;
