@@ -24,6 +24,8 @@ add_library(oxrsys_runtime SHARED
     src/PhaseLock.cpp
     src/HeadsetAudio.cpp
     src/KeepWarm.cpp
+    src/GpuSteady.cpp
+    src/GpuSteadyMetal.mm
     src/LinkServer.cpp
     src/LinkHomeBridge.cpp
     src/LinkUsbTransport.cpp

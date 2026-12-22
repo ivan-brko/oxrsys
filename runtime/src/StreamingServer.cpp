@@ -843,6 +843,11 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
                      oxrsys::keep_warm::kPeriod.count() / 1000,
                      oxrsys::keep_warm::BusyPerPeriod(config.keepCpuWarmPct).count() / 1000);
     }
+    // keep_gpu_steady: last for the same reason. Only a waiting thread until the first picture is sent.
+    if (config.keepGpuSteady)
+    {
+        gpuSteady_.Start(oxrsys::gpu_steady::MakeMetalChip(), oxrsys::gpu_steady::ReadMacConditions);
+    }
     return true;
 }
 
@@ -912,6 +917,8 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         spdlog::info("LAB keepwarm stopped pct={} periods={} busy_ms={} elapsed_ms={}", keepWarm_.Pct(),
                      totals.periods, totals.busy.count() / 1000000, totals.elapsed.count() / 1000000);
     }
+
+    gpuSteady_.Stop(); // likewise; nothing to do when it never started
 
     headsetAudio_.Stop();
 
@@ -4358,6 +4365,10 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         // in part and that the headset still showed, makes the lock leave real misses out (at most refreshes - 1 per
         // report, see PhaseLock Use).
         phaseLock_->NoteSent(frame.timestampNs);
+    }
+    if (sent && gpuSteady_.Running())
+    {
+        gpuSteady_.OnPicture(targetRefreshRateHz_.load());
     }
     if (frame.labToken != 0)
     {

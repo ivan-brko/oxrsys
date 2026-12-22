@@ -611,6 +611,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.phaseSyncLateLimitUs = std::clamp(val, 500, 20000);
             }
         }
+        else if (key == "keep_gpu_steady")
+        {
+            values.keepGpuSteady = ParseBool(value);
+        }
         else if (key == "keep_cpu_warm_pct")
         {
             int val;

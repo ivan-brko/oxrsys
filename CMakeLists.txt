@@ -252,6 +252,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestHeadsetAudio.cpp
     tests/TestSoundOverStall.cpp
     tests/TestKeepWarm.cpp
+    tests/TestGpuSteady.cpp
     tests/TestQuestAudioBuffer.cpp
     tests/TestSamplePhase.cpp
     tests/TestRefreshRate.cpp
@@ -291,6 +292,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/PhaseLock.cpp
     runtime/src/HeadsetAudio.cpp
     runtime/src/KeepWarm.cpp
+    runtime/src/GpuSteady.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
     runtime/src/VulkanDispatch.cpp

@@ -802,6 +802,23 @@ TEST_CASE("Config parser reads phase_sync_late_limit_us, 2000 by default, and cl
     CHECK(limit("phase_sync_late_limit_us = late") == 2000);
 }
 
+TEST_CASE("Config parser reads keep_gpu_steady, off by default, and it changes nothing else", "[config][gpusteady]")
+{
+    const auto parsed = [](const std::string& line) {
+        std::istringstream input("[streaming]\nbitrate_mbps = 50\nkeep_cpu_warm_pct = 50\n" + line + "\n");
+        return ParseConfigToml(input);
+    };
+    CHECK_FALSE(ConfigValues{}.keepGpuSteady);
+    CHECK_FALSE(parsed("").keepGpuSteady);
+    CHECK_FALSE(parsed("keep_gpu_steady = false").keepGpuSteady);
+    CHECK_FALSE(parsed("keep_gpu_steady = maybe").keepGpuSteady);
+    CHECK(parsed("keep_gpu_steady = true").keepGpuSteady);
+
+    ConfigValues expected = parsed("");
+    expected.keepGpuSteady = true;
+    CHECK((parsed("keep_gpu_steady = true") == expected));
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

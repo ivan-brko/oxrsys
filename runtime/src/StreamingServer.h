@@ -25,6 +25,7 @@
 #include "PhaseLock.h"
 #include "PictureSizes.h"
 #include "RuntimeSockets.h"
+#include "GpuSteady.h"
 #include "GraphicsTypes.h"
 #include "HeadsetAudio.h"
 #include "KeepWarm.h"
@@ -674,6 +675,8 @@ private:
     std::thread samplePhaseThread_;
     // keep_cpu_warm_pct (lab): the duty-cycle thread, from the end of a successful Start to the start of Stop.
     oxrsys::keep_warm::Worker keepWarm_;
+    // keep_gpu_steady: as long as keepWarm_; it runs only while the video send thread reports pictures.
+    oxrsys::gpu_steady::Worker gpuSteady_;
     oxrsys::headset_audio::Server headsetAudio_{oxrsys::headset_audio::ApplicationQueue()};
     std::atomic<bool> running_{false};
     StreamingFrameQueue frameQueue_;

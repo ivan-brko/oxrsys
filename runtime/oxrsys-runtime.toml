@@ -130,6 +130,14 @@ phase_sync_late_limit_us = 2000
 # and late refreshes. Costs that much of one core. The log shows "LAB keepwarm pct=N" when it starts. 0 = off (1-100).
 keep_cpu_warm_pct = 0
 
+# Keep the clock of the Mac's graphics chip steady while pictures are being sent. Between two pictures the chip is idle
+# and macOS changes its clock many times a second, so the same picture takes now 1 ms, now 3. With true the runtime
+# gives the chip one very small command after the other (one core of the chip). Costs power, about 9 to 12 W more on an
+# M3 Pro: the Mac gets warmer and its fan may be heard. Rests when no pictures are sent, on battery, in Low Power Mode,
+# when macOS reports serious heat, and when the application misses its rate. The log says "GpuSteady: ..." at every
+# start and stop and every 10 s with its share. Not with Quest Link. Applies when the stream starts.
+keep_gpu_steady = false
+
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
 # that read instead of a random 0-2.8 ms before it. Without such a client nothing is sent. Re-read every frame.
