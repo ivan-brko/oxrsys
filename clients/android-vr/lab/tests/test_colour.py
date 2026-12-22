@@ -2,7 +2,7 @@
 """What the headset is told that the pictures' colours mean (XR_FB_color_space): BT.709 in every start, in the normal client
 too, after every session begin and before the first frame. The lab word colourspace=default|rec709|p3|rec2020 (LabPerf.h)
 says something else, or nothing (default), and logs what the headset says about colours. Whatever the runtime answers,
-the stream goes on. FAKE_HEADSET: a build with records; FAKE_NORMAL: the normal build."""
+the stream goes on. Also the lab word yuvmatrix (LabYuvFit.h). FAKE_HEADSET: a build with records; FAKE_NORMAL: the normal build."""
 import os
 import re
 import unittest
@@ -161,6 +161,45 @@ class Colour(ClientTest):
         out = self.run_with("surface", refreshes=600)
         self.assertIn("LAB surface: the decoder writes into the surface swapchain", out.log)
         self.assertEqual(self.asked(out), [(2, "there", 1, 0)])
+
+    def matrix(self, out):
+        """(what the client says of the driver's matrix, the reads of picture points: kind, refreshes so far)."""
+        reads = re.findall(r"^FAKE glReadPixels 16x16 as (\w+), a picture bound 1, (\d+) refreshes$", out.log, re.M)
+        self.assertEqual(len(reads), out.log.count("FAKE glReadPixels"))
+        return re.findall(r"LAB yuv matrix: (.*)", out.log), [(kind, int(at)) for kind, at in reads]
+
+    def test_the_drivers_matrix_is_measured_once(self):
+        # Also with a second connection, which counts its pictures from 0 again.
+        for matrix, other in ((709, 601), (601, 709)):
+            with self.subTest(matrix):
+                out = self.run_with("yuvmatrix", yuv_matrix=matrix, refreshes=600, drop_at=300)
+                self.assertIn("LAB perf options: yuvmatrix", out.log)
+                (said,), reads = self.matrix(out)
+                self.assertTrue(said.startswith(f"bt{matrix} fits, "), said)
+                errors = dict(re.findall(r"bt(\d+) ([\d.]+) \(limited\)", said))
+                self.assertLess(float(errors[str(matrix)]), 1)
+                self.assertGreater(float(errors[str(other)]), 3)
+                self.assertEqual([kind for kind, _ in reads], ["rgb", "yuv"])
+                self.assertEqual(reads[0][1], reads[1][1])
+                self.assertGreaterEqual(reads[0][1], 120)
+                self.assertLess(reads[0][1], 200)
+                self.assertStreamed(out, least=400)
+
+    def test_the_matrix_is_measured_only_with_its_word(self):
+        for normal, order, text, _ in self.WITHOUT_A_WORD:
+            self.assertEqual(self.matrix(self.run_with(text, order=order, normal=normal)), ([], []))
+        self.assertEqual(self.matrix(self.run_with("yuvmatrix", order=False)), ([], []))
+
+    def test_a_matrix_that_cannot_be_measured(self):
+        for option, said, reads in (({"yuv_ext": 0}, "not measured, the driver has no GL_EXT_YUV_target", 0),
+                                    ({"yuv_error": 1}, "not measured, the picture could not be read (GL error 0x502)", 2),
+                                    ({"yuv_grey": 1}, "not clear, mean error bt601 0.00 (limited), bt709 0.00 (limited) of "
+                                                      "255, 0 points", 2)):
+            with self.subTest(said):
+                out = self.run_with("yuvmatrix", **option)
+                found = self.matrix(out)
+                self.assertEqual((found[0], len(found[1])), ([said], reads))
+                self.assertStreamed(out)
 
 
 if __name__ == "__main__":

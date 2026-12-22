@@ -22,6 +22,9 @@
 //                            XR_FB_color_space: what the headset is told that the pictures' colours mean, instead of
 //                            rec709, which every start says without this word (XrApp::TellColourSpace). default tells
 //                            it nothing: the look before that, to compare with. Also logs what the headset lists
+//   yuvmatrix                once, on one picture of the warm-up: logs which matrix (BT.601 or BT.709) the GPU's driver
+//                            takes for the decoder's pictures, from 256 points of it (LabYuvFit.h). It needs a picture
+//                            with colours; with surface the app has no picture to read. Nothing of the picture is kept
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
 //                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
@@ -61,6 +64,7 @@ struct PerfOptions
     bool metrics = false;
     bool samplePhase = false;
     bool allow3dof = false;
+    bool yuvMatrix = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
     ColourSpace colourSpace = ColourSpace::NotAsked;
 

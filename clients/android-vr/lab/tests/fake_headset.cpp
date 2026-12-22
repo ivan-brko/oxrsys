@@ -28,6 +28,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -186,6 +187,10 @@ struct Options
     long colour_result = 0;     // xrSetColorSpaceFB gives this result
     long colour_list_fails = 0; // 1: xrEnumerateColorSpacesFB fails
     long colour_own = 6;        // the display's own space (XrSystemColorSpacePropertiesFB); -1: not filled in
+    long yuv_ext = 1;           // the GPU's driver has GL_EXT_YUV_target
+    long yuv_matrix = 709;      // the matrix it takes for samplerExternalOES: 709 or 601
+    long yuv_grey = 0;          // 1: the pictures have no colours
+    long yuv_error = 0;         // 1: glReadPixels fails
     long focus_at = 0;          // the session becomes focused, loses the focus to the system menu and has it again
     long wake_at = 0;           // the headset sleeps: the session stops, and is ready again before the next refresh
 } options;
@@ -1598,6 +1603,9 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name)
     const auto found = functions.find(wanted);
     return (__eglMustCastToProperFunctionPointerType)(found != functions.end() ? found->second : (void*)AnyHandle);
 }
+static bool sourceIsRawYuv = false;    // the shader source last given samples the picture's YUV as it is
+static GLuint programInUse = 0;
+static GLenum glError = GL_NO_ERROR;
 void glActiveTexture(GLenum) {}
 void glAttachShader(GLuint, GLuint) {}
 void glBindBuffer(GLenum, GLuint) {}
@@ -1609,7 +1617,7 @@ void glBufferData(GLenum, GLsizeiptr, const void*, GLenum) {}
 void glClear(GLbitfield) {}
 void glClearColor(GLfloat, GLfloat, GLfloat, GLfloat) {}
 void glCompileShader(GLuint) {}
-GLuint glCreateProgram() { return 1; }
+GLuint glCreateProgram() { return sourceIsRawYuv ? 2 : 1; }
 GLuint glCreateShader(GLenum) { return 1; }
 void glDeleteBuffers(GLsizei, const GLuint*) {}
 void glDeleteFramebuffers(GLsizei, const GLuint*) {}
@@ -1649,13 +1657,52 @@ void glGetProgramiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
 void glGetShaderiv(GLuint, GLenum, GLint* value) { *value = GL_TRUE; }
 GLint glGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void glLinkProgram(GLuint) {}
-void glShaderSource(GLuint, GLsizei, const GLchar* const*, const GLint*) {}
+void glShaderSource(GLuint, GLsizei, const GLchar* const* source, const GLint*)
+{
+    sourceIsRawYuv = strstr(source[0], "__samplerExternal2DY2YEXT") != nullptr;
+}
 void glTexParameteri(GLenum, GLenum, GLint) {}
 void glUniform1f(GLint, GLfloat) {}
 void glUniform1i(GLint, GLint) {}
 void glUniform2f(GLint, GLfloat, GLfloat) {}
 void glUniformMatrix4fv(GLint, GLsizei, GLboolean, const GLfloat*) {}
-void glUseProgram(GLuint) {}
+void glUseProgram(GLuint program) { programInUse = program; }
+// Lab word "yuvmatrix": the points of a picture as YUV, or as the RGB this driver makes of them.
+const GLubyte* glGetString(GLenum)
+{
+    return (const GLubyte*)(options.yuv_ext ? "GL_OES_EGL_image_external_essl3 GL_EXT_YUV_target" : "GL_OES_EGL_image_external_essl3");
+}
+GLenum glGetError() { const GLenum error = glError; glError = GL_NO_ERROR; return error; }
+void glGenRenderbuffers(GLsizei n, GLuint* names) { Names(n, names); }
+void glBindRenderbuffer(GLenum, GLuint) {}
+void glRenderbufferStorage(GLenum, GLenum, GLsizei, GLsizei) {}
+void glFramebufferRenderbuffer(GLenum, GLenum, GLenum, GLuint) {}
+void glDeleteRenderbuffers(GLsizei, const GLuint*) {}
+GLenum glCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
+void glReadPixels(GLint, GLint, GLsizei width, GLsizei height, GLenum, GLenum, void* pixels)
+{
+    {
+        std::lock_guard<std::mutex> lock(gpu.mutex);
+        Log("FAKE glReadPixels %dx%d as %s, a picture bound %d, %ld refreshes", width, height,
+            programInUse == 2 ? "yuv" : "rgb", gpu.boundBuffer >= 0, refresh);
+    }
+    if (options.yuv_error)
+    {
+        glError = GL_INVALID_OPERATION;
+        return;
+    }
+    const bool bt709 = options.yuv_matrix == 709;
+    for (int i = 0; i < width * height; ++i)
+    {
+        const double y = 60 + i % 16 * 8, u = options.yuv_grey ? 0 : (i % 7 - 3) * 10, v = options.yuv_grey ? 0 : (i % 5 - 2) * 14;
+        const double raw[4] = {y, 128 + u, 128 + v, 255};
+        const double rgb[4] = {1.1644 * (y - 16) + (bt709 ? 1.7927 : 1.5960) * v,
+                               1.1644 * (y - 16) - (bt709 ? 0.2132 * u + 0.5329 * v : 0.3918 * u + 0.8130 * v),
+                               1.1644 * (y - 16) + (bt709 ? 2.1124 : 2.0172) * u, 255};
+        for (int c = 0; c < 4; ++c)
+            ((uint8_t*)pixels)[4 * i + c] = (uint8_t)std::lround(std::clamp((programInUse == 2 ? raw : rgb)[c], 0.0, 255.0));
+    }
+}
 void glVertexAttribPointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) {}
 void glViewport(GLint, GLint, GLsizei, GLsizei) {}
 }
@@ -2480,7 +2527,7 @@ int main(int count, char** arguments)
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
         OPTION(meta_metrics),
-        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(focus_at), OPTION(wake_at)};
+        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(yuv_ext), OPTION(yuv_matrix), OPTION(yuv_grey), OPTION(yuv_error), OPTION(focus_at), OPTION(wake_at)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

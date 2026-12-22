@@ -8,6 +8,7 @@
 #include "LabRecorder.h"
 #include "LabRun.h"
 #include "LabSurface.h"
+#include "LabYuvFit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -654,6 +655,9 @@ static void TestPerf()
     CHECK(Described("lead=-1") == "refused: unknown word 'lead=-1'");
     CHECK(Described("lead=100") == "refused: unknown word 'lead=100'");
     CHECK(Described("lead=8ms") == "refused: unknown word 'lead=8ms'");
+    CHECK(!PerfOptions{}.yuvMatrix);
+    CHECK(Described("lead=2 colourspace=p3 yuvmatrix allow3dof") == "allow3dof yuvmatrix colourspace=p3 lead=2");
+    CHECK(Described("yuvmatrix=709") == "refused: unknown word 'yuvmatrix=709'");
     CHECK(PerfOptions{}.colourSpace == ColourSpace::NotAsked);
     CHECK(Described("colourspace=default") == "colourspace=default");
     CHECK(Described("colourspace=rec709") == "colourspace=rec709");
@@ -933,6 +937,64 @@ static void TestSurface()
     CHECK(latch.PlanRelease(50, 2 * kMs, &ts) && ts == 2 * kMs);
 }
 
+// A driver's RGB for these points, by the published 8 bit equations of BT.601 and BT.709.
+static std::vector<uint8_t> DriverRgb(const std::vector<uint8_t>& yuv, bool bt709, bool full)
+{
+    std::vector<uint8_t> rgb;
+    for (size_t i = 0; i < yuv.size(); i += 4)
+    {
+        const double y = full ? yuv[i] : 1.1644 * (yuv[i] - 16), scale = full ? 0.87843 : 1.0;
+        const double cb = scale * (yuv[i + 1] - 128), cr = scale * (yuv[i + 2] - 128);
+        for (const double value : {y + (bt709 ? 1.7927 : 1.5960) * cr,
+                                   y - (bt709 ? 0.2132 * cb + 0.5329 * cr : 0.3918 * cb + 0.8130 * cr),
+                                   y + (bt709 ? 2.1124 : 2.0172) * cb, 255.0})
+            rgb.push_back(static_cast<uint8_t>(std::lround(std::clamp(value, 0.0, 255.0))));
+    }
+    return rgb;
+}
+
+static void TestYuvFit()
+{
+    std::vector<uint8_t> colours, greys;
+    for (int i = 0; i < 256; ++i)
+    {
+        const auto byte = [](int value) { return static_cast<uint8_t>(value); };
+        colours.insert(colours.end(), {byte(60 + i % 16 * 8), byte(128 + (i % 7 - 3) * 10), byte(128 + (i % 5 - 2) * 14), 255});
+        greys.insert(greys.end(), {byte(16 + i % 220), byte(126 + i % 5), byte(130 - i % 5), 255});
+    }
+    const auto fit = [](const std::vector<uint8_t>& yuv, const std::vector<uint8_t>& rgb) {
+        return FitYuvMatrix(rgb.data(), yuv.data(), static_cast<int>(yuv.size() / 4));
+    };
+    for (const bool full : {false, true})
+    {
+        for (const bool bt709 : {false, true})
+        {
+            const YuvFit found = fit(colours, DriverRgb(colours, bt709, full));
+            const double right = bt709 ? found.error709 : found.error601, wrong = bt709 ? found.error601 : found.error709;
+            CHECK(found.points == 20);
+            CHECK(right < 0.6 && wrong > 3.0);
+            CHECK((bt709 ? found.full709 : found.full601) == full);
+            CHECK(found.Describe().rfind(bt709 ? "bt709 fits, " : "bt601 fits, ", 0) == 0);
+        }
+    }
+    // Too little colour: with both matrices nearly the same.
+    CHECK(fit(greys, DriverRgb(greys, true, false)).Describe() ==
+          "not clear, mean error bt601 0.00 (limited), bt709 0.00 (limited) of 255, 0 points");
+    CHECK(FitYuvMatrix(nullptr, nullptr, 0).points == 0);
+    // Four colourful points are too few, five are enough.
+    std::vector<uint8_t> few = greys;
+    std::copy_n(std::vector<uint8_t>{120, 90, 190, 255, 120, 90, 190, 255, 120, 90, 190, 255, 120, 90, 190, 255}.begin(), 16, few.begin());
+    CHECK(fit(few, DriverRgb(few, true, false)).points == 4);
+    CHECK(fit(few, DriverRgb(few, true, false)).Describe().rfind("not clear, ", 0) == 0);
+    std::copy_n(few.begin(), 4, few.end() - 4);
+    CHECK(fit(few, DriverRgb(few, true, false)).Describe().rfind("bt709 fits, ", 0) == 0);
+    // Neither: another picture's RGB (for example a texture that does not hold the picture any more).
+    CHECK(fit(colours, std::vector<uint8_t>(colours.size(), 0)).Describe().rfind("not clear, ", 0) == 0);
+    YuvFit line;
+    line.points = 20, line.error601 = 4.8, line.error709 = 0.614, line.full601 = true;
+    CHECK(line.Describe() == "bt709 fits, mean error bt601 4.80 (full), bt709 0.61 (limited) of 255, 20 points");
+}
+
 int main()
 {
     char name[] = "/tmp/lab_test.XXXXXX";
@@ -950,6 +1012,7 @@ int main()
     TestConstantPath();
     TestPerf();
     TestSurface();
+    TestYuvFit();
     std::printf(failures == 0 ? "ok   lab_test\n" : "%d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

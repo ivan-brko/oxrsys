@@ -682,6 +682,24 @@ FAULTS = [
      "    labColourSpacesLogged_ = true;\n", ""),
     ("colour: not with the surface option", "colour.Colour.test_with_the_surface_option", "XrApp.cpp",
      "    if (asked == lab::ColourSpace::Default)\n", "    if (asked == lab::ColourSpace::Default || lab::Perf().surface)\n"),
+    # Lab word yuvmatrix (LabYuvFit.h)
+    ("yuv: the matrices named the wrong way round", "parts", "LabYuvFit.cpp",
+     "measure(0.299, 0.114, &fit.error601, &fit.full601);\n    measure(0.2126, 0.0722, &fit.error709, &fit.full709);",
+     "measure(0.299, 0.114, &fit.error709, &fit.full709);\n    measure(0.2126, 0.0722, &fit.error601, &fit.full601);"),
+    ("yuv: Cb and Cr swapped", "parts", "LabYuvFit.cpp", "scale * (yuv[2] - 128);", "scale * (yuv[1] - 128);"),
+    ("yuv: only the limited range tried", "parts", "LabYuvFit.cpp", "*full = sums[1] < sums[0];", "*full = false;"),
+    ("yuv: grey points counted", "parts", "LabYuvFit.cpp", "kLeastColour = 24;", "kLeastColour = 0;"),
+    ("yuv: always one that fits", "parts", "LabYuvFit.cpp", '!clear ? "not clear"', '!clear && points < 0 ? "not clear"'),
+    ("yuv: four points are enough", "parts", "LabYuvFit.cpp", "kLeastPoints = 5;", "kLeastPoints = 4;"),
+    ("yuv: the word unknown", "parts", "LabPerf.cpp", ': word == "yuvmatrix" ? &options->yuvMatrix', ""),
+    ("yuv: not among the options said", "parts", "LabPerf.cpp", 'if (yuvMatrix) add("yuvmatrix");', ""),
+    ("yuv: measured without the word", "colour.Colour.test_the_matrix_is_measured_only_with_its_word", "XrApp.cpp", "    if (lab::Perf().yuvMatrix && ", "    if ("),
+    ("yuv: measured with every picture", "colour.Colour.test_the_drivers_matrix_is_measured_once", "XrApp.cpp", "    labYuvProbed_ = true;\n", ""),
+    ("yuv: the first picture measured", "colour.Colour.test_the_drivers_matrix_is_measured_once", "XrApp.cpp", "decodedFrameCount_ >= 120", "decodedFrameCount_ >= 1"),
+    ("yuv: the driver's RGB read twice", "colour.Colour.test_the_drivers_matrix_is_measured_once", "XrApp.cpp", "\"__samplerExternal2DY2YEXT\"", "\"samplerExternalOES\""),
+    ("yuv: used without the extension", "colour.Colour.test_a_matrix_that_cannot_be_measured", "XrApp.cpp",
+     "if (extensions == nullptr || strstr(extensions, \"GL_EXT_YUV_target\") == nullptr)", "if (extensions == nullptr)"),
+    ("yuv: a failed read taken for an answer", "colour.Colour.test_a_matrix_that_cannot_be_measured", "XrApp.cpp", "    if (!read || error != GL_NO_ERROR)", "    if (!read)"),
 ]
 
 

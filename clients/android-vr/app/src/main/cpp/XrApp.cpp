@@ -5870,6 +5870,14 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
         UpdateShellPose();
     }
 
+#if OXRSYS_LAB
+    // Not at once: the first pictures of a scene may be black.
+    if (lab::Perf().yuvMatrix && !labYuvProbed_ && hasVideo && decodedFrameCount_ >= 120)
+    {
+        LabProbeYuvMatrix();
+    }
+#endif
+
     bool renderedAllEyes = true;
     for (int eye = 0; eye < 2; eye++)
     {
@@ -7835,6 +7843,74 @@ static std::string LabColourSpaceText(XrColorSpaceFB space)
     case XR_COLOR_SPACE_MAX_ENUM_FB: break;
     }
     return std::string(name) + "(" + std::to_string(static_cast<int>(space)) + ")";
+}
+
+// Draws the same points of the picture into two small images, once as the driver's RGB and once as the decoder's YUV
+// (GL_EXT_YUV_target: Y, Cb, Cr in r, g, b, not converted), and compares them. Neither image is sRGB, so the values
+// come back as they were sampled.
+void XrApp::LabProbeYuvMatrix()
+{
+    labYuvProbed_ = true;
+    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (extensions == nullptr || strstr(extensions, "GL_EXT_YUV_target") == nullptr)
+    {
+        LOGW("LAB yuv matrix: not measured, the driver has no GL_EXT_YUV_target");
+        return;
+    }
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {} // errors from before are not the probe's
+
+    static const char* const kSamplers[2][2] = {{"GL_OES_EGL_image_external_essl3", "samplerExternalOES"},
+                                                {"GL_EXT_YUV_target", "__samplerExternal2DY2YEXT"}};
+    std::array<uint8_t, lab::kYuvFitGrid * lab::kYuvFitGrid * 4> points[2] = {};
+    GLuint framebuffer = 0;
+    GLuint image = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glGenRenderbuffers(1, &image);
+    glBindRenderbuffer(GL_RENDERBUFFER, image);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, lab::kYuvFitGrid, lab::kYuvFitGrid);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, image);
+    bool read = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glViewport(0, 0, lab::kYuvFitGrid, lab::kYuvFitGrid);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
+    glBindVertexArray(blitVao_);
+    for (int raw = 0; raw < 2 && read; ++raw)
+    {
+        const std::string shader = std::string("#version 300 es\n#extension ") + kSamplers[raw][0] +
+            " : require\nprecision highp float;\nin vec2 vUV;\nout vec4 fragColor;\nuniform highp " +
+            kSamplers[raw][1] + " uTexture;\nuniform vec2 uMin;\nuniform vec2 uMax;\n"
+            "void main() { fragColor = vec4(texture(uTexture, mix(uMin, uMax, vUV)).rgb, 1.0); }\n";
+        const GLuint program = CreateBlitProgram(shader.c_str());
+        read = program != 0;
+        if (!read)
+        {
+            break;
+        }
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "uTexture"), 0);
+        glUniform2f(glGetUniformLocation(program, "uMin"), videoContentUMin_, videoContentVMin_);
+        glUniform2f(glGetUniformLocation(program, "uMax"), videoContentUMax_, videoContentVMax_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glReadPixels(0, 0, lab::kYuvFitGrid, lab::kYuvFitGrid, GL_RGBA, GL_UNSIGNED_BYTE, points[raw].data());
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    const GLenum error = glGetError();
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteRenderbuffers(1, &image);
+    if (!read || error != GL_NO_ERROR)
+    {
+        LOGW("LAB yuv matrix: not measured, the picture could not be read (GL error 0x%x)", error);
+        return;
+    }
+    const lab::YuvFit fit = lab::FitYuvMatrix(points[0].data(), points[1].data(), lab::kYuvFitGrid * lab::kYuvFitGrid);
+    LOGI("LAB yuv matrix: %s", fit.Describe().c_str());
 }
 
 // Lab word "colourspace": what the headset says about colours, once per start. The space of

@@ -28,6 +28,7 @@
 #include <SamplePhase.h>
 #include "LabRun.h"
 #include "LabSurface.h"
+#include "LabYuvFit.h"
 #if OXRSYS_LAB_MOTION
 #include "LabMotion.h"
 #endif
@@ -628,6 +629,9 @@ private:
     void LabApplyPerfSettings();
     PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
     PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
+    // Lab word "yuvmatrix" (LabYuvFit.h): once per start, on the picture that is about to be drawn.
+    void LabProbeYuvMatrix();
+    bool labYuvProbed_ = false;
     // Lab word "colourspace": what the headset says about colours, once per start.
     void LabLogColourSpaces();
     bool labColourSpacesLogged_ = false;
