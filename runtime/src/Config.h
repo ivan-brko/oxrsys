@@ -34,6 +34,11 @@ struct ConfigValues
     // (the encoder's own input format), which saves that conversion. NV12 is used only for 8-bit sessions
     // without foveated encoding or packed alpha; the others stay BGRA.
     std::string encoderInput = "bgra";
+    // encode_sharpening: how much the Metal copy sharpens the picture before it is encoded (0.0-1.0; VideoCopyShader.h),
+    // so that text and edges survive the headset's bilinear enlarging. 0 = off, the copy of before. Works with both
+    // encoder_input formats; not with foveated encoding (its own kernel) and not for Quest Link. Read per frame, so it
+    // can be changed while streaming. Unlike client_sharpening it costs the headset nothing.
+    float encodeSharpening = 0.0f;
     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
     // of handing them to the socket as one burst (an AP queue under contention drops a burst's

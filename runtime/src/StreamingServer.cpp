@@ -1833,6 +1833,7 @@ void StreamingServer::EncodeThread()
         {
             encoder->ForceKeyframe();
         }
+        encoder->SetSharpening(config.encodeSharpening); // re-read while streaming
 
         auto encodedFrame = std::make_shared<EncodedVideoFrame>();
         encodedFrame->frameIndex = frame.frameIndex;

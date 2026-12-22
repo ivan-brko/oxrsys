@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -156,6 +157,13 @@ public:
     // (VideoInputFormat.h).
     void SetQuestLinkEncoder(bool enabled) { questLink_ = enabled; }
     bool UsesPackedAlpha() const { return packedAlpha_; }
+    // encode_sharpening (0 to 1, VideoCopyShader.h), at any time and from any thread: a frame takes the value it finds
+    // when its copy is recorded, for both eyes. 0 (the default) = the copy kernels without sharpening. Without effect
+    // on a foveated encoder.
+    void SetSharpening(float setting)
+    {
+        sharpening_.store(setting > 0.0f ? std::min(setting, 1.0f) : 0.0f, std::memory_order_relaxed);
+    }
     // Diagnostics (and tests): pid of the live out-of-process encoder helper
     // frames are currently sent to, or -1 when they are encoded in-process.
     int EncoderHelperPid() const;
@@ -293,6 +301,7 @@ private:
         void* copyPipeline = nullptr;      // id<MTLComputePipelineState>
         void* copySampler = nullptr;       // id<MTLSamplerState>
         void* nv12CopyPipeline = nullptr;  // id<MTLComputePipelineState>, encoder_input = "nv12" only
+        void* sharpenPipeline = nullptr;   // id<MTLComputePipelineState>, encode_sharpening above 0, for the format in use
         void* foveationPipeline = nullptr; // id<MTLComputePipelineState>
         void* foveationSampler = nullptr;  // id<MTLSamplerState>
         void* alphaPackPipeline = nullptr; // id<MTLComputePipelineState>
@@ -318,6 +327,8 @@ private:
     bool inProcessSessionHardware_ = false;
     bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
     bool nv12Input_ = false;     // encoder_input = "nv12" granted (VideoInputFormat.h), decided in Initialize
+    std::atomic<float> sharpening_{0.0f};  // SetSharpening
+    float sharpeningLogged_ = 0.0f;        // the value the log last named (encode thread)
     // InitializeFrom: the config to use instead of the live one. sessionConfig_: the one Initialize used.
     std::optional<ConfigValues> pinnedConfig_;
     ConfigValues sessionConfig_ = {};

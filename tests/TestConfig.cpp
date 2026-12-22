@@ -913,3 +913,32 @@ TEST_CASE("Config encoder_input is bgra by default and takes only bgra or nv12",
         CHECK(ParseConfigToml(again).encoderInput == "bgra");
     }
 }
+
+TEST_CASE("Config encode_sharpening is off by default, limited to 0 to 1, and refuses what is not a number", "[config][sharpening]")
+{
+    CHECK(ConfigValues{}.encodeSharpening == 0.0f);
+    const auto parsed = [](const std::string& value, float before = 0.0f) {
+        ConfigValues defaults;
+        defaults.encodeSharpening = before;
+        std::istringstream input("[streaming]\nencode_sharpening = " + value + "\n");
+        return ParseConfigToml(input, defaults).encodeSharpening;
+    };
+    std::istringstream without("[streaming]\nclient_sharpening = 0.5\n");
+    CHECK(ParseConfigToml(without).encodeSharpening == 0.0f);
+
+    CHECK(parsed("0.75") == 0.75f);
+    CHECK(parsed("0.5 # comment") == 0.5f);
+    CHECK(parsed("1") == 1.0f);
+    CHECK(parsed("0.0", 0.75f) == 0.0f);
+
+    CHECK(parsed("1.5") == 1.0f);
+    CHECK(parsed("75") == 1.0f);
+    CHECK(parsed("-0.5", 0.75f) == 0.0f);
+
+    for (const char* refused : {"strong", "\"0.5\"", "0.5x", "0,5", "nan", "inf", "true", ""})
+    {
+        INFO("value '" << refused << "'");
+        CHECK(parsed(refused, 0.25f) == 0.25f);
+        CHECK(parsed(refused) == 0.0f);
+    }
+}

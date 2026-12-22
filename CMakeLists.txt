@@ -258,6 +258,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestVideoCodecSelection.cpp
     tests/TestVideoTextureFormat.cpp
     tests/TestVideoInputFormat.cpp
+    tests/TestVideoSharpen.mm
     tests/TestVulkanDispatch.cpp
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
@@ -299,6 +300,7 @@ target_link_libraries(oxrsys_runtime_tests PRIVATE
     spdlog::spdlog
     OXRSYS::VulkanHeaders
     ${CMAKE_DL_LIBS}
+    "-framework Foundation" "-framework Metal"
 )
 target_compile_definitions(oxrsys_runtime_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
