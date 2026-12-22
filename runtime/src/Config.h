@@ -67,9 +67,10 @@ struct ConfigValues
     int phaseMarginExtraUs = 0;
     // phase_sync_keep_over_stall: when the app comes back late (a scene that loads), the frame grid leaves out the
     // missed deadlines and keeps its phase, and the lock keeps what it knows and takes no phase from the pictures that
-    // began late (FrameGrid.h). false = the behaviour of before: a new grid at a random phase, and the lock starts anew.
-    // Only with phase_sync. Read per frame.
-    bool phaseSyncKeepOverStall = true;
+    // began late (FrameGrid.h). false = a new grid at a random phase, and the lock starts anew. Off by default: not yet
+    // measured on a headset with the other defaults (a target that adapts, no extra margin). Only with phase_sync. Read
+    // per frame.
+    bool phaseSyncKeepOverStall = false;
     bool KeepsGridPhase() const { return phaseSync && phaseSyncKeepOverStall; }
     // phase_sync_late_limit_us (lab): with the above, a picture whose frame began more than this after its deadline gives
     // the lock no phase (500-20000; PhaseLock.h, Settings::maxLateNs). Read when streaming starts.

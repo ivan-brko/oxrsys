@@ -757,11 +757,11 @@ TEST_CASE("Config parser reads phase_sync_target_fixed, false by default", "[con
     }
 }
 
-TEST_CASE("Config parser reads phase_sync_keep_over_stall, true by default", "[config][pacing]")
+TEST_CASE("Config parser reads phase_sync_keep_over_stall, false by default", "[config][pacing]")
 {
     {
         std::istringstream input("[streaming]\nphase_sync = true\n");
-        CHECK(ParseConfigToml(input).phaseSyncKeepOverStall);
+        CHECK_FALSE(ParseConfigToml(input).phaseSyncKeepOverStall);
     }
     {
         std::istringstream input("[streaming]\nphase_sync_keep_over_stall = false\n");
@@ -776,13 +776,14 @@ TEST_CASE("Config parser reads phase_sync_keep_over_stall, true by default", "[c
 TEST_CASE("Config: a stall leaves the grid its phase only with phase_sync and the switch", "[config][pacing]")
 {
     ConfigValues values;
-    CHECK(values.KeepsGridPhase());
-    values.phaseSync = false;
-    CHECK_FALSE(values.KeepsGridPhase());
-    values.phaseSyncKeepOverStall = false;
-    CHECK_FALSE(values.KeepsGridPhase());
-    values.phaseSync = true;
-    CHECK_FALSE(values.KeepsGridPhase());
+    for (bool sync : {false, true})
+    for (bool keep : {false, true})
+    {
+        values.phaseSync = sync;
+        values.phaseSyncKeepOverStall = keep;
+        CHECK(values.KeepsGridPhase() == (sync && keep));
+    }
+    CHECK_FALSE(ConfigValues{}.KeepsGridPhase()); // a settings file without the key
 }
 
 TEST_CASE("Config parser reads phase_sync_late_limit_us, 2000 by default, and clamps it", "[config][pacing]")
