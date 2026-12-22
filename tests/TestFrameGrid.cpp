@@ -538,6 +538,41 @@ TEST_CASE("Pacer hands each frame to the lock as Session::WaitFrame does", "[fra
     }
 }
 
+TEST_CASE("Pacer tells the lock when a frame began, not when the app came for it", "[frame-grid][phase-lock][stall]")
+{
+    // While a frame waits for its deadline, the picture of the one before is submitted. Its report is about that frame,
+    // which began 3 ms late and gives no phase, not about the one that waits.
+    for (int64_t period : kPeriods)
+    {
+        const std::chrono::nanoseconds p(period);
+        Pacer pacer;
+        Controller lock;
+        pacer.Begin(At(kSecond), At(kSecond), p, true);
+        pacer.Steer(lock, true);
+        for (int i = 0; i < 20; ++i)
+        {
+            const int64_t late = Ns(pacer.Deadline()) + 3'000'000;
+            pacer.Begin(At(late), At(late), p, true);
+            pacer.Steer(lock, true);
+            const int64_t deadline = Ns(pacer.Deadline());
+            const int64_t arrived = deadline - 2'000'000;
+            REQUIRE(pacer.Waits(At(arrived), p));
+            Report report = About(late, 4'000'000, period);
+            report.presentationTimeNs = arrived + 1'000'000;
+            pacer.Begin(At(arrived), At(deadline + 100'000), p, true);
+            pacer.Steer(lock, true);
+            lock.Push(report);
+        }
+        const int64_t last = Ns(pacer.Deadline());
+        pacer.Begin(At(last), At(last), p, true);
+        pacer.Steer(lock, true);
+        const auto stats = lock.TakeStats();
+        CHECK(stats.offGrid == 20);
+        CHECK(stats.used == 0);
+        CHECK(stats.unmatched == 0);
+    }
+}
+
 TEST_CASE("Phase lock goes on after a stall where it was", "[phase-lock][stall]")
 {
     // Stalls of 3, 10 and 100 periods and of 5 and 9 s, from every phase of the grid, at 90 and 120 Hz.
@@ -1015,6 +1050,34 @@ TEST_CASE("Phase lock's budget is renewed by a stall, not by a peer that reconne
     }
 }
 
+TEST_CASE("Phase lock judges anew after 3 s without a frame in time, not earlier", "[phase-lock][stall]")
+{
+    // Every frame 5 ms late, which is no stall. A second or two of it, as after a scene that loads, renews no budget.
+    for (int64_t period : kPeriods)
+    for (int64_t lasts : {int64_t(600'000'000), int64_t(1'500'000'000), int64_t(2'900'000'000), int64_t(3'100'000'000)})
+    {
+        Controller controller;
+        int64_t t = kSecond;
+        auto frames = [&](int64_t ns, int64_t lateNs) {
+            for (const int64_t end = t + ns; t < end; t += period)
+            {
+                controller.OnFrame(t, period, lateNs);
+                controller.Push(About(t, controller.AimNs(), period));
+            }
+        };
+        frames(5 * kSecond, 0);
+        REQUIRE(controller.CurrentState() == State::Locked);
+        REQUIRE_FALSE(controller.InHold());
+        const int64_t anchor = controller.References().anchorNs;
+        REQUIRE(anchor != 0);
+        frames(lasts, 5'000'000);
+        frames(5 * kSecond, 0);
+        INFO("period " << period << ", late for " << lasts << " ns");
+        CHECK(controller.CurrentState() == State::Locked);
+        CHECK((controller.References().anchorNs == anchor) == (lasts < 3 * kSecond));
+    }
+}
+
 TEST_CASE("Phase lock with an adaptive target repeats no more in a tour than with new grids", "[phase-lock][stall]")
 {
     for (int64_t period : kPeriods)
@@ -1078,6 +1141,49 @@ TEST_CASE("Phase lock's give-up stays as it is over a stall", "[phase-lock][stal
         CHECK(lane.controller.CurrentState() == State::Locked);
         CHECK(std::llabs(lane.frames.back().errorNs) <= Settings{}.unlockedNs);
         CHECK(lane.controller.GiveUps() == 1);
+    }
+}
+
+TEST_CASE("Phase lock waits longer before each retry, also when the app stalls", "[phase-lock][stall]")
+{
+    // A headset whose stamps are stuck and an app that stalls for 60 ms every 5 s: 30 s, then 60, 120 and 240 s. Were the
+    // wait back to 30 s after a stall, such a headset could move the grid again every half a minute.
+    for (int64_t period : kPeriods)
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        World world;
+        world.period = period;
+        world.workNs = period / 2;
+        world.seed = static_cast<uint32_t>(phase + 1);
+        world.firstWake = period * phase / 4;
+        world.tamper = [](Report& report, int64_t t) {
+            report.decodedBeforeWakeNs = t > 25 * kSecond ? 7'000'000 : report.decodedBeforeWakeNs;
+        };
+        world.slow = [next = 5 * kSecond](int64_t t, std::mt19937&) mutable {
+            if (t < next)
+            {
+                return int64_t(0);
+            }
+            next += 5 * kSecond;
+            return int64_t(60'000'000);
+        };
+        Lane lane(world);
+        std::vector<int64_t> waits;
+        for (int64_t t = 0; waits.size() < 4 && t < 900 * kSecond; t += kSecond / 10)
+        {
+            lane.Run(t);
+            if (lane.controller.GiveUps() > waits.size())
+            {
+                waits.push_back(lane.controller.TakeStats().retryAtNs - t);
+            }
+        }
+        INFO("period " << period << " phase " << phase);
+        REQUIRE(waits.size() == 4);
+        for (int i = 0; i < 4; ++i)
+        {
+            const int64_t wait = (30 * kSecond) << i;
+            CHECK(std::llabs(waits[i] - wait) <= kSecond / 5); // read every 0.1 s, and a frame may take 60 ms
+        }
     }
 }
 
