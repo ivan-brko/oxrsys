@@ -30,6 +30,10 @@ class Colour(ClientTest):
         return [(int(space), session, int(begun), int(refreshes)) for space, session, begun, refreshes in re.findall(
             r"^FAKE colour space (-?\d+) asked for: session (\w+), begun (\d+) times, (\d+) refreshes$", out.log, re.M)]
 
+    def extensions(self, out):
+        """What the client asks xrCreateInstance for, each as often as it stands there."""
+        return sorted(re.search(r"^FAKE extensions asked for: (.*)$", out.log, re.M)[1].split())
+
     def said(self, out):
         """The client's own lines on colours."""
         return re.findall(r"^OXRSys-Android: ((?:LAB )?colour space.*)$", out.log, re.M)
@@ -53,6 +57,26 @@ class Colour(ClientTest):
                 if not order:
                     self.assertNotIn("LAB", out.log)
         self.assertIn("LAB perf options refused: unknown word 'colourspace=srgb'; none used", out.log)
+
+    def test_no_other_extension(self):
+        # The headset offers everything the client knows of; a second time, an extension could cost the whole start.
+        normal = ["XR_EXT_hand_tracking", "XR_FB_color_space", "XR_FB_display_refresh_rate", "XR_KHR_opengl_es_enable"]
+        lab = sorted(normal + ["XR_KHR_convert_timespec_time"])
+        offered = {"rates": 1, "meta_metrics": 1}
+        self.assertEqual(self.extensions(self.run_with(normal=True, **offered)), normal)
+        self.assertEqual(self.extensions(self.run_with(order=False, **offered)), lab)
+        for text in (None, "colourspace=default", *(f"colourspace={word}" for word in SPACES)):
+            with self.subTest(text):
+                self.assertEqual(self.extensions(self.run_with(text, **offered)), lab)
+
+    def test_only_a_begun_session_is_told(self):
+        # Not again when the session becomes focused, nor after the system menu.
+        for normal, start in ((True, ""), (False, "LAB ")):
+            out = self.run_with(normal=normal, focus_at=50)
+            self.assertEqual(out.log.count("Session state: 4 -> 5"), 2)
+            self.assertEqual(self.asked(out), [(2, "there", 1, 0)])
+            self.assertEqual(self.said(out), [start + SET])
+            self.assertStreamed(out)
 
     def test_each_word_sets_its_space(self):
         for word, space in SPACES.items():
@@ -99,6 +123,18 @@ class Colour(ClientTest):
             out = self.run_with(normal=normal, colour_ext=2)
             self.assertEqual(self.said(out), [start + "colour space rec709 not set: the runtime has no xrSetColorSpaceFB"])
             self.assertStreamed(out)
+
+    def test_a_missing_list_function(self):
+        # Only the lab word lists; the space is set all the same.
+        for normal, start in ((True, ""), (False, "LAB ")):
+            out = self.run_with(normal=normal, colour_ext=3)
+            self.assertEqual(self.said(out), [start + SET])
+            self.assertStreamed(out)
+        out = self.run_with("colourspace=p3", colour_ext=3)
+        self.assertEqual(self.asked(out), [(6, "there", 1, 0)])
+        self.assertEqual(self.said(out)[1:], ["LAB colour spaces the headset lists: none, result -7",
+                                              "LAB colour space p3 set: result 0"])
+        self.assertStreamed(out)
 
     def test_a_headset_that_says_nothing_about_itself(self):
         out = self.run_with("colourspace=rec709", colour_own=-1, colour_list_fails=1)

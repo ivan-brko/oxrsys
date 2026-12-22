@@ -663,6 +663,7 @@ static void TestPerf()
     CHECK(Described("colourspace=p3 colourspace=rec709") == "colourspace=rec709"); // the later word counts
     CHECK(Described("colourspace=") == "refused: unknown word 'colourspace='");
     CHECK(Described("colourspace=unset") == "refused: unknown word 'colourspace=unset'");
+    CHECK(Described("colourspace=rec709x") == "refused: unknown word 'colourspace=rec709x'");
     CHECK(Described("colourspace=REC709") == "refused: unknown word 'colourspace=REC709'");
     CHECK(Described("colorspace=rec709") == "refused: unknown word 'colorspace=rec709'");
     CHECK(Described("colourspace") == "refused: unknown word 'colourspace'");

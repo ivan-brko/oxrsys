@@ -180,11 +180,13 @@ struct Options
     long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
     // XR_FB_color_space.
-    long colour_ext = 1;        // the runtime has XR_FB_color_space; 2: it says so, but has no xrSetColorSpaceFB
+    long colour_ext = 1;        // the runtime has XR_FB_color_space; 2: it says so, but has no xrSetColorSpaceFB,
+                                // 3: no xrEnumerateColorSpacesFB
     long colour_709 = 1;        // 0: it does not list REC709, and refuses it as the specification says
     long colour_result = 0;     // xrSetColorSpaceFB gives this result
     long colour_list_fails = 0; // 1: xrEnumerateColorSpacesFB fails
     long colour_own = 6;        // the display's own space (XrSystemColorSpacePropertiesFB); -1: not filled in
+    long focus_at = 0;          // the session becomes focused, loses the focus to the system menu and has it again
     long wake_at = 0;           // the headset sleeps: the session stops, and is ready again before the next refresh
 } options;
 
@@ -2000,8 +2002,8 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrEnumeratePerformanceMetricsCounterPathsMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)EnumerateMetrics;
     if (wanted == "xrSetPerformanceMetricsStateMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)SetMetrics;
     if (wanted == "xrQueryPerformanceMetricsCounterMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)QueryMetric;
-    if (wanted == "xrEnumerateColorSpacesFB" && colourEnabled) *function = (PFN_xrVoidFunction)ListColourSpaces;
-    if (wanted == "xrSetColorSpaceFB" && colourEnabled && options.colour_ext == 1) *function = (PFN_xrVoidFunction)SetColourSpace;
+    if (wanted == "xrEnumerateColorSpacesFB" && colourEnabled && options.colour_ext != 3) *function = (PFN_xrVoidFunction)ListColourSpaces;
+    if (wanted == "xrSetColorSpaceFB" && colourEnabled && options.colour_ext != 2) *function = (PFN_xrVoidFunction)SetColourSpace;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
@@ -2022,6 +2024,9 @@ XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, 
 }
 XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance)
 {
+    std::string asked;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) asked += std::string(" ") + info->enabledExtensionNames[i];
+    Log("FAKE extensions asked for:%s", asked.c_str());
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
     {
         timespecEnabled |= strcmp(info->enabledExtensionNames[i], kExtensions[2]) == 0;
@@ -2200,6 +2205,12 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
     if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
+    if (refresh == options.focus_at)
+    {
+        for (const XrSessionState state : {XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED,
+                                           XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED})
+            sessionStates.push_back(state);
+    }
     if (refresh == options.wake_at)
     {
         for (const XrSessionState state : {XR_SESSION_STATE_STOPPING, XR_SESSION_STATE_IDLE, XR_SESSION_STATE_READY})
@@ -2469,7 +2480,7 @@ int main(int count, char** arguments)
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
         OPTION(meta_metrics),
-        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(wake_at)};
+        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(focus_at), OPTION(wake_at)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];
