@@ -179,6 +179,13 @@ struct Options
     long id_ahead_us = 0;       // the Mac draws for a display time this much later than the sample's
     long latch_lead_us = 4000;  // the fake compositor's latch, this long before the display time
     long meta_metrics = 0;      // the runtime has XR_META_performance_metrics
+    // Lab word "colourspace".
+    long colour_ext = 1;        // the runtime has XR_FB_color_space
+    long colour_709 = 1;        // 0: it does not list REC709, and refuses it as the specification says
+    long colour_result = 0;     // xrSetColorSpaceFB gives this result
+    long colour_list_fails = 0; // 1: xrEnumerateColorSpacesFB fails
+    long colour_own = 6;        // the display's own space (XrSystemColorSpacePropertiesFB); -1: not filled in
+    long wake_at = 0;           // the headset sleeps: the session stops, and is ready again before the next refresh
 } options;
 
 static std::string folder;
@@ -1779,6 +1786,34 @@ static XrResult QueryMetric(XrSession, XrPath path, XrPerformanceMetricsCounterM
     return XR_SUCCESS;
 }
 static bool perfEnabled = false, threadEnabled = false;
+static bool colourEnabled = false;
+static long sessionBegins = 0;
+static std::vector<XrColorSpaceFB> ColourSpaces()
+{
+    std::vector<XrColorSpaceFB> spaces = {XR_COLOR_SPACE_REC2020_FB, XR_COLOR_SPACE_RIFT_CV1_FB, XR_COLOR_SPACE_QUEST_FB, XR_COLOR_SPACE_P3_FB};
+    if (options.colour_709) spaces.push_back(XR_COLOR_SPACE_REC709_FB);
+    return spaces;
+}
+static XrResult ListColourSpaces(XrSession session, uint32_t capacity, uint32_t* count, XrColorSpaceFB* spaces)
+{
+    if (session == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (options.colour_list_fails) return XR_ERROR_RUNTIME_FAILURE;
+    const std::vector<XrColorSpaceFB> known = ColourSpaces();
+    *count = (uint32_t)known.size();
+    if (capacity == 0) return XR_SUCCESS;
+    if (capacity < known.size()) return XR_ERROR_SIZE_INSUFFICIENT;
+    std::copy(known.begin(), known.end(), spaces);
+    return XR_SUCCESS;
+}
+static XrResult SetColourSpace(XrSession session, const XrColorSpaceFB space)
+{
+    Log("FAKE colour space %d asked for: session %s, begun %ld times, %ld refreshes", (int)space,
+        session == XR_NULL_HANDLE ? "missing" : "there", sessionBegins, refresh);
+    if (session == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (options.colour_result != 0) return (XrResult)options.colour_result;
+    const std::vector<XrColorSpaceFB> known = ColourSpaces();
+    return std::find(known.begin(), known.end(), space) != known.end() ? XR_SUCCESS : XR_ERROR_COLOR_SPACE_UNSUPPORTED_FB;
+}
 static int perfNoticesSent = 0;
 static std::atomic<int> nextThreadNumber{1000};
 extern "C" pid_t gettid(void)
@@ -1965,6 +2000,8 @@ XrResult xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction*
     if (wanted == "xrEnumeratePerformanceMetricsCounterPathsMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)EnumerateMetrics;
     if (wanted == "xrSetPerformanceMetricsStateMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)SetMetrics;
     if (wanted == "xrQueryPerformanceMetricsCounterMETA" && metricsEnabled) *function = (PFN_xrVoidFunction)QueryMetric;
+    if (wanted == "xrEnumerateColorSpacesFB" && colourEnabled) *function = (PFN_xrVoidFunction)ListColourSpaces;
+    if (wanted == "xrSetColorSpaceFB" && colourEnabled) *function = (PFN_xrVoidFunction)SetColourSpace;
     return *function != nullptr ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, uint32_t* count, XrExtensionProperties* properties)
@@ -1975,6 +2012,7 @@ XrResult xrEnumerateInstanceExtensionProperties(const char*, uint32_t capacity, 
     if (options.surface_ext != 0) names.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
     if (options.surface_ext == 1) names.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
     if (options.meta_metrics) names.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+    if (options.colour_ext) names.push_back(XR_FB_COLOR_SPACE_EXTENSION_NAME);
     *count = (uint32_t)names.size();
     for (uint32_t i = 0; i < capacity && i < *count; ++i)
     {
@@ -1992,8 +2030,10 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance
         surfaceKhrEnabled |= strcmp(info->enabledExtensionNames[i], XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME) == 0;
         surfaceFbEnabled |= strcmp(info->enabledExtensionNames[i], XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME) == 0;
         metricsEnabled |= strcmp(info->enabledExtensionNames[i], XR_META_PERFORMANCE_METRICS_EXTENSION_NAME) == 0;
+        colourEnabled |= strcmp(info->enabledExtensionNames[i], XR_FB_COLOR_SPACE_EXTENSION_NAME) == 0;
     }
     surfaceAsked = surfaceKhrEnabled;
+    if (colourEnabled) Log("FAKE colour space extension enabled");
     if (surfaceKhrEnabled || surfaceFbEnabled)
     {
         Log("FAKE surface extensions enabled: khr=%d fb=%d", surfaceKhrEnabled, surfaceFbEnabled);
@@ -2022,6 +2062,11 @@ XrResult xrGetSystemProperties(XrInstance, XrSystemId, XrSystemProperties* prope
         {
             ((XrSystemHandTrackingPropertiesEXT*)next)->supportsHandTracking = XR_TRUE;
         }
+        if (next->type == XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB)
+        {
+            if (!colourEnabled) return XR_ERROR_VALIDATION_FAILURE;
+            if (options.colour_own >= 0) ((XrSystemColorSpacePropertiesFB*)next)->colorSpace = (XrColorSpaceFB)options.colour_own;
+        }
     }
     return XR_SUCCESS;
 }
@@ -2042,7 +2087,7 @@ XrResult xrCreateSession(XrInstance, const XrSessionCreateInfo*, XrSession* sess
     return XR_SUCCESS;
 }
 XrResult xrDestroySession(XrSession) { return XR_SUCCESS; }
-XrResult xrBeginSession(XrSession, const XrSessionBeginInfo*) { return XR_SUCCESS; }
+XrResult xrBeginSession(XrSession, const XrSessionBeginInfo*) { ++sessionBegins; return XR_SUCCESS; }
 XrResult xrEndSession(XrSession) { return XR_SUCCESS; }
 XrResult xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* info, XrSpace* space) { *space = (XrSpace)(uintptr_t)(info->referenceSpaceType + 10); return XR_SUCCESS; }
 XrResult xrDestroySpace(XrSpace) { return XR_SUCCESS; }
@@ -2155,6 +2200,11 @@ XrResult xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state)
     if (refresh == options.refreshes) commands.push_back(APP_CMD_DESTROY);
     if (refresh == options.drop_at || refresh == options.drop2_at) CloseConnections();
     if (refresh == options.stop_at) sessionStates.push_back(XR_SESSION_STATE_STOPPING);
+    if (refresh == options.wake_at)
+    {
+        for (const XrSessionState state : {XR_SESSION_STATE_STOPPING, XR_SESSION_STATE_IDLE, XR_SESSION_STATE_READY})
+            sessionStates.push_back(state);
+    }
     if (refresh == options.pause_at) commands.push_back(APP_CMD_PAUSE);
     if (refresh == options.boot_jump_at) bootJumpNs += options.boot_jump_s * 1000000000;
     if (IsSilent()) usleep(1000);
@@ -2418,7 +2468,8 @@ int main(int count, char** arguments)
         OPTION(xr_lead_us), OPTION(mac_reads_v1),
         OPTION(perf_ext), OPTION(thread_ext), OPTION(perf_notice_at), OPTION(buffers), OPTION(native_fence), OPTION(fence_fails), OPTION(image_fails),
         OPTION(surface_ext), OPTION(surface_projection), OPTION(surface_quads), OPTION(end_error_at), OPTION(resize_at), OPTION(surface_slots), OPTION(late_output_us), OPTION(id_ahead_us), OPTION(latch_lead_us),
-        OPTION(meta_metrics)};
+        OPTION(meta_metrics),
+        OPTION(colour_ext), OPTION(colour_709), OPTION(colour_result), OPTION(colour_list_fails), OPTION(colour_own), OPTION(wake_at)};
     for (int i = 2; i < count; ++i)
     {
         const std::string text = arguments[i];

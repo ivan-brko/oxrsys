@@ -18,6 +18,10 @@
 //                            TrackingLost and the movement stop then judge the position only while it is tracked
 //                            and the orientation always (10 and 30 degrees stay). Logs "LAB tracking 3DOF|6DOF:
 //                            view_state_flags <n>" whenever it changes
+//   colourspace=default|rec709|p3|rec2020
+//                            XR_FB_color_space: tells the headset which colours the pictures mean, at each session
+//                            begin, and logs what the headset lists. default sets nothing and only logs: the picture to
+//                            compare with. It changes no work per refresh. The stream is made as BT.709.
 //   lead=<ms>                surface: the model's latch this many whole ms (0 to 20) before the display time, not 4
 //   samplephase              asks the Mac for its pose-read phase (SamplePhase.h) and sends one tracking sample of each
 //                            refresh to arrive just before that read; a Mac without sample_phase sends nothing, and the
@@ -34,6 +38,16 @@
 namespace lab
 {
 
+// The word colourspace=. LabPerf knows no OpenXR: XrApp turns these into its XrColorSpaceFB.
+enum class ColourSpace
+{
+    NotAsked, // no word: XR_FB_color_space is not even enabled
+    Default,  // the headset's own choice: nothing is set
+    Rec709,
+    P3,
+    Rec2020,
+};
+
 struct PerfOptions
 {
     // XrPerfSettingsLevelEXT: 0 power savings, 25 sustained low, 50 sustained high, 75 boost. -1: not set.
@@ -48,6 +62,7 @@ struct PerfOptions
     bool samplePhase = false;
     bool allow3dof = false;
     int latchLeadMs = -1; // lead=<ms>; -1: not set
+    ColourSpace colourSpace = ColourSpace::NotAsked;
 
     bool UsesPerfSettings() const { return watch || cpuLevel >= 0 || gpuLevel >= 0; }
     // "cpu=high gpu=high fence cache", or "none".
@@ -70,6 +85,7 @@ PerfFileResult ReadPerfOptions(const char* file, PerfOptions* options, std::stri
 void TakePerfOptions(const char* filesFolder);
 const PerfOptions& Perf();
 const char* PerfLevelName(int level);
+const char* ColourSpaceName(ColourSpace space); // as in the word
 
 // Times of the client's own work, a log line every few seconds: what the options change, next to the records.
 class PerfStats

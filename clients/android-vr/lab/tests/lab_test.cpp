@@ -654,6 +654,18 @@ static void TestPerf()
     CHECK(Described("lead=-1") == "refused: unknown word 'lead=-1'");
     CHECK(Described("lead=100") == "refused: unknown word 'lead=100'");
     CHECK(Described("lead=8ms") == "refused: unknown word 'lead=8ms'");
+    CHECK(PerfOptions{}.colourSpace == ColourSpace::NotAsked);
+    CHECK(Described("colourspace=default") == "colourspace=default");
+    CHECK(Described("colourspace=rec709") == "colourspace=rec709");
+    CHECK(Described("colourspace=p3") == "colourspace=p3"); // and not the word p3 = thread
+    CHECK(Described("colourspace=rec2020") == "colourspace=rec2020");
+    CHECK(Described("p3 lead=8 colourspace=rec709 allow3dof") == "thread allow3dof colourspace=rec709 lead=8");
+    CHECK(Described("colourspace=p3 colourspace=rec709") == "colourspace=rec709"); // the later word counts
+    CHECK(Described("colourspace=") == "refused: unknown word 'colourspace='");
+    CHECK(Described("colourspace=unset") == "refused: unknown word 'colourspace=unset'");
+    CHECK(Described("colourspace=REC709") == "refused: unknown word 'colourspace=REC709'");
+    CHECK(Described("colorspace=rec709") == "refused: unknown word 'colorspace=rec709'");
+    CHECK(Described("colourspace") == "refused: unknown word 'colourspace'");
 
     PerfOptions options;
     options.cache = true;
