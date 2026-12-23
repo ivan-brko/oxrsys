@@ -220,6 +220,7 @@ set(OXRSYS_LOGCAT_TEST_ENV
 
 add_executable(oxrsys_runtime_tests
     tests/TestBoundedDrain.cpp
+    tests/TestChipTestGate.cpp
     tests/TestClientAdmission.cpp
     tests/TestClientLiveness.cpp
     tests/TestConfig.cpp
@@ -371,6 +372,7 @@ set(OXRSYS_RUNTIME_TEST_TARGETS
 )
 
 add_executable(oxrsys_runtime_api_tests
+    tests/ApiTestListener.cpp
     tests/TestRuntimeApi.cpp
     tests/TestMetalSupport.mm
 )
@@ -394,12 +396,17 @@ target_compile_definitions(oxrsys_runtime_api_tests PRIVATE
     OXRSYS_VERSION_PATCH=${OXRSYS_VERSION_PATCH}
 )
 add_dependencies(oxrsys_runtime_api_tests oxrsys_runtime)
-add_test(NAME oxrsys_runtime_api_tests COMMAND oxrsys_runtime_api_tests)
-set_tests_properties(oxrsys_runtime_api_tests PROPERTIES
-    ENVIRONMENT
-        "HOME=${OXRSYS_TEST_HOME};XR_RUNTIME_JSON=$<TARGET_FILE_DIR:oxrsys_runtime>/oxrsys-runtime.json"
-    TIMEOUT 120
-)
+# Not a part of ctest unless asked for: the program loads the whole runtime, which opens sessions of the Mac's hardware encoder
+# and listens on its network port, and ctest ends it after the time limit (tests/ChipTestGate.h).
+option(OXRSYS_CTEST_RUNTIME_API_TESTS "Let ctest start oxrsys_runtime_api_tests" OFF)
+if(OXRSYS_CTEST_RUNTIME_API_TESTS)
+    add_test(NAME oxrsys_runtime_api_tests COMMAND oxrsys_runtime_api_tests)
+    set_tests_properties(oxrsys_runtime_api_tests PROPERTIES
+        ENVIRONMENT
+            "OXRSYS_RUNTIME_API_TESTS=encoder and network port;HOME=${OXRSYS_TEST_HOME};XR_RUNTIME_JSON=$<TARGET_FILE_DIR:oxrsys_runtime>/oxrsys-runtime.json"
+        TIMEOUT 120
+    )
+endif()
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_runtime_api_tests)
 
 # The Link Home helper and the encoder tests use the same media stack.
@@ -471,32 +478,69 @@ set_target_properties(oxrsys-link-home PROPERTIES
 )
 add_dependencies(oxrsys_runtime oxrsys-link-home)
 
-add_executable(oxrsys_videotoolbox_encoder_tests
+# Everything that draws on the graphics chip but needs no video encoder. It does not link VideoToolbox: nm -u must show no VT
+# function.
+add_executable(oxrsys_graphics_tests
     tests/TestLinkHomeBridge.cpp
     tests/TestLinkHomeScene.mm
+    tests/TestOverlayCompositor.mm
+    tests/TestSwapchainMetal.mm
+    tests/TestVideoCopyShader.mm
+    runtime/src/LinkHomeBridge.cpp
+    runtime/src/OverlayCompositor.mm
+    runtime/src/Runtime.cpp
+    runtime/src/RuntimeSockets.cpp
+    runtime/src/SwapchainCommon.cpp
+    runtime/src/SwapchainMetal.mm
+    runtime/src/SwapchainVulkan.cpp
+)
+target_include_directories(oxrsys_graphics_tests PRIVATE
+    runtime/src
+    common
+    ${openxr_SOURCE_DIR}/include
+)
+target_link_libraries(oxrsys_graphics_tests PRIVATE
+    oxrsys_xrsp
+    oxrsys_link_scene
+    Catch2::Catch2WithMain
+    spdlog::spdlog
+    glm::glm
+    OXRSYS::VulkanHeaders
+    ${CMAKE_DL_LIBS}
+    "-framework CoreFoundation"
+    "-framework CoreVideo"
+    "-framework Foundation"
+    "-framework IOKit"
+    "-framework Metal"
+)
+target_compile_definitions(oxrsys_graphics_tests PRIVATE
+    XR_USE_GRAPHICS_API_METAL
+    XR_USE_GRAPHICS_API_VULKAN
+    OXRSYS_VERSION_MAJOR=${OXRSYS_VERSION_MAJOR}
+    OXRSYS_VERSION_MINOR=${OXRSYS_VERSION_MINOR}
+    OXRSYS_VERSION_PATCH=${OXRSYS_VERSION_PATCH}
+)
+add_test(NAME oxrsys_graphics_tests COMMAND oxrsys_graphics_tests)
+set_tests_properties(oxrsys_graphics_tests PROPERTIES ENVIRONMENT "${OXRSYS_ISOLATED_TEST_ENV}" TIMEOUT 60)
+list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_graphics_tests)
+
+add_executable(oxrsys_videotoolbox_encoder_tests
+    tests/ChipTestListener.cpp
     tests/TestLinkServer.mm
     ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestVideoToolboxEncoder.mm
     tests/TestEncoderHelperClient.mm
-    tests/TestOverlayCompositor.mm
-    tests/TestVideoCopyShader.mm
 )
 target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)
 target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain)
 target_compile_definitions(oxrsys_videotoolbox_encoder_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
 )
-add_test(NAME oxrsys_videotoolbox_encoder_tests
-    COMMAND oxrsys_videotoolbox_encoder_tests
-)
 # The encoder tests drive the build's own native-arm64 helper, wherever the
 # runtime dylib that would normally sit beside it is.
 add_dependencies(oxrsys_videotoolbox_encoder_tests oxrsys-encoder-helper)
-set_tests_properties(oxrsys_videotoolbox_encoder_tests PROPERTIES
-    ENVIRONMENT
-        "${OXRSYS_ISOLATED_TEST_ENV};OXRSYS_ENCODER_HELPER_PATH=$<TARGET_FILE:oxrsys-encoder-helper>"
-    TIMEOUT 60
-)
+# Never a part of ctest: every test needs OXRSYS_CHIP_TEST with its name (tests/ChipTestGate.h), and ctest ends a test that takes
+# too long, which must not happen to one that hangs with a picture in the encoder.
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_videotoolbox_encoder_tests)
 
 # The runtime's VideoEncoder against a stand-in for VideoToolbox's encoder that keeps pictures or never comes back. The test

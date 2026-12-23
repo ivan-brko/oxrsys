@@ -155,8 +155,10 @@ lipo -archs build/macos-x64/runtime/oxrsys-encoder-helper     # arm64
 `scripts/macos_build_package.sh` copies it into the package as
 `runtime/oxrsys-encoder-helper` and refuses a helper that is not arm64-only;
 `scripts/macos_sign_notarize.sh` signs it with the hardened runtime and ships
-it in the archive. ctest runs `oxrsys_videotoolbox_encoder_tests` with
-`OXRSYS_ENCODER_HELPER_PATH` pointing at the build's own helper.
+it in the archive. ctest does not run `oxrsys_videotoolbox_encoder_tests`: by
+hand, one test at a time, with `OXRSYS_CHIP_TEST` holding its exact name
+(`tests/ChipTestGate.h`) and `OXRSYS_ENCODER_HELPER_PATH` pointing at the build's
+own helper.
 
 To iterate on the helper alone, either of these still works:
 
