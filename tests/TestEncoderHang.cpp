@@ -292,6 +292,14 @@ TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not de
         CHECK(closed == 0);
         CHECK(destroyed == 0);
     }
+    SECTION("no hang, but a destructor cannot try again: left behind, so that it does not abort")
+    {
+        CHECK(TryToEnd([&] { return DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path); }, watch));
+        CHECK(slot == nullptr);
+        CHECK(released == 1);
+        CHECK(destroyed == 0);
+        CHECK_FALSE(MarkerCounts(folder.path, BootId())); // that was no hang
+    }
     SECTION("empty slot")
     {
         slot.reset();
@@ -313,7 +321,8 @@ TEST_CASE("Encoder hang: a destructor tries again, and waits before it gives up"
     {
         const int64_t started = NowNs();
         CHECK_FALSE(TryToEnd([&] { return ++tries < 0; }, watch));
-        CHECK(tries == 8);
+        CHECK(tries == 9); // the last one is allowed to leave encoders behind
+        CHECK_FALSE(LastTry());
         CHECK(NowNs() - started < 100 * kMs);
     }
     SECTION("a hang: waits for the time to hold")

@@ -39,8 +39,7 @@ Marker ReadMarker(const std::string& directory)
     return marker;
 }
 
-} // namespace
-
+// The session calls back into this code, also after the application has unloaded it.
 void KeepLibraryLoaded()
 {
     Dl_info library = {};
@@ -55,6 +54,7 @@ void KeepLibraryLoaded()
         spdlog::warn("EncoderHang: the runtime could not be kept in memory");
     }
 }
+} // namespace
 
 Watch& ProcessWatch()
 {
@@ -153,6 +153,18 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
         return false;
     }
     return true;
+}
+
+void LeftBehind()
+{
+    spdlog::warn("EncoderHang: an encoder session did not close; it is left open in memory until the application ends");
+    KeepLibraryLoaded();
+}
+
+std::atomic<bool>& LastTry()
+{
+    static std::atomic<bool> last{false};
+    return last;
 }
 
 bool Retry::May(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs)

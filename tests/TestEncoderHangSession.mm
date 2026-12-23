@@ -351,6 +351,62 @@ TEST_CASE("An encoder that is closed while it hangs is left behind after 2 s", "
     }
 }
 
+TEST_CASE("An idle encoder whose session does not close is left behind too, and nothing is aborted", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto encoder = std::make_shared<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Blocks); // no picture is in it: only CompleteFrames does not come back
+        const int closedBefore = Chip().Get(&FakeChip::closed);
+        const int64_t started = encoder_hang::NowNs();
+        // As StreamingServer::Stop, called again by the destructors. False here is what they answer with std::terminate.
+        CHECK(encoder_hang::TryToEnd([&] { return encoder_hang::DrainOrLeave(encoder, 500ms); }));
+        CHECK(encoder == nullptr);
+        CHECK(encoder_hang::NowNs() - started < 3'000'000'000); // seen as a hang, not by the last try
+        CHECK(encoder_hang::Hangs());
+        CHECK(std::filesystem::exists(OwnMarker()));
+        CHECK(encoder_hang::ProcessWatch().HoldLeftNs(encoder_hang::NowNs()) > 200'000'000'000); // the process' end waits
+        Chip().GiveBack();
+        CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
+        CHECK(Chip().Get(&FakeChip::closed) == closedBefore + 1);
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("The last owner of a hanging encoder can let go of it", "[encoder][hang]")
+{
+    // As at a connection: whatever way the runtime loses the encoder, the application goes on.
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(*encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        const int calls = Chip().Calls();
+
+        auto dropped = std::make_shared<std::atomic<bool>>(false);
+        std::thread([dropped, encoder = std::move(encoder)]() mutable {
+            encoder.reset();
+            dropped->store(true);
+        }).detach();
+        CHECK(WaitFor([&] { return dropped->load(); }, 2000ms));
+        CHECK(stand.image.expired());
+        CHECK(Chip().Calls() == calls);
+        Chip().GiveBack(); // its late answer finds the encoder still there
+        CHECK(WaitFor([&] { return *stand.answers == 1; }));
+        CHECK(WaitFor([&] { return dropped->load(); }));
+        [stand.queue release];
+    }
+}
+
 TEST_CASE("A late picture holds up the end of its session, and the session ends in order", "[encoder][hang]")
 {
     @autoreleasepool
