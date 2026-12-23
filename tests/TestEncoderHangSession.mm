@@ -173,7 +173,7 @@ struct Stand
     }
 };
 
-std::string Marker()
+std::string OwnMarker()
 {
     return encoder_hang::MarkerPath(encoder_hang::MarkerDirectory());
 }
@@ -287,7 +287,7 @@ TEST_CASE("After a hang the encoder is asked for nothing more, and the applicati
             REQUIRE(stand.Send(*encoder));
             REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
             REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
-            CHECK(std::filesystem::exists(Marker()));
+            CHECK(std::filesystem::exists(OwnMarker()));
 
             const int calls = Chip().Calls();
             const auto started = std::chrono::steady_clock::now();
@@ -312,7 +312,7 @@ TEST_CASE("After a hang the encoder is asked for nothing more, and the applicati
             Chip().GiveBack();
             CHECK(WaitFor([&] { return *stand.answers == 1; }));
             CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
-            CHECK_FALSE(std::filesystem::exists(Marker()));
+            CHECK_FALSE(std::filesystem::exists(OwnMarker()));
             VideoEncoder next;
             CHECK(stand.Start(next));
             CHECK(next.Shutdown());
@@ -365,7 +365,7 @@ TEST_CASE("A late picture holds up the end of its session, and the session ends 
         Chip().GiveBack();
         CHECK(encoder.Shutdown(5s));
         CHECK(*stand.answers == 1);
-        CHECK_FALSE(std::filesystem::exists(Marker()));
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
     }
 }
@@ -446,7 +446,7 @@ TEST_CASE("The marker of another run stops a new session until it is deleted", "
         VideoEncoder encoder;
         CHECK_FALSE(stand.Start(encoder));
         CHECK(Chip().Calls() == calls);
-        std::filesystem::remove(Marker());
+        std::filesystem::remove(OwnMarker());
         CHECK(stand.Start(encoder));
         CHECK(encoder.Shutdown());
         [stand.queue release];
