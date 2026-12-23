@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -264,8 +265,10 @@ void RemoveMarker(const std::string& directory);
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
 // False when a session must not be opened now: hung, a picture is late, or the marker counts.
 bool MayOpenSession(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
-// Keeps this library in memory: a session that was left behind calls back into it.
-void KeepLibraryLoaded();
+// An encoder session that did not close stays open in memory: one log line, and this library stays loaded for its callbacks.
+void LeftBehind();
+// The last try of a destructor: whatever has not drained by now is left behind, hang or not.
+std::atomic<bool>& LastTry();
 // For the end of the process: returns when no picture is in the encoder any more or the time to hold is over.
 void HoldBeforeEnd(Watch& watch);
 
@@ -276,7 +279,8 @@ bool IsLate();
 bool MayOpenSession();
 
 // For destructors, which cannot be tried again: stops up to 8 times, because a picture that is late may take 2 s until it
-// counts as a hang and its encoder is left behind. False: it did not stop, and the time to hold is over.
+// counts as a hang and its encoder is left behind. After that DrainOrLeave leaves behind what still has not drained, so that no
+// encoder makes a destructor abort. False: it did not stop for another reason, and the time to hold is over.
 template <class Stop>
 bool TryToEnd(Stop&& stop, Watch& watch = ProcessWatch())
 {
@@ -287,8 +291,14 @@ bool TryToEnd(Stop&& stop, Watch& watch = ProcessWatch())
             return true;
         }
     }
-    HoldBeforeEnd(watch);
-    return false;
+    LastTry() = true;
+    const bool stopped = stop();
+    LastTry() = false;
+    if (!stopped)
+    {
+        HoldBeforeEnd(watch);
+    }
+    return stopped;
 }
 
 // Closes the encoder in slot. True: slot is empty, because the encoder has drained, or because it hangs and was left behind:
@@ -302,10 +312,11 @@ bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeo
         slot.reset();
         return true;
     }
-    if (!Hung(watch, directory, NowNs()))
+    if (!Hung(watch, directory, NowNs()) && !LastTry())
     {
         return false;
     }
+    LeftBehind();
     slot->ReleaseFrameSources(); // the application may destroy its swapchains
     static_cast<void>(new std::shared_ptr<Encoder>(std::move(slot))); // never deleted
     slot.reset();
@@ -318,8 +329,8 @@ bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeo
     return DrainOrLeave(slot, timeout, ProcessWatch(), MarkerDirectory());
 }
 
-// A new encoder that may be dropped unused, because the old one did not drain. Closing an idle session can block as well while
-// the hardware hangs, and the plain destructor would then end the application. This one is left behind instead.
+// Every encoder of the runtime. If it does not close within 0.5 s after its last owner let go, it is left behind: a session can
+// block while it closes when the hardware hangs, and the plain destructor would then end the application.
 template <class Encoder>
 std::shared_ptr<Encoder> MakeDroppable()
 {
@@ -329,7 +340,7 @@ std::shared_ptr<Encoder> MakeDroppable()
             delete encoder;
             return;
         }
-        KeepLibraryLoaded();
+        LeftBehind();
         encoder->ReleaseFrameSources();
     });
 }

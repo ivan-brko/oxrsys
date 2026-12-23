@@ -2389,7 +2389,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         }
         if (!encoderReplacementDeferred && encoder_ == nullptr)
         {
-            encoder_ = std::make_shared<VideoEncoder>();
+            encoder_ = oxrsys::encoder_hang::MakeDroppable<VideoEncoder>();
         }
         else if (encoderReplacementDeferred)
         {
@@ -2754,7 +2754,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         }
         if (!encoderReplacementDeferred && encoder_ == nullptr)
         {
-            encoder_ = std::make_shared<VideoEncoder>();
+            encoder_ = oxrsys::encoder_hang::MakeDroppable<VideoEncoder>();
         }
         else if (encoderReplacementDeferred)
         {

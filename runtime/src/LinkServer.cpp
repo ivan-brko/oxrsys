@@ -474,7 +474,7 @@ void LinkServer::StartEncoder(const HomeTracking& stream)
     }
     frames_.Start();
     if (!encoder_)
-        encoder_ = std::make_shared<VideoEncoder>();
+        encoder_ = encoder_hang::MakeDroppable<VideoEncoder>();
     connected_.store(true);
     encodeThread_ = std::thread(&LinkServer::EncodeLoop, this, stream.codec, stream.limit, stream.legacy,
                                 stream.width, stream.height);

@@ -2084,9 +2084,15 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                 }
                 if (compressionSession != nullptr)
                 {
+                    // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a
+                    // picture without an answer: after 2 s a hang, and the encoder is left behind.
+                    oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
+                    const uint64_t closing =
+                        inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
                     VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
                     VTCompressionSessionInvalidate(compressionSession);
                     CFRelease(compressionSession);
+                    watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
                 }
                 ReclaimInProcessFrames("VideoToolbox session invalidated");
                 {
