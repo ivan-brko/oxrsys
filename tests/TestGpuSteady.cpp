@@ -944,7 +944,13 @@ public:
         logger->set_pattern("%v");
         spdlog::set_default_logger(logger);
     }
-    ~Said() { spdlog::set_default_logger(before_); }
+    ~Said()
+    {
+        spdlog::set_default_logger(before_);
+        // The runtime has spdlog flush every logger it knows once a second, from a thread of its own: not this one
+        // any more when text_ goes.
+        spdlog::drop("said");
+    }
     // Only when no thread of the test logs any more.
     int Count(const std::string& words) const
     {
