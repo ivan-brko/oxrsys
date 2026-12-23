@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -157,6 +158,81 @@ private:
     Change change_ = Change::None;
 };
 
+// Only for the log: does macOS give back the pictures that were in the encoder when the Mac went to sleep? Not known, and a lost
+// one would look like a hang after waking. nowNs stands still while the Mac sleeps; sleptNs is how long it has slept in all.
+class SleepLog
+{
+public:
+    struct Line
+    {
+        size_t pictures = 0;
+        size_t failed = 0; // of them came back without being encoded
+        int64_t awakeMs = 0;
+        bool back = false; // false: some are still out 2 s after waking
+    };
+
+    void Submitted(uint64_t number, int64_t nowNs, int64_t sleptNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        See(nowNs, sleptNs);
+        in_.insert(number);
+    }
+
+    std::optional<Line> Answered(uint64_t number, int64_t nowNs, int64_t sleptNs, bool encoded)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        See(nowNs, sleptNs);
+        in_.erase(number);
+        if (waiting_.erase(number) == 0)
+        {
+            return std::nullopt;
+        }
+        line_.failed += encoded ? 0 : 1;
+        if (!waiting_.empty())
+        {
+            return std::nullopt;
+        }
+        line_.awakeMs = (nowNs - wokeNs_) / 1'000'000;
+        line_.back = true;
+        return line_;
+    }
+
+    // Once after a sleep, when some are still out.
+    std::optional<Line> Look(int64_t nowNs, int64_t sleptNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        See(nowNs, sleptNs);
+        if (waiting_.empty() || told_ || nowNs - wokeNs_ < 2'000'000'000)
+        {
+            return std::nullopt;
+        }
+        told_ = true;
+        line_.awakeMs = (nowNs - wokeNs_) / 1'000'000;
+        return line_;
+    }
+
+private:
+    void See(int64_t nowNs, int64_t sleptNs)
+    {
+        if (sleptNs - sleptNs_ >= 1'000'000'000 && !in_.empty())
+        {
+            waiting_ = in_;
+            line_ = {.pictures = in_.size()};
+            wokeNs_ = nowNs;
+            told_ = false;
+        }
+        sleptNs_ = sleptNs;
+    }
+
+    std::mutex mutex_;
+    std::set<uint64_t> in_;
+    std::set<uint64_t> waiting_; // of them, those from before the sleep
+    Line line_;
+    int64_t sleptNs_ = 0;
+    int64_t wokeNs_ = 0;
+    bool told_ = false;
+};
+
 // What the person reads, in the log and in the status file.
 inline constexpr const char* kMessage =
     "The Mac's video encoder has stopped answering. Save your work, leave this application open for 4 minutes, then restart "
@@ -166,6 +242,11 @@ inline constexpr const char* kMessage =
 Watch& ProcessWatch();
 // Nanoseconds that do not go on while the Mac sleeps.
 int64_t NowNs();
+// How long the Mac has slept since its start.
+int64_t SleptNs();
+// Watch::Submitted and Watch::Answered of this process' watch, with the log line about a sleep.
+uint64_t PictureIn();
+void PictureOut(uint64_t number, bool encoded);
 // Another value after each start of the Mac; empty when macOS does not tell. Not the time of the start: that value moves when
 // the clock is set.
 std::string BootId();

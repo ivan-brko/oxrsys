@@ -39,6 +39,30 @@ Marker ReadMarker(const std::string& directory)
     return marker;
 }
 
+
+SleepLog& ProcessSleepLog()
+{
+    static SleepLog* const log = new SleepLog(); // as ProcessWatch
+    return *log;
+}
+
+void Write(const std::optional<SleepLog::Line>& line)
+{
+    if (!line)
+    {
+        return;
+    }
+    if (line->back)
+    {
+        spdlog::info("EncoderHang: the Mac slept with {} pictures in the encoder; all were given back within {} ms of waking, {} "
+                     "of them not encoded", line->pictures, line->awakeMs, line->failed);
+    }
+    else
+    {
+        spdlog::warn("EncoderHang: the Mac slept with {} pictures in the encoder; not all were given back {} ms after waking",
+                     line->pictures, line->awakeMs);
+    }
+}
 } // namespace
 
 void KeepLibraryLoaded()
@@ -65,6 +89,25 @@ Watch& ProcessWatch()
 int64_t NowNs()
 {
     return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+
+int64_t SleptNs()
+{
+    // The first of the two clocks goes on while the Mac sleeps.
+    return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) - NowNs();
+}
+
+uint64_t PictureIn()
+{
+    const uint64_t number = ProcessWatch().Submitted(NowNs());
+    ProcessSleepLog().Submitted(number, NowNs(), SleptNs());
+    return number;
+}
+
+void PictureOut(uint64_t number, bool encoded)
+{
+    ProcessWatch().Answered(number, NowNs(), encoded);
+    Write(ProcessSleepLog().Answered(number, NowNs(), SleptNs(), encoded));
 }
 
 std::string BootId()
@@ -200,6 +243,7 @@ const std::string& MarkerDirectory()
 
 bool Hangs()
 {
+    Write(ProcessSleepLog().Look(NowNs(), SleptNs()));
     return Hung(ProcessWatch(), MarkerDirectory(), NowNs());
 }
 

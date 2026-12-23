@@ -263,6 +263,67 @@ TEST_CASE("Encoder hang: a caller that asks with every picture gets one answer a
     CHECK(retry.May(watch, folder.path, "boot-a", now + 1000 * kMs));
 }
 
+TEST_CASE("Encoder hang: the log says what became of pictures in the encoder when the Mac slept", "[encoder][hang][sleep]")
+{
+    constexpr int64_t kSlept = 3'600'000 * kMs; // from before the first picture: not of interest
+    SleepLog log;
+    log.Submitted(1, 100 * kMs, kSlept);
+    log.Submitted(2, 111 * kMs, kSlept);
+
+    SECTION("no sleep, no line")
+    {
+        CHECK_FALSE(log.Look(5000 * kMs, kSlept));
+        CHECK_FALSE(log.Answered(1, 5000 * kMs, kSlept + 999 * kMs, true));
+        CHECK_FALSE(log.Answered(2, 5001 * kMs, kSlept + 999 * kMs, true));
+    }
+    SECTION("asleep with an empty encoder: no line")
+    {
+        log.Answered(1, 120 * kMs, kSlept, true);
+        log.Answered(2, 120 * kMs, kSlept, true);
+        log.Submitted(3, 130 * kMs, kSlept + 60'000 * kMs);
+        CHECK_FALSE(log.Look(5000 * kMs, kSlept + 60'000 * kMs));
+        CHECK_FALSE(log.Answered(3, 5001 * kMs, kSlept + 60'000 * kMs, true));
+    }
+    SECTION("given back after waking")
+    {
+        const int64_t slept = kSlept + 60'000 * kMs;
+        CHECK_FALSE(log.Look(120 * kMs, slept));
+        log.Submitted(3, 125 * kMs, slept); // a new one is not counted
+        CHECK_FALSE(log.Answered(1, 130 * kMs, slept, true));
+        const auto line = log.Answered(2, 140 * kMs, slept, false);
+        REQUIRE(line);
+        CHECK(line->back);
+        CHECK(line->pictures == 2);
+        CHECK(line->failed == 1);
+        CHECK(line->awakeMs == 20);
+        CHECK_FALSE(log.Answered(3, 141 * kMs, slept, true));
+        CHECK_FALSE(log.Look(9000 * kMs, slept));
+    }
+    SECTION("the answer itself is the first to see the sleep")
+    {
+        CHECK_FALSE(log.Answered(1, 120 * kMs, kSlept + 60'000 * kMs, true));
+        const auto line = log.Answered(2, 121 * kMs, kSlept + 60'000 * kMs, true);
+        REQUIRE(line);
+        CHECK(line->pictures == 2);
+    }
+    SECTION("lost: one line after 2 s, and another if they come after all")
+    {
+        const int64_t slept = kSlept + 60'000 * kMs;
+        CHECK_FALSE(log.Look(120 * kMs, slept));
+        CHECK_FALSE(log.Look(2119 * kMs, slept));
+        const auto line = log.Look(2120 * kMs, slept);
+        REQUIRE(line);
+        CHECK_FALSE(line->back);
+        CHECK(line->pictures == 2);
+        CHECK_FALSE(log.Look(3000 * kMs, slept));
+        log.Answered(1, 9000 * kMs, slept, true);
+        const auto late = log.Answered(2, 9120 * kMs, slept, true);
+        REQUIRE(late);
+        CHECK(late->back);
+        CHECK(late->awakeMs == 9000);
+    }
+}
+
 TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not destroyed", "[encoder][hang]")
 {
     Folder folder;

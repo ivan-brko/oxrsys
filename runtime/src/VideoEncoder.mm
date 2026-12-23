@@ -254,7 +254,7 @@ void FinalizeEncodeFrame(EncodeFrameContext* context, bool frameDropped)
 
     if (context->hangNumber != 0)
     {
-        oxrsys::encoder_hang::ProcessWatch().Answered(context->hangNumber, oxrsys::encoder_hang::NowNs(), !frameDropped);
+        oxrsys::encoder_hang::PictureOut(context->hangNumber, !frameDropped);
     }
     auto now = Clock::now();
     context->metrics.frameDropped = frameDropped;
@@ -2945,7 +2945,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             const uint32_t slot = (uint32_t)context->slotIndex;
             context->metrics.encodeSubmitMs = 0.0;
             context->encodeSubmitFinished = Clock::now();
-            context->hangNumber = oxrsys::encoder_hang::ProcessWatch().Submitted(oxrsys::encoder_hang::NowNs());
+            context->hangNumber = oxrsys::encoder_hang::PictureIn();
             {
                 std::lock_guard<std::mutex> lock(this->helperContextMutex_);
                 this->helperContexts_[cookie] = context;
@@ -3026,7 +3026,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 context->encodeSubmitFinished = submitReady;
                 if (this->inProcessSessionHardware_) // a software session may keep pictures back until it is flushed
                 {
-                    context->hangNumber = oxrsys::encoder_hang::ProcessWatch().Submitted(oxrsys::encoder_hang::NowNs());
+                    context->hangNumber = oxrsys::encoder_hang::PictureIn();
                 }
                 {
                     std::lock_guard<std::mutex> contextLock(this->inProcessContextMutex_);
