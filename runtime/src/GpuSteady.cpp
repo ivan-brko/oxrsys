@@ -126,6 +126,7 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
 
 bool Worker::Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, const Limits& limits)
 {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_);
     std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable() || chip == nullptr || !readConditions)
     {
@@ -135,6 +136,7 @@ bool Worker::Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, co
     chip_ = std::move(chip);
     readConditions_ = std::move(readConditions);
     limits_ = limits;
+    allBack_ = true;
     pictures_.store(0, std::memory_order_relaxed);
     starts_.store(0, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
@@ -142,8 +144,9 @@ bool Worker::Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, co
     return true;
 }
 
-void Worker::Stop()
+bool Worker::Stop()
 {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_);
     std::thread thread;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -151,12 +154,19 @@ void Worker::Stop()
         thread = std::move(thread_);
     }
     wake_.notify_all();
-    if (thread.joinable())
+    if (!thread.joinable())
     {
-        thread.join();
-        chip_.reset();
+        return true;
     }
+    thread.join();
     running_.store(false, std::memory_order_release);
+    if (!allBack_)
+    {
+        (void)chip_.release(); // on purpose: the commands still in the chip may need it
+        return false;
+    }
+    chip_.reset();
+    return true;
 }
 
 void Worker::LogShare(const char* what, std::chrono::duration<double> time)
@@ -258,9 +268,15 @@ void Worker::Loop()
         }
     }
 
+    // Also when it rested last: a rest on a full chip may have left a command behind.
+    allBack_ = !prepared || chip_->Drain(limits_.endTimeout);
+    if (!allBack_)
+    {
+        spdlog::warn("GpuSteady: the last commands have not come back from the graphics chip within {} ms; they are "
+                     "left to it", limits_.endTimeout.count());
+    }
     if (rest == Rest::None)
     {
-        chip_->Drain(limits_.commandTimeout);
         LogShare((std::string("stop, ") + Describe(Rest::StreamEnded) + ";").c_str(), Clock::now() - lineStart);
         filling_.store(false, std::memory_order_release);
     }

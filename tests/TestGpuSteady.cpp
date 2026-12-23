@@ -63,6 +63,7 @@ struct Board
     std::atomic<int> prepared{0};
     std::atomic<uint64_t> commands{0};
     std::atomic<int> drained{0};
+    std::atomic<int> unfinished{0}; // so many of the next waits end with commands still in the chip
     std::atomic<bool> destroyed{false};
     std::atomic<bool> preparable{true};
     std::atomic<bool> fails{false};
@@ -97,6 +98,11 @@ public:
     bool Drain(std::chrono::milliseconds) override
     {
         ++board_.drained;
+        if (board_.unfinished > 0)
+        {
+            --board_.unfinished;
+            return false;
+        }
         return true;
     }
     Totals TakeTotals() override { return {}; }
@@ -439,6 +445,55 @@ TEST_CASE("GpuSteady: a chip that cannot, a failed command and a late one end wi
         worker.Stop();
     }
     CHECK(board.destroyed.load());
+}
+
+TEST_CASE("GpuSteady: the end waits for every command, and gives the chip up only when one never comes back",
+          "[gpusteady]")
+{
+    Board board;
+    gs::Worker worker;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, QuickLimits()));
+    SECTION("a rest left a command behind, the end gets it back")
+    {
+        board.unfinished = 1;
+        {
+            Pictures pictures(worker);
+            REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+        }
+        REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        const int drained = board.drained;
+        CHECK(drained >= 1);
+        CHECK(worker.Stop());
+        CHECK(board.drained.load() > drained); // asked again, although it rested
+        CHECK(board.destroyed.load());
+    }
+    SECTION("a command never comes back")
+    {
+        Pictures pictures(worker);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+        board.unfinished = 1000;
+        const auto stopStart = std::chrono::steady_clock::now();
+        CHECK_FALSE(worker.Stop());
+        CHECK(std::chrono::steady_clock::now() - stopStart < 500ms); // the stand-in answers at once
+        CHECK_FALSE(worker.Running());
+        CHECK_FALSE(worker.Filling());
+        CHECK_FALSE(board.destroyed.load()); // left alone: the command may still need it
+        CHECK(worker.Stop());                // nothing left to stop
+
+        // The next stream has a chip of its own.
+        Board next;
+        REQUIRE(worker.Start(std::make_unique<StandInChip>(next), AllWell, QuickLimits()));
+        CHECK(Within(2s, [&] { return next.commands > 20; }));
+        CHECK(worker.Stop());
+        CHECK(next.destroyed.load());
+    }
+    SECTION("there never was a command")
+    {
+        board.unfinished = 1000;
+        CHECK(worker.Stop());
+        CHECK(board.drained.load() == 0);
+        CHECK(board.destroyed.load());
+    }
 }
 
 TEST_CASE("GpuSteady: a worker that goes out of scope while it fills ends its thread", "[gpusteady]")

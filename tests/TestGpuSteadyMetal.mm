@@ -196,8 +196,9 @@ TEST_CASE("GpuSteady on the real chip: starts, rests without pictures, starts ag
     Pictures pictures(worker);
     REQUIRE(Within(3s, [&] { return count.submitted.load() > submitted + 20 || chipTaken(); }));
     const auto stopStart = std::chrono::steady_clock::now();
-    worker.Stop();
+    const bool allBack = worker.Stop();
     const auto stopTook = std::chrono::steady_clock::now() - stopStart;
+    CHECK(allBack);
     CHECK(stopTook < 600ms);
     CHECK(count.prepared.load() == 1);
     CHECK(count.failed.load() == 0);
@@ -211,6 +212,13 @@ TEST_CASE("GpuSteady on the real chip: starts, rests without pictures, starts ag
     WARN("figures: " << submitted << " commands in the first run, mean " << mean << " ms, at least one running "
                      << 100.0 * share << " % of the time from the first picture to the rest; Stop took "
                      << stopMs << " ms");
+}
+
+TEST_CASE("GpuSteady keeps a library in memory, and says when it cannot", "[gpusteady][metal]")
+{
+    CHECK(gs::KeepLibraryLoaded(reinterpret_cast<const void*>(&gs::MakeMetalChip)));           // this program
+    CHECK(gs::KeepLibraryLoaded(reinterpret_cast<const void*>(&MTLCreateSystemDefaultDevice))); // a library
+    CHECK_FALSE(gs::KeepLibraryLoaded(nullptr));
 }
 
 TEST_CASE("GpuSteady reads heat and power of this Mac", "[gpusteady][metal]")

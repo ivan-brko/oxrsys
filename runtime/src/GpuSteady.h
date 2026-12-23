@@ -31,6 +31,13 @@
 //
 // Public Metal API only. Metal has no public way to give a queue a lower priority, so the size below keeps the filler
 // out of the way: one thread group occupies one core of the chip (of 14 or 18 in an M3 Pro), for about 0.3 ms.
+//
+// The end: Stop returns when every command has come back from the chip, or after Limits::endTimeout. A command that
+// comes back later than that finds everything it touches: its completion handler owns its state, the chip object is
+// left alone instead of destroyed, and the library stays in memory from before the first command (KeepLibraryLoaded).
+// So Stop need not fail as it does for the encoder, whose late callbacks reach into the server. Two waits have no
+// limit of their own, both on macOS: compiling the small program after the first picture, as the encoder does with
+// its own, and the question for the power source once a second.
 namespace oxrsys::gpu_steady
 {
 
@@ -60,6 +67,7 @@ struct Limits
     std::chrono::milliseconds longestPause{80'000};   // ... up to this ...
     std::chrono::milliseconds goodAfter{60'000};      // ... and back to the first after running well for so long
     std::chrono::milliseconds commandTimeout{250};    // wait at most this long for a command to finish
+    std::chrono::milliseconds endTimeout{1'000};      // ... and at the end of the stream for the last ones
     std::chrono::milliseconds restPoll{50};           // while it rests the thread looks this often
     std::chrono::milliseconds logEvery{10'000};
 };
@@ -164,6 +172,11 @@ using ReadConditions = std::function<Conditions()>;
 std::unique_ptr<Chip> MakeMetalChip(const Load& load = kLoad);
 Conditions ReadMacConditions();
 
+// Keeps the library with this address in memory until the process ends, whoever unloads it: macOS calls a command's
+// completion handler on a thread of its own, and Stop cannot see when that thread has left the handler's last line.
+// False when the address belongs to no library, or macOS refuses.
+bool KeepLibraryLoaded(const void* address);
+
 class Worker
 {
 public:
@@ -174,8 +187,10 @@ public:
 
     // Starts the thread. The chip is not touched before the first picture. False when it already runs.
     bool Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, const Limits& limits = {});
-    // Ends the thread, after the commands in flight. Safe at any time and again.
-    void Stop();
+    // Ends the thread and waits for the commands in flight. False when some had not come back after
+    // Limits::endTimeout: the worker is done with them all the same (see the end, above), and says so in the log.
+    // Safe at any time and again.
+    bool Stop();
 
     // For the thread that sends the pictures: after each one that was sent. No lock, never waits.
     void OnPicture(uint32_t refreshHz)
@@ -192,6 +207,7 @@ private:
     void Loop();
     void LogShare(const char* what, std::chrono::duration<double> time);
 
+    std::mutex lifecycle_; // one Start or Stop at a time
     std::mutex mutex_;
     std::condition_variable wake_;
     bool stopRequested_ = false;
@@ -199,6 +215,7 @@ private:
     std::unique_ptr<Chip> chip_;
     ReadConditions readConditions_;
     Limits limits_;
+    bool allBack_ = true; // written by the thread, read after its end
     std::atomic<bool> running_{false};
     std::atomic<bool> filling_{false};
     std::atomic<uint64_t> starts_{0};

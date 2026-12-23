@@ -918,7 +918,9 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
                      totals.periods, totals.busy.count() / 1000000, totals.elapsed.count() / 1000000);
     }
 
-    gpuSteady_.Stop(); // likewise; nothing to do when it never started
+    // keep_gpu_steady: likewise; nothing to do when it never started. Commands that the chip does not give back in time do
+    // not make this Stop fail: they reach nothing of the server (GpuSteady.h).
+    gpuSteady_.Stop();
 
     headsetAudio_.Stop();
 

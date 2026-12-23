@@ -10,6 +10,8 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <utility>
 
 namespace oxrsys::gpu_steady
@@ -54,6 +56,11 @@ public:
     {
         @autoreleasepool
         {
+            if (!KeepLibraryLoaded(reinterpret_cast<const void*>(&MakeMetalChip)))
+            {
+                error = "macOS does not keep the runtime's library in memory";
+                return false;
+            }
             device_ = MTLCreateSystemDefaultDevice();
             if (device_ == nil)
             {
@@ -190,6 +197,22 @@ private:
 std::unique_ptr<Chip> MakeMetalChip(const Load& load)
 {
     return std::make_unique<MetalChip>(load);
+}
+
+bool KeepLibraryLoaded(const void* address)
+{
+    Dl_info library = {};
+    if (dladdr(address, &library) == 0 || library.dli_fname == nullptr || library.dli_fbase == nullptr)
+    {
+        return false;
+    }
+    if (static_cast<const mach_header*>(library.dli_fbase)->filetype == MH_EXECUTE)
+    {
+        return true; // the program itself, as in the tests, is never unloaded
+    }
+    // The reference is kept on purpose. Today macOS would keep the runtime anyway, because it has thread-local
+    // variables (dlclose(3)); that is no promise of this code's.
+    return dlopen(library.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
 }
 
 Conditions ReadMacConditions()
