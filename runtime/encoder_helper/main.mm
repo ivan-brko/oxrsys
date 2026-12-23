@@ -21,6 +21,7 @@
 
 #define OXRSYS_ENC_IPC_WANT_MACH 1
 #include "EncoderHelperIpc.h"
+#include "EncoderKeyframes.h"
 #include "EncoderSessionColor.h"
 
 #import <CoreMedia/CoreMedia.h>
@@ -523,9 +524,10 @@ InitStatus CreateSession()
             LOGI("lowest quantiser %d", (int)minQp);
     }
 
-    int32_t keyInterval = (int32_t)(g.keyframeIntervalSec * (g.fps > 0 ? g.fps : 1));
-    SetNumberProp(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyInterval);
-    double keyDur = (double)g.keyframeIntervalSec;
+    const oxrsys::encoder_keyframes::Limits keyframes =
+        oxrsys::encoder_keyframes::LimitsFor(g.keyframeIntervalSec, g.fps);
+    SetNumberProp(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyframes.pictures);
+    const double keyDur = keyframes.seconds;
     CFNumberRef durRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &keyDur);
     VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, durRef);
     CFRelease(durRef);

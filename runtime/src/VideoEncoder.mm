@@ -4,6 +4,7 @@
 #import "Config.h"
 #import "EncoderHelperClient.h"
 #import "EncoderPathPolicy.h"
+#import "EncoderKeyframes.h"
 #import "EncoderSessionColor.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
@@ -1418,13 +1419,20 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     }
 
     uint32_t keyframeIntervalSec = config.keyframeIntervalSec;
-    int keyframeInterval = keyframeIntervalSec * std::max(fps, 1u);
+    const oxrsys::encoder_keyframes::Limits keyframeLimits =
+        oxrsys::encoder_keyframes::LimitsFor(keyframeIntervalSec, fps);
+    const int keyframeInterval = keyframeLimits.pictures;
     CFNumberRef intervalRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &keyframeInterval);
-    VTSessionSetProperty(compressionSession,
+    const OSStatus intervalStatus = VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_MaxKeyFrameInterval, intervalRef);
     CFRelease(intervalRef);
+    if (keyframeIntervalSec == 0)
+    {
+        spdlog::info("VideoEncoder: key pictures only on request (keyframe_interval_sec = 0){}",
+                     intervalStatus == noErr ? "" : "; the encoder refused the limit and may add some by itself");
+    }
 
-    double keyframeDuration = (double)keyframeIntervalSec;
+    const double keyframeDuration = keyframeLimits.seconds;
     CFNumberRef durationRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &keyframeDuration);
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, durationRef);

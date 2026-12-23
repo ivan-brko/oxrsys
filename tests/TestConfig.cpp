@@ -828,6 +828,43 @@ TEST_CASE("Config parser reads keep_gpu_steady, off by default, and it changes n
     CHECK_FALSE(parsed("keep_gpu_steady_minutes = 30").keepGpuSteady);
 }
 
+TEST_CASE("Config parser takes keyframe_interval_sec = 0 for the cable alone and refuses it otherwise",
+          "[config][keyframe-on-request]")
+{
+    const auto parsed = [](const std::string& settings) {
+        std::istringstream input("[streaming]\n" + settings);
+        return ParseConfigToml(input);
+    };
+    const std::string cable = "transport = \"usb_adb\"\nusb_only = true\n";
+    CHECK(ConfigValues{}.keyframeIntervalSec == 2);
+    CHECK(parsed(cable).keyframeIntervalSec == 2);
+    CHECK_FALSE(parsed(cable).keyframeIntervalRefused);
+
+    // Before or after the lines it depends on.
+    for (const std::string& settings : {cable + "keyframe_interval_sec = 0\n", "keyframe_interval_sec = 0\n" + cable})
+    {
+        CHECK(parsed(settings).keyframeIntervalSec == 0);
+        CHECK_FALSE(parsed(settings).keyframeIntervalRefused);
+    }
+    // usb_adb without usb_only falls back to Wi-Fi, and usb_ncm is a network too.
+    for (const std::string& link :
+         {std::string(), std::string("transport = \"wifi\"\n"), std::string("transport = \"usb_adb\"\n"),
+          std::string("transport = \"usb_adb\"\nusb_only = false\n"), std::string("transport = \"usb_ncm\"\n"),
+          std::string("transport = \"wifi\"\nusb_only = true\n"), "protocol = \"link_emulation\"\n" + cable})
+    {
+        INFO(link);
+        CHECK(parsed(link + "keyframe_interval_sec = 0\n").keyframeIntervalSec == 2);
+        CHECK(parsed(link + "keyframe_interval_sec = 0\n").keyframeIntervalRefused);
+        CHECK(parsed(link + "keyframe_interval_sec = 5\n").keyframeIntervalSec == 5);
+        CHECK_FALSE(parsed(link + "keyframe_interval_sec = 5\n").keyframeIntervalRefused);
+    }
+    // The last line counts, and nonsense is no 0.
+    CHECK(parsed(cable + "keyframe_interval_sec = 0\nkeyframe_interval_sec = 3\n").keyframeIntervalSec == 3);
+    CHECK(parsed(cable + "keyframe_interval_sec = 11\n").keyframeIntervalSec == 2);
+    CHECK(parsed(cable + "keyframe_interval_sec = -1\n").keyframeIntervalSec == 2);
+    CHECK(parsed(cable + "keyframe_interval_sec = none\n").keyframeIntervalSec == 2);
+}
+
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")
 {
     {

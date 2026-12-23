@@ -547,7 +547,8 @@ private:
     // frame must be an IDR unless a keyframe newer than the dropped frame is already queued.
     void ForceKeyframeAfterDrop();
     void ClearVideoSendQueue();
-    void SendEncodedVideoFrame(const EncodedVideoFrame& frame);
+    // False when a part of it did not go out.
+    bool SendEncodedVideoFrame(const EncodedVideoFrame& frame);
     void SendRenderPosePacket(const EncodedVideoFrame& frame);
     // Keeps the Mac from idle-sleeping while a headset is connected. Called from the control
     // threads and Stop, never from the frame path.
@@ -688,6 +689,7 @@ private:
     std::atomic<bool> keyframeForcePending_{false};
     std::mutex keyframeMutex_;
     oxrsys::KeyframeRequestCoalescer keyframeCoalescer_; // guarded by keyframeMutex_
+    oxrsys::KeyframePlanner keyframePlanner_;            // likewise
     std::atomic<uint32_t> requestKeyframeTotalForAbr_{0};
     std::atomic<uint32_t> encoderDroppedFramesTotalForAbr_{0};
     std::atomic<uint64_t> submittedFramesTotalForAbr_{0};

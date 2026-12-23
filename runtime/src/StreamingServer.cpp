@@ -1772,8 +1772,6 @@ void StreamingServer::EncodeThread()
 
         uint32_t currentRefreshHz = std::max(targetRefreshRateHz_.load(), 1u);
         const ConfigValues config = Config::Get().GetValues();
-        uint32_t keyframeFrames = std::max(config.keyframeIntervalSec * currentRefreshHz, 1u);
-        bool forceKeyframe = frame.frameIndex < 5 || (frame.frameIndex % keyframeFrames == 0);
 
         if (const uint64_t requestedGeneration = encoderRenewRequest_.TakeAny())
         {
@@ -1855,9 +1853,22 @@ void StreamingServer::EncodeThread()
             continue;
         }
 
-        if (keyframeForcePending_.exchange(false) || forceKeyframe)
+        const bool keyframeAsked = keyframeForcePending_.exchange(false);
+        oxrsys::KeyframePlanner::Why keyframe = oxrsys::KeyframePlanner::Why::No;
+        {
+            std::lock_guard<std::mutex> lock(keyframeMutex_);
+            keyframe = keyframePlanner_.Next(
+                frame.frameIndex, SteadyClockNowNs(), keyframeAsked,
+                oxrsys::KeyframeIntervalFor(config.keyframeIntervalSec, clientUsesUsbAdb_.load()), currentRefreshHz);
+        }
+        if (keyframe != oxrsys::KeyframePlanner::Why::No)
         {
             encoder->ForceKeyframe();
+        }
+        if (keyframe == oxrsys::KeyframePlanner::Why::Owed)
+        {
+            spdlog::info("StreamingServer: a picture or keyframe was not sent; forcing a keyframe (frame {})",
+                         frame.frameIndex);
         }
         encoder->SetSharpening(config.encodeSharpening); // re-read while streaming
         gpuSteady_.SetWanted(config.keepGpuSteady);      // likewise
@@ -1945,6 +1956,12 @@ void StreamingServer::EncodeThread()
                 else if (metrics.frameDropped)
                 {
                     server->encoderDroppedFramesTotalForAbr_.fetch_add(1);
+                }
+                else
+                {
+                    // Encoded, but there is nothing to send: the encoder will refer to a picture that nobody has.
+                    std::lock_guard<std::mutex> keyframeLock(server->keyframeMutex_);
+                    server->keyframePlanner_.OnNotSent(encodedFrame->frameIndex);
                 }
 
                 telemetry->gpuCopyMs.Add(metrics.gpuCopyMs);
@@ -3418,6 +3435,7 @@ void StreamingServer::ResetKeyframeRequests()
     keyframeForcePending_.store(false);
     std::lock_guard<std::mutex> lock(keyframeMutex_);
     keyframeCoalescer_.Reset();
+    keyframePlanner_.Reset();
 }
 
 bool StreamingServer::SendControlPayload(const void* payload, size_t payloadSize)
@@ -4284,11 +4302,19 @@ void StreamingServer::VideoSendThread()
             continue;
         }
 
-        SendEncodedVideoFrame(frame);
-        if (hasKeyframeNal)
+        const bool sent = SendEncodedVideoFrame(frame);
+        if (!sent || hasKeyframeNal)
         {
             std::lock_guard<std::mutex> lock(keyframeMutex_);
-            keyframeCoalescer_.OnKeyframeSent(SteadyClockNowNs());
+            if (!sent)
+            {
+                keyframePlanner_.OnNotSent(frame.frameIndex);
+            }
+            else
+            {
+                keyframeCoalescer_.OnKeyframeSent(SteadyClockNowNs());
+                keyframePlanner_.OnKeyframeSent(frame.frameIndex);
+            }
         }
     }
 
@@ -4296,7 +4322,7 @@ void StreamingServer::VideoSendThread()
     spdlog::info("StreamingServer: video send thread ended");
 }
 
-void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
+bool StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
 {
     if (frame.hasPose)
     {
@@ -4363,6 +4389,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
                            nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec,
                            &pacer) && sent;
     }
+    const bool allSent = sent; // the lab's record below counts a picture without a time as not sent
     if (sent && phaseLock_ != nullptr)
     {
         // A repeat on the headset with no frame sent for it is the app's or the encoder's, not the phase lock's.
@@ -4401,6 +4428,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
         videoPacingMaxLatenessUs_.store(latenessUs);
     }
     lastVideoSentNs_.store(SteadyClockNowNs());
+    return allSent;
 }
 
 void StreamingServer::SendPacedVideoDatagram(SocketHandle socket, const uint8_t* data, size_t size,

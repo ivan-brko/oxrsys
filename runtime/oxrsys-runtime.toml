@@ -55,6 +55,11 @@ dynamic_resolution_min_scale = 0.50
 
 # Keyframe interval in seconds (1-10). Higher = less bandwidth spikes, slower recovery.
 # Default 2 is a good balance. Use 1 for lossy WiFi, 5+ for USB.
+# 0 = none by the clock, only when one is needed: at the start, when the headset asks, after a new encoder, and when a
+# picture could not be sent. For the cable alone (transport = "usb_adb" with usb_only = true); with anything else it is
+# refused, the log says so, and 2 is used. A fault in the headset's picture that the headset does not notice then stays
+# until the next keyframe: set this to 2 in the running session to get one. Going to 0 applies fully when the encoder
+# starts. Not tried on a headset yet.
 keyframe_interval_sec = 2
 
 # Video codec: "h265", "h264", or "auto".

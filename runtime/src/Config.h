@@ -22,7 +22,10 @@ struct ConfigValues
     std::string renderDevice = "quest3"; // Per-eye render resolution target: "quest1", "quest2", "quest3", "quest3s", "quest_pro", "pico4", "avp", "custom"
     uint32_t customRenderWidth = 1512;   // Custom per-eye render width when render_device = "custom" (512-4096, 8-px aligned)
     uint32_t customRenderHeight = 1680;  // Custom per-eye render height when render_device = "custom" (512-4096, 8-px aligned)
-    uint32_t keyframeIntervalSec = 2; // Seconds between forced keyframes
+    // Seconds between forced keyframes, 1-10. 0 = none by the clock, only when one is needed; only over the cable alone
+    // (transport "usb_adb" with usb_only), else refused and keyframeIntervalRefused is set for the log.
+    uint32_t keyframeIntervalSec = 2;
+    bool keyframeIntervalRefused = false;
     std::string videoCodec = "h265"; // "h265", "h264", "auto"
     std::string encoderPreset = "balanced"; // "quality", "balanced", "speed"
     // encoder_realtime: "true" sets kVTCompressionPropertyKey_RealTime on the compression session (in-process

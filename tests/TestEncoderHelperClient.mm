@@ -493,6 +493,53 @@ TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrat
     CHECK(low.after < low.before + low.before / 3);
 }
 
+TEST_CASE("keyframe_interval_sec = 0 reaches the encoder helper's encoder",
+          "[video][encoder][helper][keyframe-on-request]")
+{
+    if (HelperPath().empty())
+    {
+        SKIP("OXRSYS_ENCODER_HELPER_PATH is not set");
+    }
+
+    Surfaces surfaces;
+    bool started = false;
+    // The pictures that came back as key pictures. 30 pictures a second of time, sent as fast as they are encoded.
+    const auto keyPictures = [&](uint32_t intervalSec, uint64_t pictures, uint64_t asked) {
+        std::vector<uint64_t> keys;
+        Collected collected;
+        EncoderHelperClient client;
+        EncoderHelperClient::Config config =
+            MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
+        config.keyframeIntervalSec = intervalSec;
+        started = StartOrSkip(client, surfaces, config, collected, [&](uint64_t cookie, bool, double, bool keyframe) {
+            {
+                std::lock_guard<std::mutex> lock(collected.mutex);
+                ++collected.framesDone;
+                if (keyframe)
+                {
+                    keys.push_back(cookie);
+                }
+            }
+            collected.changed.notify_all();
+        });
+        for (uint64_t i = 0; started && i < pictures; ++i)
+        {
+            REQUIRE(client.SubmitFrame(i, static_cast<uint32_t>(i % kSlots), static_cast<int64_t>(i + 1) * 33'333'333,
+                                       i == asked));
+            REQUIRE(collected.WaitFor([&] { return collected.framesDone > i; }, std::chrono::seconds(5)));
+        }
+        client.Stop();
+        return keys;
+    };
+    const std::vector<uint64_t> onRequest = keyPictures(0, 400, 250);
+    if (!started)
+    {
+        SKIP("encoder helper did not come up on a hardware encoder here");
+    }
+    CHECK(onRequest == std::vector<uint64_t>{0, 250});
+    CHECK(keyPictures(1, 200, 0).size() >= 4); // with an interval the test does see them
+}
+
 TEST_CASE("A helper that ends without an answer does not hold the encoder's start up",
           "[video][encoder][helper][lifecycle]")
 {

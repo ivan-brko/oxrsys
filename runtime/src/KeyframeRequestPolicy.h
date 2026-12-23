@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 
@@ -65,6 +66,83 @@ private:
     bool pending_ = false;
     int64_t pendingSinceNs_ = 0;
     int64_t lastSentNs_ = 0;
+};
+
+// The first pictures of a stream are all keyframes: the headset's decoder may not be ready for the very first.
+constexpr uint32_t kKeyframesAtStart = 5;
+
+// keyframe_interval_sec for this connection. 0 = none by the clock, only when one is needed. That is right only where
+// no picture gets lost on the way (USB ADB is TCP); the settings refuse it elsewhere already, and this is for a file
+// that changes while a client is connected in another way.
+constexpr uint32_t KeyframeIntervalFor(uint32_t configuredSec, bool losslessLink)
+{
+    return configuredSec == 0 && !losslessLink ? 2 : configuredSec;
+}
+
+// Decides for every picture whether the encoder must make it a keyframe, and remembers one that is owed until it has
+// really been sent.
+// Without keyframes by the clock a forced one that gets lost on the Mac (the encoder drops the picture, or it is not
+// sent) would never be made up for: over TCP the headset does not look for gaps, so where the Mac itself left a
+// picture out, the headset decodes on with a wrong reference and asks for nothing. Before, the clock healed that
+// after 2 s. Not thread-safe: StreamingServer guards it with the coalescer's mutex.
+class KeyframePlanner
+{
+public:
+    enum class Why
+    {
+        No,
+        Start,
+        Clock,
+        Asked, // by the headset, or by the server after it left an encoded picture out
+        Owed   // the last forced one was not sent, or a picture was not sent
+    };
+
+    // For the next picture that goes to the encoder. intervalSec: KeyframeIntervalFor.
+    Why Next(uint32_t frameIndex, int64_t nowNs, bool asked, uint32_t intervalSec, uint32_t refreshHz)
+    {
+        const Why why = frameIndex < kKeyframesAtStart ? Why::Start
+                        : asked                        ? Why::Asked
+                        : intervalSec != 0
+                            ? (frameIndex % std::max(intervalSec * refreshHz, 1u) == 0 ? Why::Clock : Why::No)
+                        : owed_ && nowNs - forcedNs_ >= kKeyframePendingTimeoutNs ? Why::Owed
+                                                                                  : Why::No;
+        if (why != Why::No)
+        {
+            owed_ = true;
+            frameIndex_ = frameIndex;
+            forcedNs_ = nowNs;
+        }
+        return why;
+    }
+
+    void OnKeyframeSent(uint32_t frameIndex)
+    {
+        // One from before the picture that was forced last does not count: what made that one necessary came after it.
+        if (owed_ && static_cast<int32_t>(frameIndex - frameIndex_) >= 0)
+        {
+            owed_ = false;
+        }
+    }
+
+    // An encoded picture did not go out, and the encoder does not know: the next picture must be a keyframe. While
+    // one is owed already its own time decides, so that a video connection that is not there yet does not get a
+    // keyframe for every picture.
+    void OnNotSent(uint32_t frameIndex)
+    {
+        if (!owed_)
+        {
+            owed_ = true;
+            frameIndex_ = frameIndex;
+            forcedNs_ = 0; // long ago
+        }
+    }
+
+    void Reset() { *this = KeyframePlanner(); }
+
+private:
+    bool owed_ = false;
+    uint32_t frameIndex_ = 0; // of the picture that was forced last
+    int64_t forcedNs_ = 0;
 };
 
 } // namespace oxrsys

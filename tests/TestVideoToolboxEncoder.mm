@@ -1410,6 +1410,98 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
     CHECK(bytes.back()[1] < bytes.back()[0] + bytes.back()[0] / 3);
 }
 
+TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at its start and when it is told to",
+          "[video][encoder][videotoolbox][keyframe-on-request]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
+
+    constexpr uint32_t kEye = 128;
+    constexpr int kPictures = 400;
+    constexpr int kAsked = 250;
+    // Two views, one plain and one of noise, changed every 50 pictures: a hard cut is where an encoder that places key
+    // pictures itself would put one.
+    std::array<std::vector<uint32_t>, 2> views;
+    uint32_t seed = 1;
+    for (uint32_t i = 0; i < kEye * kEye; ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        views[0].push_back(0xff406080u);
+        views[1].push_back(0xff000000u | (seed >> 8));
+    }
+    const auto source = [&](int view) {
+        FrameImageSource image = MakeSource(device, kEye, kEye, MTLPixelFormatBGRA8Unorm);
+        [(id<MTLTexture>)image.image.get() replaceRegion:MTLRegionMake2D(0, 0, kEye, kEye)
+                                              mipmapLevel:0
+                                                withBytes:views[view].data()
+                                              bytesPerRow:kEye * sizeof(uint32_t)];
+        return image;
+    };
+    const auto keyPictures = [&](VideoEncoder& encoder, int pictures, int asked) {
+        std::mutex mutex;
+        std::set<int> keys;
+        for (int i = 0; i < pictures; ++i)
+        {
+            if (i == asked)
+            {
+                encoder.ForceKeyframe();
+            }
+            FrameSource frame = {};
+            frame.left = source((i / 50) % 2);
+            frame.right = source((i / 50) % 2);
+            REQUIRE(encoder.EncodeStereo(
+                std::move(frame), static_cast<int64_t>(i + 1) * 33'333'333, // 13 s of time in all
+                [&, i](const uint8_t*, size_t, bool keyframe, int64_t) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (keyframe)
+                    {
+                        keys.insert(i);
+                    }
+                },
+                [](const VideoEncoder::FrameMetrics&) {}));
+            encoder.FlushPendingFrames();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        return keys;
+    };
+    const auto start = [&](VideoEncoder& encoder, uint32_t intervalSec) {
+        VideoEncoder::SessionSettings settings;
+        settings.width = 2 * kEye;
+        settings.height = kEye;
+        settings.fps = 90;
+        settings.bitrateMbps = 20;
+        settings.codec = oxr::protocol::VideoCodec::H265;
+        settings.config = Config::Get().GetValues();
+        settings.config.encoderHelperMode = "false";
+        settings.config.keyframeIntervalSec = intervalSec;
+        REQUIRE(encoder.InitializeFrom(settings, graphics));
+    };
+
+    VideoEncoder onRequest;
+    start(onRequest, 0);
+    CHECK(keyPictures(onRequest, kPictures, kAsked) == std::set<int>{0, kAsked});
+
+    // The encoder that takes its place after a slow phase: the same setting, and a key picture first.
+    VideoEncoder renewed;
+    REQUIRE(renewed.InitializeFrom(onRequest.GetSessionSettings(), graphics));
+    CHECK(renewed.GetSessionSettings().config.keyframeIntervalSec == 0);
+    CHECK(keyPictures(renewed, 100, -1) == std::set<int>{0});
+
+    // With an interval the encoder does make some by itself: the test can see them.
+    VideoEncoder clock;
+    start(clock, 1);
+    CHECK(keyPictures(clock, 200, -1).size() >= 4); // 6.7 s of time
+
+    REQUIRE(onRequest.Shutdown(std::chrono::seconds(5)));
+    REQUIRE(renewed.Shutdown(std::chrono::seconds(5)));
+    REQUIRE(clock.Shutdown(std::chrono::seconds(5)));
+    [queue release];
+    [device release];
+}
+
 TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-free metrics",
           "[video][encoder][videotoolbox]")
 {

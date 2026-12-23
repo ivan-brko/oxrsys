@@ -386,6 +386,7 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     bool legacyPassthroughEnabled = false;
     bool legacyAppAlphaBlendPassthrough = false;
     bool inStreaming = false;
+    bool keyframesOnRequest = false;
     while (std::getline(input, line))
     {
         line = Trim(line);
@@ -497,9 +498,13 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         else if (key == "keyframe_interval_sec")
         {
             int val;
-            if (ParseInteger(value, val) && val >= 1 && val <= 10)
+            if (ParseInteger(value, val) && val >= 0 && val <= 10)
             {
-                values.keyframeIntervalSec = val;
+                keyframesOnRequest = val == 0; // whether that is allowed depends on lines that may follow
+                if (val > 0)
+                {
+                    values.keyframeIntervalSec = val;
+                }
             }
         }
         else if (key == "video_codec")
@@ -800,6 +805,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     {
         values.streamingTransport = "wifi";
     }
+    // Over a network a lost packet needs the keyframe that comes by the clock. usb_adb without usb_only falls back to
+    // Wi-Fi.
+    const bool cableAlone = values.streamingTransport == "usb_adb" && values.usbOnly && !values.linkEmulation;
+    values.keyframeIntervalRefused = keyframesOnRequest && !cableAlone;
+    if (keyframesOnRequest && cableAlone)
+    {
+        values.keyframeIntervalSec = 0;
+    }
     if (values.linkEmulation)
     {
         // Keep the user's OXRSys settings on disk. A Link session never uses
@@ -858,6 +871,19 @@ bool Config::ResolveConfigFilePath(std::string& resolvedPath, bool& fileExists) 
     fileExists = false;
     return true;
 }
+
+namespace
+{
+// Not while the file is read: at the start that is before the log file is there.
+void LogRefusedSettings(const ConfigValues& values)
+{
+    if (values.keyframeIntervalRefused)
+    {
+        spdlog::warn("OXRSys: keyframe_interval_sec = 0 is only for the cable alone (transport = \"usb_adb\" with "
+                     "usb_only = true); {} s is used", values.keyframeIntervalSec);
+    }
+}
+} // namespace
 
 void Config::LoadConfigFile()
 {
@@ -954,6 +980,7 @@ bool Config::ReloadIfChangedLocked(bool force)
             newValues.headsetAudio,
             newValues.headsetAudioMuteMac,
             newValues.questLogcat);
+        LogRefusedSettings(newValues);
     }
 
     return true;
@@ -1105,6 +1132,7 @@ void Config::SetupLogging()
                   values_.appAlphaBlendPassthrough, values_.occlusionMode,
                   values_.spatialEnabled, values_.spatialAnchors, values_.spatialScene,
                   values_.spatialPersistence, values_.headsetAudio, values_.headsetAudioMuteMac);
+    LogRefusedSettings(values_);
 }
 
 // ─── Quest logcat capture ────────────────────────────────────────────────────
