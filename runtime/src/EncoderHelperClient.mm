@@ -11,6 +11,7 @@
 #include <servers/bootstrap.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -42,6 +43,14 @@ bool SetCloseOnExec(int fd)
 {
     const int flags = fcntl(fd, F_GETFD);
     return flags != -1 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+// True once the other end is closed. Takes nothing out of the socket.
+bool PeerIsGone(int fd)
+{
+    char byte = 0;
+    const ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
 // Installs the parent's close-on-exec descriptor at childFd in the helper. A dup2 onto the same
@@ -263,18 +272,38 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
         }
     }
 
-    // 2. Receive the child's port (send right) via mach, with a bounded wait.
+    // 2. Receive the child's port (send right) via mach, with a bounded wait. In slices, because the
+    // port does not tell when the helper has ended: one from another build refuses Init and exits.
     mach_port_t childPort = MACH_PORT_NULL;
     {
         PortMsgRecv rmsg = {};
-        kr = mach_msg(&rmsg.msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(rmsg), parentRx,
-                      5000 /*ms*/, MACH_PORT_NULL);
+        bool gone = false;
+        const auto waitStart = std::chrono::steady_clock::now();
+        const auto waited = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStart);
+        };
+        do
+        {
+            kr = mach_msg(&rmsg.msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(rmsg), parentRx,
+                          100 /*ms*/, MACH_PORT_NULL);
+            gone = kr == MACH_RCV_TIMED_OUT && PeerIsGone(sockFd_);
+        } while (kr == MACH_RCV_TIMED_OUT && !gone && waited() < std::chrono::seconds(5));
         if (kr != KERN_SUCCESS || rmsg.msg.header.msgh_id != kMsgIdChildPort)
         {
-            spdlog::error("EncoderHelper: did not receive child port (kr={}, id=0x{:x})", kr,
-                          rmsg.msg.header.msgh_id);
+            if (gone)
+            {
+                spdlog::error("EncoderHelper: the helper ended after {} ms without an answer; it may be from another "
+                              "build than the runtime{}; path={}", waited().count(),
+                              config.minQp > 0 ? " (one from before encoder_min_qp refuses that setting)" : "",
+                              config.helperPath);
+            }
+            else
+            {
+                spdlog::error("EncoderHelper: did not receive child port after {} ms (kr={}, id=0x{:x})",
+                              waited().count(), kr, rmsg.msg.header.msgh_id);
+            }
             mach_port_mod_refs(mach_task_self(), parentRx, MACH_PORT_RIGHT_RECEIVE, -1);
-            MarkDead("mach rendezvous timeout");
+            MarkDead(gone ? "it ended before the mach rendezvous" : "mach rendezvous timeout");
             return false;
         }
         childPort = rmsg.msg.port.name;

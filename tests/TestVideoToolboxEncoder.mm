@@ -15,6 +15,7 @@
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1320,7 +1321,7 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
     GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
 
     constexpr uint32_t kEye = 256;
-    constexpr int kPictures = 6;
+    constexpr int kPictures = 6; // three before a new bitrate, three after
     const auto noise = [&](uint32_t seed) {
         FrameImageSource source = MakeSource(device, kEye, kEye, MTLPixelFormatBGRA8Unorm);
         std::vector<uint32_t> pixels(static_cast<size_t>(kEye) * kEye);
@@ -1339,7 +1340,7 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
     bool hardware = true;
     const auto bytesWith = [&](int minQp) {
         std::mutex mutex;
-        size_t bytes = 0;
+        std::array<size_t, 2> bytes = {}; // before and after the new bitrate
         int encoded = 0;
         VideoEncoder::SessionSettings settings;
         settings.width = 2 * kEye;
@@ -1348,7 +1349,7 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
         settings.bitrateMbps = 100;
         settings.codec = oxr::protocol::VideoCodec::H265;
         settings.config = Config::Get().GetValues();
-        settings.config.encoderHelperMode = "false"; // the in-process session; the helper's part is in TestEncoderHelperIpc
+        settings.config.encoderHelperMode = "false"; // the in-process session; the helper's part is in TestEncoderHelperClient
         settings.config.encoderMinQp = minQp;
         VideoEncoder encoder;
         REQUIRE(encoder.InitializeFrom(settings, graphics));
@@ -1356,15 +1357,20 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
         hardware = hardware && encoder.InProcessSessionUsesHardware();
         for (int i = 0; i < kPictures; ++i)
         {
+            const size_t half = i < kPictures / 2 ? 0 : 1;
+            if (i == kPictures / 2)
+            {
+                encoder.SetBitrate(120); // as the runtime does while it streams
+            }
             FrameSource frame = {};
             frame.left = noise(1 + 2 * i);
             frame.right = noise(2 + 2 * i);
             REQUIRE(encoder.EncodeStereo(
                 std::move(frame),
                 static_cast<int64_t>(i + 1) * 11'111'111,
-                [&](const uint8_t*, size_t size, bool, int64_t) {
+                [&, half](const uint8_t*, size_t size, bool, int64_t) {
                     std::lock_guard<std::mutex> lock(mutex);
-                    bytes += size;
+                    bytes[half] += size;
                 },
                 [&](const VideoEncoder::FrameMetrics& metrics) {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -1377,17 +1383,32 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
         CHECK(encoded == kPictures); // the floor costs no picture
         return bytes;
     };
-    const size_t off = bytesWith(0);
-    const size_t low = bytesWith(40);
+    const std::array<int, 4> floors = {0, 28, 34, 40};
+    std::array<std::array<size_t, 2>, floors.size()> bytes;
+    for (size_t i = 0; i < floors.size(); ++i)
+    {
+        bytes[i] = bytesWith(floors[i]);
+    }
     [queue release];
     [device release];
     if (!hardware)
     {
         SKIP("no hardware encoder here; the software encoder need not know the setting");
     }
-    INFO("bytes without the setting " << off << ", with 40 " << low);
-    CHECK(low > 0);
-    CHECK(low < off / 2);
+    for (size_t i = 0; i < floors.size(); ++i)
+    {
+        INFO("floor " << floors[i] << ": " << bytes[i][0] << " bytes, after a new bitrate " << bytes[i][1]);
+        CHECK(bytes[i][0] > 0);
+        if (i > 1) // the number itself counts, not only that there is one, and a new bitrate does not end it
+        {
+            INFO("floor " << floors[i - 1] << ": " << bytes[i - 1][0] << ", after a new bitrate " << bytes[i - 1][1]);
+            CHECK(bytes[i][0] < bytes[i - 1][0] / 10 * 9);
+            CHECK(bytes[i][1] < bytes[i - 1][1] / 10 * 9);
+        }
+    }
+    CHECK(bytes.back()[0] < bytes.front()[0] / 2);
+    CHECK(bytes.back()[1] < bytes.front()[1] / 2);
+    CHECK(bytes.back()[1] < bytes.back()[0] + bytes.back()[0] / 3);
 }
 
 TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-free metrics",

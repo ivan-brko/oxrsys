@@ -32,6 +32,8 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <fcntl.h>
@@ -40,6 +42,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 extern char** environ;
@@ -407,6 +410,119 @@ TEST_CASE("Encoder helper bitstream carries the BT.709 colour description",
         RequireBt709FromHelper(EncoderHelperClient::Codec::H265,
                                EncoderHelperClient::Profile::Main10);
     }
+}
+
+TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrate does not end it",
+          "[video][encoder][helper][minqp]")
+{
+    if (HelperPath().empty())
+    {
+        SKIP("OXRSYS_ENCODER_HELPER_PATH is not set");
+    }
+
+    Surfaces surfaces;
+    uint32_t seed = 1;
+    for (CVPixelBufferRef buffer : surfaces.buffers)
+    {
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        auto* base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+        for (uint32_t y = 0; y < kHeight; ++y)
+        {
+            auto* row = reinterpret_cast<uint32_t*>(base + y * CVPixelBufferGetBytesPerRow(buffer));
+            for (uint32_t x = 0; x < kWidth; ++x)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                row[x] = 0xff000000u | (seed >> 8);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+    }
+
+    // Noise with more bits than it can use: the rate control alone gives every picture all it wants. The bytes of the
+    // pictures before and after the change of the bitrate.
+    constexpr size_t kHalf = 6;
+    struct Halves
+    {
+        bool started = false;
+        size_t before = 0;
+        size_t after = 0;
+    };
+    const auto bytesWith = [&](int minQp) {
+        Halves bytes;
+        Collected collected;
+        EncoderHelperClient client;
+        EncoderHelperClient::Config config =
+            MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
+        config.bitrateMbps = 100;
+        config.minQp = minQp;
+        bytes.started = StartOrSkip(client, surfaces, config, collected);
+        for (size_t i = 0; bytes.started && i < 2 * kHalf; ++i)
+        {
+            if (i == kHalf)
+            {
+                client.SetBitrate(120);
+            }
+            REQUIRE(client.SubmitFrame(i + 1, static_cast<uint32_t>(i % kSlots),
+                                       static_cast<int64_t>(i + 1) * 16'666'667, i == 0));
+            REQUIRE(collected.WaitFor([&] { return collected.framesDone > i; }, std::chrono::seconds(5)));
+            std::lock_guard<std::mutex> lock(collected.mutex);
+            size_t total = 0;
+            for (const auto& nal : collected.nals)
+            {
+                total += nal.size();
+            }
+            (i < kHalf ? bytes.before : bytes.after) = i < kHalf ? total : total - bytes.before;
+        }
+        client.Stop();
+        CHECK(collected.framesDropped == 0);
+        return bytes;
+    };
+    const Halves off = bytesWith(0);
+    if (!off.started)
+    {
+        SKIP("encoder helper did not come up on a hardware encoder here");
+    }
+    const Halves low = bytesWith(40);
+    REQUIRE(low.started);
+    INFO("bytes before and after the new bitrate: without the setting " << off.before << " and " << off.after
+                                                                        << ", with 40 " << low.before << " and "
+                                                                        << low.after);
+    CHECK(low.before > 0);
+    CHECK(low.before < off.before / 2);
+    CHECK(low.after < off.after / 2);
+    CHECK(low.after < low.before + low.before / 3);
+}
+
+TEST_CASE("A helper that ends without an answer does not hold the encoder's start up",
+          "[video][encoder][helper][lifecycle]")
+{
+    // As one from another build does, which refuses the first message. It used to cost the whole wait of 5 s, at every
+    // start of the encoder.
+    const std::filesystem::path script =
+        std::filesystem::temp_directory_path() / ("oxrsys-helper-that-ends-" + std::to_string(getpid()));
+    {
+        std::ofstream file(script);
+        file << "#!/bin/sh\nsleep 0.3\nexit 3\n";
+    }
+    std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+
+    Surfaces surfaces;
+    EncoderHelperClient::Config config =
+        MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
+    config.helperPath = script.string();
+    config.minQp = 18;
+    EncoderHelperClient client;
+    const auto start = std::chrono::steady_clock::now();
+    const bool started = client.Start(
+        config, surfaces.surfaces.data(), surfaces.surfaces.size(),
+        [](uint64_t, const uint8_t*, size_t, bool, int64_t) {}, [](uint64_t, bool, double, bool) {});
+    const auto took = std::chrono::steady_clock::now() - start;
+    client.Stop();
+    std::filesystem::remove(script);
+    CHECK_FALSE(started);
+    CHECK_FALSE(client.IsAlive());
+    CHECK(took >= std::chrono::milliseconds(250)); // it did run, and was waited for
+    CHECK(took < std::chrono::milliseconds(2500));
 }
 
 TEST_CASE("Processes the host starts do not inherit the encoder helper's descriptors",
