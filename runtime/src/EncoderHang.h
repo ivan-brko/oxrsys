@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <utility>
+
+// The Mac's hardware encoder can stop answering for good ("PIPE HANG" in the kernel log). On 23 December 2026 a process ended
+// about 5 s after such a hang and 7 s later the kernel panicked in the encoder's driver; another one that stayed almost
+// 4 minutes and ended then did no harm. So after a hang the runtime asks the encoder for nothing more: no picture, no new
+// rate, no new session by any way, and it does not close the hanging session or its helper either. The application goes on and
+// can save its work; only its end is held back until holdNs after the hang.
+namespace oxrsys::encoder_hang
+{
+struct Settings
+{
+    int64_t lateNs = 500'000'000;    // one picture waits this long: open no session, change no rate, close nothing yet
+    int64_t hungNs = 2'000'000'000;  // and this long: hung. Usual are 7 ms, 340 in the worst slow state measured
+    // The time between two looks counts at most this much, so that a debugger's stop of the whole process is no hang.
+    int64_t maxStepNs = 600'000'000;
+    int64_t holdNs = 240'000'000'000;
+};
+
+// The pictures that are in the hardware encoder, of all encoders of this process. Reads no clock. Any thread.
+class Watch
+{
+public:
+    enum class Change { None, Hung, Over };
+
+    explicit Watch(const Settings& settings = {}) : settings_(settings) {}
+
+    // Just before a picture goes to the encoder. The number is for Answered.
+    uint64_t Submitted(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pictures_.empty())
+        {
+            Restart(nowNs);
+        }
+        pictures_.insert(++last_);
+        return last_;
+    }
+
+    // The encoder gave the picture back (encoded or not), or it never got it. When every picture that waited comes back
+    // encoded, the encoder was only slow and the hang is over. Not when one comes back with an error.
+    void Answered(uint64_t number, int64_t nowNs, bool encoded)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = pictures_.find(number);
+        if (found == pictures_.end())
+        {
+            return;
+        }
+        const bool oldest = found == pictures_.begin();
+        pictures_.erase(found);
+        if (oldest)
+        {
+            Restart(nowNs);
+        }
+        if (hung_)
+        {
+            failed_ = failed_ || !encoded;
+            if (pictures_.empty() && !failed_)
+            {
+                hung_ = false;
+                change_ = Change::Over;
+            }
+        }
+    }
+
+    // Looks at the time. True when the encoder hangs.
+    bool Hung(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
+        return hung_;
+    }
+
+    // True when it hangs or the oldest picture has waited for settings.lateNs.
+    bool Late(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
+        return hung_ || (!pictures_.empty() && waitedNs_ >= settings_.lateNs);
+    }
+
+    // The helper process ended. If a picture was late then, the encoder may hang although nobody waits any more.
+    void HelperEnded(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
+        if (!hung_ && !pictures_.empty() && waitedNs_ >= settings_.lateNs)
+        {
+            SetHung(nowNs);
+            failed_ = true;
+        }
+    }
+
+    // How long the end of the process should still wait. 0 when no picture is left in the encoder.
+    int64_t HoldLeftNs(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return hung_ && !pictures_.empty() ? std::max<int64_t>(0, settings_.holdNs - (nowNs - hungAtNs_)) : 0;
+    }
+
+    // The last change that nobody has taken yet, once.
+    Change TakeChange()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::exchange(change_, Change::None);
+    }
+
+private:
+    void Restart(int64_t nowNs)
+    {
+        waitedNs_ = 0;
+        lookedNs_ = nowNs;
+    }
+
+    void Look(int64_t nowNs)
+    {
+        if (pictures_.empty())
+        {
+            return;
+        }
+        waitedNs_ += std::clamp<int64_t>(nowNs - lookedNs_, 0, settings_.maxStepNs);
+        lookedNs_ = std::max(lookedNs_, nowNs);
+        if (!hung_ && waitedNs_ >= settings_.hungNs)
+        {
+            SetHung(nowNs);
+        }
+    }
+
+    void SetHung(int64_t nowNs)
+    {
+        hung_ = true;
+        failed_ = false;
+        hungAtNs_ = nowNs;
+        change_ = Change::Hung;
+    }
+
+    const Settings settings_;
+    std::mutex mutex_;
+    std::set<uint64_t> pictures_; // the oldest first
+    uint64_t last_ = 0;
+    int64_t waitedNs_ = 0; // by the oldest one, in the time in which somebody looked
+    int64_t lookedNs_ = 0;
+    int64_t hungAtNs_ = 0;
+    bool hung_ = false;
+    bool failed_ = false;
+    Change change_ = Change::None;
+};
+
+// What the person reads, in the log and in the status file.
+inline constexpr const char* kMessage =
+    "The Mac's video encoder has stopped answering. Save your work, leave this application open for 4 minutes, then restart "
+    "the Mac.";
+
+// This process' watch. Never destroyed: callbacks may still come while the process ends.
+Watch& ProcessWatch();
+// Nanoseconds that do not go on while the Mac sleeps.
+int64_t NowNs();
+// Another value after each start of the Mac; empty when macOS does not tell. Not the time of the start: that value moves when
+// the clock is set.
+std::string BootId();
+
+// The marker file in directory: another process of this start of the Mac saw a hang. Without effect after a restart, when the
+// file cannot be read, or when somebody deletes it.
+std::string MarkerPath(const std::string& directory);
+bool MarkerCounts(const std::string& directory, const std::string& bootId);
+void WriteMarker(const std::string& directory, const std::string& bootId);
+// Only this process' own.
+void RemoveMarker(const std::string& directory);
+
+// Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: the
+// marker goes.
+bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
+// False when a session must not be opened now: hung, a picture is late, or the marker counts.
+bool MayOpenSession(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
+// For the end of the process: returns when no picture is in the encoder any more or the time to hold is over.
+void HoldBeforeEnd(Watch& watch);
+
+// The same for this process' watch and directory.
+const std::string& MarkerDirectory();
+bool Hangs();
+bool IsLate();
+bool MayOpenSession();
+
+// For destructors, which cannot be tried again: stops up to 8 times, because a picture that is late may take 2 s until it
+// counts as a hang and its encoder is left behind. False: it did not stop, and the time to hold is over.
+template <class Stop>
+bool TryToEnd(Stop&& stop, Watch& watch = ProcessWatch())
+{
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        if (stop())
+        {
+            return true;
+        }
+    }
+    HoldBeforeEnd(watch);
+    return false;
+}
+
+// Closes the encoder in slot. True: slot is empty, because the encoder has drained, or because it hangs and was left behind:
+// its session stays open and the object stays in memory on purpose. False: not drained yet, try again.
+template <class Encoder>
+bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeout, Watch& watch,
+                  const std::string& directory)
+{
+    if (slot == nullptr || slot->Shutdown(timeout))
+    {
+        slot.reset();
+        return true;
+    }
+    if (!Hung(watch, directory, NowNs()))
+    {
+        return false;
+    }
+    slot->ReleaseFrameSources(); // the application may destroy its swapchains
+    static_cast<void>(new std::shared_ptr<Encoder>(std::move(slot))); // never deleted
+    slot.reset();
+    return true;
+}
+
+template <class Encoder>
+bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeout)
+{
+    return DrainOrLeave(slot, timeout, ProcessWatch(), MarkerDirectory());
+}
+} // namespace oxrsys::encoder_hang

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "StreamingServer.h"
+#include "EncoderHang.h"
 #include "CompositionLayerAlpha.h"
 #include "Config.h"
 #include "PeerToPeerBridge.h"
@@ -566,6 +567,17 @@ std::vector<oxrsys::streaming_transport::Ipv4Subnet> EnumerateWiredUsbIpv4Subnet
     return subnets;
 }
 
+// EncoderHang.h. True: slot is empty, drained or left behind.
+bool DrainOrLeaveEncoder(std::shared_ptr<VideoEncoder>& slot, std::chrono::nanoseconds timeout)
+{
+    return oxrsys::encoder_hang::DrainOrLeave(slot, timeout);
+}
+
+bool EncoderMustRest()
+{
+    return !oxrsys::encoder_hang::MayOpenSession();
+}
+
 } // namespace
 
 StreamingServer::StreamingServer()
@@ -587,7 +599,7 @@ StreamingServer::StreamingServer()
 
 StreamingServer::~StreamingServer()
 {
-    if (!Stop())
+    if (!oxrsys::encoder_hang::TryToEnd([this] { return Stop(); }))
     {
         // Stop() failure is retryable only while the owner retains this server.
         // Destruction would invalidate callback captures and is therefore fatal.
@@ -673,7 +685,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         RuntimeStatus::SetLastError(error);
         return false;
     }
-    RuntimeStatus::SetLastError("");
+    RuntimeStatus::SetLastError(EncoderMustRest() ? oxrsys::encoder_hang::kMessage : "");
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&
@@ -1017,14 +1029,15 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
-        if (encoder_ != nullptr && !encoder_->Shutdown(timeout))
+        if (!DrainOrLeaveEncoder(encoder_, timeout))
         {
             spdlog::warn("StreamingServer: encoder drain incomplete; Stop can be retried");
             return false;
         }
         encoder_.reset();
     }
-    if (!oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex_, retiredEncoder_, timeout))
+    if (!oxrsys::encoder_watchdog::DrainRetiredEncoder(encoderMutex_, retiredEncoder_, timeout) &&
+        !DrainOrLeaveEncoder(retiredEncoder_, std::chrono::nanoseconds(0))) // no other thread is left that uses it
     {
         spdlog::warn("StreamingServer: renewed encoder drain incomplete; Stop can be retried");
         return false;
@@ -1723,6 +1736,7 @@ void StreamingServer::EncodeThread()
     oxrsys::runtime_platform::SetCurrentThreadTimeSensitive();
     auto telemetry = std::make_shared<EncodeTelemetry>();
     std::shared_ptr<PacketDispatchState> packetDispatchState = packetDispatchState_;
+    bool encoderHangReported = false;
 
     while (running_.load())
     {
@@ -1813,6 +1827,17 @@ void StreamingServer::EncodeThread()
                 encoder = encoder_;
             }
             callbackAccess = GetCallbackAccess();
+        }
+
+        const bool hangs = oxrsys::encoder_hang::Hangs();
+        if (hangs != encoderHangReported)
+        {
+            encoderHangReported = hangs;
+            if (hangs && encoder)
+            {
+                encoder->ReleaseFrameSources(); // the application goes on and may destroy its swapchains
+            }
+            RuntimeStatus::SetLastError(hangs ? oxrsys::encoder_hang::kMessage : "");
         }
 
         const uint64_t labToken = frame.labToken;
@@ -2303,7 +2328,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         if (encoder_ != nullptr)
         {
             InvalidateCallbackAccess();
-            if (!encoder_->Shutdown())
+            if (!DrainOrLeaveEncoder(encoder_, std::chrono::milliseconds(500)))
             {
                 encoderReplacementDeferred = true;
                 spdlog::warn(
@@ -2512,7 +2537,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         return;
     }
 
-    RuntimeStatus::SetLastError(connectError);
+    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::kMessage : connectError);
     if (encoderReady)
     {
         const char* transportName = oxrsys::streaming_transport::UdpTransportName(udpTransport);
@@ -2668,7 +2693,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         if (encoder_ != nullptr)
         {
             InvalidateCallbackAccess();
-            if (!encoder_->Shutdown())
+            if (!DrainOrLeaveEncoder(encoder_, std::chrono::milliseconds(500)))
             {
                 encoderReplacementDeferred = true;
                 spdlog::warn(
@@ -2870,7 +2895,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         return;
     }
 
-    RuntimeStatus::SetLastError(connectError);
+    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::kMessage : connectError);
     if (encoderReady)
     {
         RuntimeStatus::SetStreaming("usb_adb", clientName);
@@ -3147,7 +3172,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
         std::lock_guard<std::mutex> lock(encoderMutex_);
         if (encoder_ != nullptr)
         {
-            if (encoder_->Shutdown())
+            if (DrainOrLeaveEncoder(encoder_, std::chrono::milliseconds(500)))
             {
                 encoder_.reset();
             }
@@ -4135,6 +4160,12 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
     if (current->Generation() != requestedGeneration)
     {
         spdlog::info("StreamingServer: dropped a renewal request of an encoder that was already replaced");
+        return;
+    }
+    if (oxrsys::encoder_hang::IsLate())
+    {
+        // Not slow: a picture does not come back. A second session beside it is the last thing to do.
+        current->RearmStallWatchdog();
         return;
     }
     if (retiredStillDraining)

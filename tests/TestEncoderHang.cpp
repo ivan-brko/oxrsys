@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// The rules after a hang of the Mac's video encoder (EncoderHang.h), with a stand-in for the encoder.
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "EncoderHang.h"
+
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+
+using namespace oxrsys::encoder_hang;
+
+namespace
+{
+constexpr int64_t kMs = 1'000'000;
+
+struct Folder
+{
+    std::string path = (std::filesystem::temp_directory_path() /
+                        ("oxrsys-hang-" + std::to_string(getpid()) + "-" + std::to_string(NowNs()))).string();
+    ~Folder()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+    void Put(const std::string& text) const
+    {
+        std::filesystem::create_directories(path);
+        std::ofstream(MarkerPath(path)) << text;
+    }
+};
+
+// Looks every 10 ms, as the runtime does with every picture of the application.
+bool HungAfter(Watch& watch, int64_t& nowNs, int64_t durationNs)
+{
+    bool hung = false;
+    for (const int64_t end = nowNs + durationNs; nowNs < end;)
+    {
+        nowNs += 10 * kMs;
+        hung = watch.Hung(nowNs);
+    }
+    return hung;
+}
+
+struct StandIn
+{
+    bool drains = false;
+    int* closed;
+    int* released;
+    int* destroyed;
+    ~StandIn() { ++*destroyed; }
+    bool Shutdown(std::chrono::nanoseconds)
+    {
+        *closed += drains;
+        return drains;
+    }
+    void ReleaseFrameSources() { ++*released; }
+};
+} // namespace
+
+TEST_CASE("Encoder hang: a picture without an answer is late after 0.5 s and a hang after 2 s", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 1000 * kMs;
+    CHECK_FALSE(watch.Hung(now)); // nothing in the encoder
+    watch.Submitted(now);
+    CHECK_FALSE(HungAfter(watch, now, 490 * kMs));
+    CHECK_FALSE(watch.Late(now));
+    CHECK_FALSE(HungAfter(watch, now, 10 * kMs));
+    CHECK(watch.Late(now));
+    CHECK_FALSE(HungAfter(watch, now, 1490 * kMs));
+    CHECK(watch.TakeChange() == Watch::Change::None);
+    CHECK(HungAfter(watch, now, 10 * kMs));
+    CHECK(watch.TakeChange() == Watch::Change::Hung);
+    CHECK(watch.TakeChange() == Watch::Change::None); // told once
+}
+
+TEST_CASE("Encoder hang: an encoder that is slow but answers does not hang", "[encoder][hang]")
+{
+    // The worst slow state measured: 340 ms a picture, three pictures in it all the time.
+    Watch watch;
+    int64_t now = 0;
+    uint64_t pictures[3] = {watch.Submitted(now), watch.Submitted(now), watch.Submitted(now)};
+    for (int i = 0; i < 60; ++i)
+    {
+        REQUIRE_FALSE(HungAfter(watch, now, 340 * kMs));
+        REQUIRE_FALSE(watch.Late(now));
+        watch.Answered(pictures[i % 3], now, true);
+        pictures[i % 3] = watch.Submitted(now);
+    }
+}
+
+TEST_CASE("Encoder hang: an answer to a later picture does not excuse the oldest", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    watch.Submitted(now);
+    for (int i = 0; i < 19; ++i)
+    {
+        const uint64_t later = watch.Submitted(now);
+        REQUIRE_FALSE(HungAfter(watch, now, 100 * kMs));
+        watch.Answered(later, now, true);
+    }
+    CHECK(HungAfter(watch, now, 100 * kMs));
+}
+
+TEST_CASE("Encoder hang: a process that was stopped for a minute did not see a hang", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    HungAfter(watch, now, 10 * kMs);
+    now += 60'000 * kMs;
+    CHECK_FALSE(watch.Hung(now));
+    watch.Answered(picture, now, true);
+    CHECK_FALSE(HungAfter(watch, now, 5000 * kMs));
+}
+
+TEST_CASE("Encoder hang: over only when every picture comes back encoded", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t first = watch.Submitted(now), second = watch.Submitted(now);
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    REQUIRE(watch.TakeChange() == Watch::Change::Hung);
+    watch.Answered(first, now, true);
+    CHECK(watch.Hung(now));
+
+    SECTION("encoded")
+    {
+        watch.Answered(second, now, true);
+        CHECK_FALSE(watch.Hung(now));
+        CHECK(watch.TakeChange() == Watch::Change::Over);
+    }
+    SECTION("with an error")
+    {
+        watch.Answered(second, now, false);
+        CHECK(watch.Hung(now));
+        CHECK(watch.TakeChange() == Watch::Change::None);
+        CHECK(watch.HoldLeftNs(now) == 0); // nothing is in the encoder: the process may end
+    }
+}
+
+TEST_CASE("Encoder hang: a helper that ends with a late picture counts as a hang, one that crashes does not",
+          "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    const bool late = GENERATE(false, true);
+    REQUIRE_FALSE(HungAfter(watch, now, late ? 600 * kMs : 50 * kMs));
+    watch.HelperEnded(now);
+    watch.Answered(picture, now, false); // the runtime takes its pictures back
+    CHECK(watch.Hung(now) == late);
+}
+
+TEST_CASE("Encoder hang: the end of the process is held until 4 minutes after the hang", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    watch.Submitted(now);
+    CHECK(watch.HoldLeftNs(now) == 0);
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    CHECK(watch.HoldLeftNs(now) == 240'000 * kMs);
+    CHECK(watch.HoldLeftNs(now + 239'000 * kMs) == 1000 * kMs);
+    CHECK(watch.HoldLeftNs(now + 241'000 * kMs) == 0);
+}
+
+TEST_CASE("Encoder hang: the marker stops the next start until the Mac is restarted", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    REQUIRE_FALSE(BootId().empty());
+    CHECK(BootId() == BootId());
+    CHECK(BootId().find_first_of(" \n") == std::string::npos); // the file is read by words
+    CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
+
+    WriteMarker(folder.path, "boot-a");
+    CHECK_FALSE(MayOpenSession(watch, folder.path, "boot-a", 0));
+    CHECK(MayOpenSession(watch, folder.path, "boot-b", 0)); // after a restart
+    CHECK(MayOpenSession(watch, folder.path, "", 0));       // macOS does not say which start this is: no lock
+
+    std::filesystem::remove(MarkerPath(folder.path)); // the way out that the file itself names
+    CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
+}
+
+TEST_CASE("Encoder hang: a damaged marker locks nobody out", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    for (const char* text : {"", "\n", "boot-a", "boot-a x", "12 boot-a", "\x01\x02"})
+    {
+        folder.Put(text);
+        INFO("marker: " << text);
+        CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
+    }
+    std::filesystem::remove(MarkerPath(folder.path));
+    std::filesystem::create_directories(MarkerPath(folder.path)); // a folder in its place
+    CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
+}
+
+TEST_CASE("Encoder hang: a hang writes the marker, its end removes it, but not that of another process", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    CHECK(Hung(watch, folder.path, now));
+    CHECK(MarkerCounts(folder.path, BootId()));
+    CHECK_FALSE(MayOpenSession(watch, folder.path, BootId(), now));
+
+    const bool other = GENERATE(false, true);
+    if (other)
+    {
+        folder.Put(BootId() + " 1\n");
+    }
+    watch.Answered(picture, now, true);
+    CHECK_FALSE(Hung(watch, folder.path, now));
+    CHECK(MarkerCounts(folder.path, BootId()) == other);
+}
+
+TEST_CASE("Encoder hang: no new session while a picture is late", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    HungAfter(watch, now, 600 * kMs);
+    CHECK_FALSE(MayOpenSession(watch, folder.path, "boot-a", now));
+    watch.Answered(picture, now, true);
+    CHECK(MayOpenSession(watch, folder.path, "boot-a", now));
+}
+
+TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not destroyed", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch({.hungNs = 1, .maxStepNs = 10'000 * kMs});
+    int closed = 0, released = 0, destroyed = 0;
+    auto slot = std::make_shared<StandIn>(false, &closed, &released, &destroyed);
+
+    SECTION("drained")
+    {
+        slot->drains = true;
+        CHECK(DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path));
+        CHECK(slot == nullptr);
+        CHECK(closed == 1);
+        CHECK(destroyed == 1);
+    }
+    SECTION("not drained, no hang: kept for another try")
+    {
+        CHECK_FALSE(DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path));
+        CHECK(slot != nullptr);
+    }
+    SECTION("hang")
+    {
+        watch.Submitted(NowNs() - 1000 * kMs);
+        CHECK(DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path));
+        CHECK(slot == nullptr);
+        CHECK(released == 1);
+        CHECK(closed == 0);
+        CHECK(destroyed == 0);
+    }
+    SECTION("empty slot")
+    {
+        slot.reset();
+        CHECK(DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path));
+    }
+}
+
+TEST_CASE("Encoder hang: a destructor tries again, and waits before it gives up", "[encoder][hang]")
+{
+    Watch watch({.hungNs = 1, .maxStepNs = 10'000 * kMs, .holdNs = 300 * kMs});
+    int tries = 0;
+
+    SECTION("the third try works")
+    {
+        CHECK(TryToEnd([&] { return ++tries == 3; }, watch));
+        CHECK(tries == 3);
+    }
+    SECTION("no hang: gives up without waiting")
+    {
+        const int64_t started = NowNs();
+        CHECK_FALSE(TryToEnd([&] { return ++tries < 0; }, watch));
+        CHECK(tries == 8);
+        CHECK(NowNs() - started < 100 * kMs);
+    }
+    SECTION("a hang: waits for the time to hold")
+    {
+        const int64_t started = NowNs();
+        watch.Submitted(started - 1000 * kMs);
+        REQUIRE(watch.Hung(started));
+        CHECK_FALSE(TryToEnd([&] { return ++tries < 0; }, watch));
+        CHECK(NowNs() - started >= 300 * kMs);
+    }
+    SECTION("a hang that ends: does not wait any longer")
+    {
+        const int64_t started = NowNs();
+        const uint64_t picture = watch.Submitted(started - 1000 * kMs);
+        REQUIRE(watch.Hung(started));
+        watch.Answered(picture, started, true);
+        HoldBeforeEnd(watch);
+        CHECK(NowNs() - started < 200 * kMs);
+    }
+}

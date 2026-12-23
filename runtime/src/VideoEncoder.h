@@ -143,6 +143,9 @@ public:
     // VideoToolbox callbacks. A timeout keeps all backing resources alive and
     // is safe to retry; true means every callback released its FrameSource.
     bool Shutdown(std::chrono::nanoseconds timeout = std::chrono::milliseconds(500));
+    // For an encoder that is left behind because the hardware hangs (EncoderHang.h): gives back the application's images of the
+    // pictures that wait in it. They were copied before the encoder got them.
+    void ReleaseFrameSources();
     void SetFoveationSettings(const FoveationSettings& settings) { foveationSettings_ = settings; }
     // Applies before Initialize(); only hardware H.265 VideoToolbox sessions use Main10.
     // In-process software fallback sessions automatically downgrade to 8-bit Main.
@@ -404,7 +407,12 @@ private:
     // Serializes VTCompressionSessionEncodeFrame against session invalidation.
     // The OpenXR teardown thread never performs the potentially blocking VT
     // drain itself; the shutdown worker owns that operation.
-    std::mutex videoToolboxSessionMutex_;
+    // Timed, because the encode call that holds it may not come back when the hardware hangs: LockSession.
+    std::timed_mutex videoToolboxSessionMutex_;
+    // False when the encoder hangs or the lock cannot be had in 5 s.
+    bool LockSession(std::unique_lock<std::timed_mutex>& lock);
+    bool PicturesInHelper();
+    bool PicturesInSession();
     std::mutex shutdownMutex_;
     std::condition_variable shutdownCondition_;
     std::thread shutdownThread_;

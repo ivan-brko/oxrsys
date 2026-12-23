@@ -226,6 +226,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestControlReplies.cpp
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
+    tests/TestEncoderHang.cpp
     tests/TestEncoderStallWatchdog.cpp
     tests/TestInputManager.cpp
     tests/TestKeyframeRequestPolicy.cpp
@@ -283,6 +284,7 @@ add_executable(oxrsys_runtime_tests
     runtime/src/KeepWarm.cpp
     runtime/src/VideoCodecSelection.cpp
     runtime/src/EncoderPathPolicy.cpp
+    runtime/src/EncoderHang.cpp
     runtime/src/VulkanDispatch.cpp
 )
 target_include_directories(oxrsys_runtime_tests PRIVATE
@@ -414,6 +416,7 @@ add_library(oxrsys_link_media STATIC
     runtime/src/OverlayCompositor.mm
     runtime/src/EncoderHelperClient.mm
     runtime/src/EncoderPathPolicy.cpp
+    runtime/src/EncoderHang.cpp
     runtime/src/Config.cpp
     runtime/src/RuntimePlatform.cpp
     runtime/src/Runtime.cpp
@@ -496,6 +499,14 @@ set_tests_properties(oxrsys_videotoolbox_encoder_tests PROPERTIES
 )
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_videotoolbox_encoder_tests)
 
+# The runtime's VideoEncoder against a stand-in for VideoToolbox's encoder that keeps pictures or never comes back. The test
+# file defines VideoToolbox's session functions itself, so this program cannot reach the Mac's encoder.
+add_executable(oxrsys_encoder_hang_tests tests/TestEncoderHangSession.mm)
+target_link_libraries(oxrsys_encoder_hang_tests PRIVATE oxrsys_link_media Catch2::Catch2WithMain "-framework IOKit")
+add_test(NAME oxrsys_encoder_hang_tests COMMAND oxrsys_encoder_hang_tests)
+set_tests_properties(oxrsys_encoder_hang_tests PROPERTIES ENVIRONMENT "${OXRSYS_ISOLATED_TEST_ENV}" TIMEOUT 60)
+list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_encoder_hang_tests)
+
 # Packet pacing probe (not a test): a synthetic 90 fps stream packetised like
 # StreamingServer::SendNalUnit, paced by PacketPacer, sent to a receiver on
 # 127.0.0.1 only. Prints burst length, packet spacing, peak 1 ms rate and the
@@ -520,6 +531,7 @@ add_executable(oxrsys_encoder_bench
     runtime/src/OverlayCompositor.mm
     runtime/src/EncoderHelperClient.mm
     runtime/src/EncoderPathPolicy.cpp
+    runtime/src/EncoderHang.cpp
     runtime/src/Config.cpp
     runtime/src/RuntimePlatform.cpp
     runtime/src/Runtime.cpp

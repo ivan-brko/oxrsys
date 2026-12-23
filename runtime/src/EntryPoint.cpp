@@ -18,6 +18,7 @@
 #include "InputManager.h"
 #include "HandTracker.h"
 #include "Config.h"
+#include "EncoderHang.h"
 #include "RuntimeStatus.h"
 #include "TimespecConversion.h"
 #include "VulkanDispatch.h"
@@ -4091,7 +4092,11 @@ extern "C"
     __attribute__((destructor))
     static void CleanupRuntimeOnUnload()
     {
-        if (CleanupRuntimeState() != XR_SUCCESS)
+        const bool cleaned =
+            oxrsys::encoder_hang::TryToEnd([] { return CleanupRuntimeState() == XR_SUCCESS; });
+        // Also when the cleanup left a hanging encoder behind: no quick end of the process then (EncoderHang.h).
+        oxrsys::encoder_hang::HoldBeforeEnd(oxrsys::encoder_hang::ProcessWatch());
+        if (!cleaned)
         {
             // Unlike the public destroy entry points, dylib unload cannot offer
             // a retry: returning would unmap code still used by the drain worker

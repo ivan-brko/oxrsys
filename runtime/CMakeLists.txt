@@ -37,6 +37,7 @@ add_library(oxrsys_runtime SHARED
     src/EncoderHelperClient.mm
     src/PeerToPeerBridge.mm
     src/EncoderPathPolicy.cpp
+    src/EncoderHang.cpp
 )
 
 add_custom_target(oxrsys_lab_commit

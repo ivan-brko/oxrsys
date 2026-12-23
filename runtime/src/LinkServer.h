@@ -73,7 +73,7 @@ private:
     std::thread encodeThread_;
     TrackingReceiver tracking_; // Packet injection only. Never opens a socket.
     StreamingFrameQueue frames_;
-    VideoEncoder encoder_;
+    std::shared_ptr<VideoEncoder> encoder_; // made in StartEncoder; given up when the hardware hangs (EncoderHang.h)
 
     mutable std::mutex mutex_;
     std::condition_variable encoderReady_;
