@@ -370,7 +370,9 @@ TEST_CASE("An idle encoder whose session does not close is left behind too, and 
         CHECK(std::filesystem::exists(OwnMarker()));
         CHECK(encoder_hang::ProcessWatch().HoldLeftNs(encoder_hang::NowNs()) > 200'000'000'000); // the process' end waits
         Chip().GiveBack();
-        CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
+        // The marker goes although nobody asks for the encoder any more. No Hangs() before this: it would take it away itself.
+        CHECK(WaitFor([] { return !std::filesystem::exists(OwnMarker()); }));
+        CHECK_FALSE(encoder_hang::Hangs());
         CHECK(Chip().Get(&FakeChip::closed) == closedBefore + 1);
         [stand.queue release];
     }
