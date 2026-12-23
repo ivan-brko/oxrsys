@@ -92,8 +92,10 @@ struct ConfigValues
     int keepCpuWarmPct = 0;
     // keep_gpu_steady: a very small filler for the Mac's graphics chip while pictures are being sent, so that macOS does
     // not lower and raise its clock between two pictures. GpuSteady.h says where, when and how much. Read when the
-    // stream starts.
+    // stream starts; a change to false and back is read again while it runs. keep_gpu_steady_minutes (1-1440): it is off
+    // for the rest of the session after so many minutes of running. Read when the stream starts.
     bool keepGpuSteady = false;
+    int keepGpuSteadyMinutes = 120;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read
     // (SamplePhase.h). Off by default; without such a client nothing is sent. Read per frame.

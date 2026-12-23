@@ -30,6 +30,8 @@ namespace
 // The policy with a clock of its own, a step every 10 ms.
 struct Simulation
 {
+    explicit Simulation(const gs::Limits& limits = {}) : policy(limits) {}
+
     gs::Policy policy;
     gs::Clock::time_point now = gs::Clock::time_point{} + 1h;
     gs::Conditions conditions;
@@ -111,16 +113,16 @@ private:
     Board& board_;
 };
 
-// A thread that reports pictures like the one that sends them. 0 Hz: the worker does not judge the rate, so that a busy
-// Mac cannot change a test.
+// A thread that reports pictures like the one that sends them, about 200 a second. 0 Hz: the worker does not judge the
+// rate, so that a busy Mac cannot change a test.
 class Pictures
 {
 public:
-    explicit Pictures(gs::Worker& worker)
-        : thread_([this, &worker] {
+    explicit Pictures(gs::Worker& worker, uint32_t refreshHz = 0)
+        : thread_([this, &worker, refreshHz] {
               while (!stop_)
               {
-                  worker.OnPicture(0);
+                  worker.OnPicture(refreshHz);
                   std::this_thread::sleep_for(5ms);
               }
           })
@@ -159,7 +161,6 @@ gs::Limits QuickLimits()
     limits.conditionsEvery = 5ms;
     limits.coolFor = 100ms;
     limits.firstPause = 100ms;
-    limits.longestPause = 200ms;
     limits.rateWindow = 20ms;
     limits.restPoll = 5ms;
     limits.logEvery = 50ms;
@@ -233,18 +234,138 @@ TEST_CASE("GpuSteady: leaves the chip to an application that misses its rate", "
     // Without it the application has its rate again: back after a whole good second.
     CHECK(s.Run(2100ms, 90) == gs::Rest::None);
 
-    // Low again soon: each pause is twice as long, up to 80 s.
-    for (const auto pause : {20s, 40s, 80s, 80s})
-    {
-        CAPTURE(pause.count());
-        CHECK(s.Run(3s, 70) == gs::Rest::ChipFull);
-        CHECK(s.Run(pause - 5s, 90) == gs::Rest::ChipFull);
-        CHECK(s.Run(6s, 90) == gs::Rest::None);
-    }
-    // After a minute without trouble a pause is short again.
-    CHECK(s.Run(70s, 90) == gs::Rest::None);
+    // Low again: the pause is twice as long.
     CHECK(s.Run(3s, 70) == gs::Rest::ChipFull);
-    CHECK(s.Run(11s, 90) == gs::Rest::None);
+    CHECK(s.Run(15s, 90) == gs::Rest::ChipFull);
+    CHECK(s.Run(6s, 90) == gs::Rest::None);
+
+    // The third time, however long it ran well in between: off for the rest of the session.
+    CHECK(s.Run(600s, 90) == gs::Rest::None);
+    CHECK(s.Run(3s, 70) == gs::Rest::ChipFullAgain);
+    CHECK(s.Run(3600s, 90) == gs::Rest::ChipFullAgain);
+    CHECK(s.Run(10s, 0) == gs::Rest::ChipFullAgain);
+    CHECK(s.Run(10s, 90) == gs::Rest::ChipFullAgain); // the headset was away: still the same session
+}
+
+TEST_CASE("GpuSteady: has a limit of running time", "[gpusteady]")
+{
+    CHECK(gs::Limits{}.runAtMost == 120min);
+    Simulation s;
+    CHECK(s.Run(119min, 90) == gs::Rest::None);
+    CHECK(s.Run(2min, 90) == gs::Rest::TimeOver);
+    CHECK(s.Run(10s, 0) == gs::Rest::TimeOver);
+    CHECK(s.Run(10min, 90) == gs::Rest::TimeOver);
+
+    // Only the time in which it runs counts: not a sleeping headset, a rest on battery or the sleep of the Mac.
+    gs::Limits limits;
+    limits.runAtMost = 10min;
+    Simulation rests(limits);
+    CHECK(rests.Run(6min, 90) == gs::Rest::None);
+    CHECK(rests.Run(60min, 0) == gs::Rest::NoPictures);
+    rests.conditions.onBattery = true;
+    CHECK(rests.Run(60min, 90) == gs::Rest::Battery);
+    rests.conditions.onBattery = false;
+    CHECK(rests.Run(1min, 90) == gs::Rest::None);
+    rests.now += 8h;
+    CHECK(rests.Run(2min, 90) == gs::Rest::None);
+    CHECK(rests.Run(2min, 90) == gs::Rest::TimeOver);
+}
+
+TEST_CASE("GpuSteady: a charger that is too weak ends it for the session", "[gpusteady]")
+{
+    Simulation s;
+    s.conditions.hasBattery = true;
+    s.conditions.chargePercent = 100;
+    CHECK(s.Run(10min, 90) == gs::Rest::None); // full, so it does not charge
+    s.conditions.chargePercent = 98;           // macOS lets a full battery sink a little
+    CHECK(s.Run(10min, 90) == gs::Rest::None);
+
+    SECTION("the battery loses charge although the charger is there")
+    {
+        s.conditions.chargePercent = 97;
+        CHECK(s.Run(10ms, 90) == gs::Rest::WeakCharger);
+        s.conditions.chargePercent = 100;
+        s.conditions.charging = true;
+        CHECK(s.Run(10min, 90) == gs::Rest::WeakCharger);
+    }
+    SECTION("what was lost on battery does not count")
+    {
+        s.conditions.onBattery = true;
+        s.conditions.chargePercent = 60;
+        CHECK(s.Run(1min, 90) == gs::Rest::Battery);
+        s.conditions.onBattery = false;
+        CHECK(s.Run(1min, 90) == gs::Rest::None);
+        s.conditions.chargePercent = 63; // it charges
+        CHECK(s.Run(1min, 90) == gs::Rest::None);
+        s.conditions.chargePercent = 60;
+        CHECK(s.Run(10ms, 90) == gs::Rest::WeakCharger);
+    }
+    SECTION("low and not charging for a minute")
+    {
+        s.conditions.onBattery = true;
+        s.conditions.chargePercent = 29;
+        CHECK(s.Run(1min, 90) == gs::Rest::Battery);
+        s.conditions.onBattery = false;
+        CHECK(s.Run(50s, 90) == gs::Rest::None); // just connected
+        s.conditions.charging = true;
+        CHECK(s.Run(10min, 90) == gs::Rest::None);
+        s.conditions.charging = false;
+        CHECK(s.Run(50s, 90) == gs::Rest::None);
+        CHECK(s.Run(20s, 90) == gs::Rest::WeakCharger);
+    }
+    SECTION("a Mac without a battery")
+    {
+        s.conditions.hasBattery = false;
+        s.conditions.chargePercent = 0;
+        CHECK(s.Run(10min, 90) == gs::Rest::None);
+    }
+}
+
+TEST_CASE("GpuSteady: what macOS says about heat and power means what it should", "[gpusteady]")
+{
+    using Heat = gs::Conditions::Heat;
+    CHECK(gs::HeatFromThermalState(0) == Heat::Nominal);
+    CHECK(gs::HeatFromThermalState(1) == Heat::Fair);
+    CHECK(gs::HeatFromThermalState(2) == Heat::Serious);
+    CHECK(gs::HeatFromThermalState(3) == Heat::Critical);
+    CHECK(gs::HeatFromThermalState(4) == Heat::Critical); // one that a later macOS may have
+
+    struct Row
+    {
+        gs::PowerReading reading;
+        bool onBattery, hasBattery;
+        int chargePercent;
+        bool charging;
+    };
+    const Row rows[] = {
+        {{"AC Power", true, 100, 100, false}, false, true, 100, false},
+        {{"AC Power", true, 45, 90, true}, false, true, 50, true},
+        {{"Battery Power", true, 80, 100, false}, true, true, 80, false},
+        {{"UPS Power", false, 0, 0, false}, true, false, 100, false},
+        {{"AC Power", false, 0, 0, false}, false, false, 100, false}, // a Mac without a battery
+        {{"", false, 0, 0, false}, false, false, 100, false},         // macOS did not say
+        {{"AC Power", true, 50, 0, true}, false, false, 100, false},  // nonsense
+    };
+    for (const Row& row : rows)
+    {
+        INFO("providing '" << row.reading.providing << "', " << row.reading.current << " of " << row.reading.max);
+        gs::Conditions conditions;
+        gs::SetPower(conditions, row.reading);
+        CHECK(conditions.onBattery == row.onBattery);
+        CHECK(conditions.hasBattery == row.hasBattery);
+        CHECK(conditions.chargePercent == row.chargePercent);
+        CHECK(conditions.charging == row.charging);
+    }
+}
+
+TEST_CASE("GpuSteady: the filler is as small as it was measured", "[gpusteady]")
+{
+    // 0.31 ms a command and one core of the chip on an M3 Pro. A larger one needs a new measurement of the application's
+    // pictures, the delay and the power, and then a new number here.
+    STATIC_REQUIRE(gs::kLoad.threadsPerGroup == 32);
+    STATIC_REQUIRE(gs::kLoad.groups == 1);
+    STATIC_REQUIRE(gs::kLoad.loops == 20'000);
+    STATIC_REQUIRE(gs::kLoad.inFlight == 2);
 }
 
 TEST_CASE("GpuSteady: a slow start and one slow second do not stop it", "[gpusteady]")
@@ -396,12 +517,83 @@ TEST_CASE("GpuSteady: the worker obeys heat and power while it runs", "[gpustead
     {
         *trouble = true;
         REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        CHECK(worker.Resting() == (trouble == &hot ? gs::Rest::Heat : gs::Rest::Battery));
         const uint64_t commands = board.commands;
         std::this_thread::sleep_for(50ms);
         CHECK(board.commands.load() == commands);
         *trouble = false;
         REQUIRE(Within(2s, [&] { return worker.Filling(); }));
     }
+}
+
+TEST_CASE("GpuSteady: the setting stops it while it runs, and lets it go on", "[gpusteady]")
+{
+    Board board, next;
+    gs::Worker worker;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, QuickLimits()));
+    {
+        Pictures pictures(worker);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+        worker.SetWanted(false);
+        REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        CHECK(worker.Resting() == gs::Rest::SwitchedOff);
+        const uint64_t commands = board.commands;
+        std::this_thread::sleep_for(50ms);
+        CHECK(board.commands.load() == commands);
+        CHECK(worker.Running());
+        worker.SetWanted(true);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+        CHECK(worker.Resting() == gs::Rest::None);
+        worker.SetWanted(false);
+        worker.Stop();
+        CHECK(worker.Resting() == gs::Rest::StreamEnded);
+    }
+    // The next stream does not remember it.
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(next), AllWell, QuickLimits()));
+    Pictures pictures(worker);
+    CHECK(Within(2s, [&] { return worker.Filling(); }));
+    worker.Stop();
+}
+
+TEST_CASE("GpuSteady: the worker judges the rate against the refreshes that it was told", "[gpusteady]")
+{
+    // About 200 pictures a second against 1000 refreshes. With another number than the one reported, 0 above all, the
+    // rule would be dead and nothing else would show it.
+    Board board;
+    gs::Worker worker;
+    gs::Limits limits = QuickLimits();
+    limits.grace = 50ms;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, limits));
+    Pictures pictures(worker, 1000);
+    REQUIRE(Within(2s, [&] { return worker.Starts() > 0; }));
+    REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+    CHECK(worker.Resting() == gs::Rest::ChipFull);
+    std::this_thread::sleep_for(300ms); // longer than the pause: the rate is still low
+    CHECK(worker.Resting() == gs::Rest::ChipFull);
+    CHECK(worker.Starts() == 1);
+    worker.Stop();
+}
+
+TEST_CASE("GpuSteady: after the limit of time only the next stream starts it again", "[gpusteady]")
+{
+    Board board, next;
+    gs::Worker worker;
+    gs::Limits limits = QuickLimits();
+    limits.runAtMost = 100ms;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, limits));
+    Pictures pictures(worker);
+    REQUIRE(Within(2s, [&] { return worker.Starts() > 0; }));
+    REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+    CHECK(worker.Resting() == gs::Rest::TimeOver);
+    worker.SetWanted(false);
+    worker.SetWanted(true);
+    std::this_thread::sleep_for(100ms);
+    CHECK_FALSE(worker.Filling());
+    CHECK(worker.Starts() == 1);
+    worker.Stop();
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(next), AllWell, limits));
+    CHECK(Within(2s, [&] { return worker.Starts() > 0; }));
+    worker.Stop();
 }
 
 TEST_CASE("GpuSteady: a chip that cannot, a failed command and a late one end without harm", "[gpusteady]")

@@ -817,6 +817,15 @@ TEST_CASE("Config parser reads keep_gpu_steady, off by default, and it changes n
     ConfigValues expected = parsed("");
     expected.keepGpuSteady = true;
     CHECK((parsed("keep_gpu_steady = true") == expected));
+
+    // The limit of its running time.
+    CHECK(ConfigValues{}.keepGpuSteadyMinutes == 120);
+    CHECK(parsed("keep_gpu_steady = true").keepGpuSteadyMinutes == 120);
+    CHECK(parsed("keep_gpu_steady_minutes = 30").keepGpuSteadyMinutes == 30);
+    CHECK(parsed("keep_gpu_steady_minutes = 0").keepGpuSteadyMinutes == 1);
+    CHECK(parsed("keep_gpu_steady_minutes = 100000").keepGpuSteadyMinutes == 1440);
+    CHECK(parsed("keep_gpu_steady_minutes = long").keepGpuSteadyMinutes == 120);
+    CHECK_FALSE(parsed("keep_gpu_steady_minutes = 30").keepGpuSteady);
 }
 
 TEST_CASE("Config parser reads keep_cpu_warm_pct, 0 by default, and clamps it", "[config][keepwarm]")

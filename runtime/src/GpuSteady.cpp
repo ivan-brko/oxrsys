@@ -20,6 +20,8 @@ const char* Describe(Rest rest)
     {
         case Rest::None:
             return "running";
+        case Rest::SwitchedOff:
+            return "keep_gpu_steady is false in the settings file now";
         case Rest::NoPictures:
             return "no pictures are being sent";
         case Rest::Heat:
@@ -29,32 +31,90 @@ const char* Describe(Rest rest)
         case Rest::LowPowerMode:
             return "Low Power Mode is on";
         case Rest::ChipFull:
-            return "the application misses its rate and needs the whole chip";
+            return "fewer than 90 % of the refreshes were sent, or a command waited too long: the chip may be full";
+        case Rest::ChipFullAgain:
+            return "the chip seemed full once too often; off for the rest of this session";
+        case Rest::TimeOver:
+            return "it ran for keep_gpu_steady_minutes; off until the application starts its next session";
+        case Rest::WeakCharger:
+            return "the battery loses charge although a charger is connected; off for the rest of this session (use a "
+                   "stronger charger)";
         case Rest::CommandFailed:
-            return "a command failed; off for the rest of this stream";
+            return "a command failed; off for the rest of this session";
         case Rest::StreamEnded:
             return "the stream ended";
     }
     return "unknown";
 }
 
+Conditions::Heat HeatFromThermalState(long state)
+{
+    return state <= 0   ? Conditions::Heat::Nominal
+           : state == 1 ? Conditions::Heat::Fair
+           : state == 2 ? Conditions::Heat::Serious
+                        : Conditions::Heat::Critical;
+}
+
+void SetPower(Conditions& conditions, const PowerReading& reading)
+{
+    // "AC Power" also on a Mac without a battery. "UPS Power" counts as battery: then the mains are gone.
+    conditions.onBattery = !reading.providing.empty() && reading.providing != "AC Power";
+    conditions.hasBattery = reading.battery && reading.max > 0;
+    conditions.chargePercent = conditions.hasBattery ? std::clamp(100 * reading.current / reading.max, 0, 100) : 100;
+    conditions.charging = conditions.hasBattery && reading.charging;
+}
+
 void Policy::Pause(Clock::time_point now)
 {
-    if (running_ && now - runningSince_ >= limits_.goodAfter)
+    lowWindows_ = 0;
+    if (++fullChips_ >= limits_.fullChipAtMost)
     {
-        pause_ = limits_.firstPause;
+        End(Rest::ChipFullAgain);
+        return;
     }
     chipFull_ = true;
-    pauseEnd_ = now + pause_;
-    pause_ = std::min(pause_ * 2, limits_.longestPause);
-    lowWindows_ = 0;
+    pauseEnd_ = now + limits_.firstPause * (1 << (fullChips_ - 1));
     lastWindowGood_ = false; // a whole window without the filler has to be good first
     windowStart_ = now;
     windowPictures_ = pictures_;
 }
 
+void Policy::WatchCharge(Clock::time_point now, const Conditions& conditions)
+{
+    if (!conditions.hasBattery || conditions.onBattery)
+    {
+        highestCharge_ = 0; // what was lost on battery is no fault of the next charger
+        chargeLowSince_.reset();
+        return;
+    }
+    highestCharge_ = std::max(highestCharge_, conditions.chargePercent);
+    if (conditions.charging || conditions.chargePercent >= limits_.chargeLow)
+    {
+        chargeLowSince_.reset();
+    }
+    else if (!chargeLowSince_)
+    {
+        chargeLowSince_ = now;
+    }
+    if (highestCharge_ - conditions.chargePercent >= limits_.chargeLost ||
+        (chargeLowSince_ && now - *chargeLowSince_ >= limits_.chargeLowFor))
+    {
+        End(Rest::WeakCharger);
+    }
+}
+
 Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, const Conditions& conditions)
 {
+    if (running_)
+    {
+        ran_ += std::min<Clock::duration>(now - lastStep_, limits_.silence); // not the hours in which the Mac slept
+        if (ran_ >= limits_.runAtMost)
+        {
+            End(Rest::TimeOver);
+        }
+    }
+    lastStep_ = now;
+
     if (pictures != pictures_)
     {
         if (!streaming_)
@@ -86,6 +146,7 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
         }
         hot_ = now - *coolerSince_ < limits_.coolFor;
     }
+    WatchCharge(now, conditions);
 
     if (streaming_ && now - windowStart_ >= limits_.rateWindow)
     {
@@ -108,7 +169,8 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
         chipFull_ = false;
     }
 
-    const Rest rest = commandFailed_             ? Rest::CommandFailed
+    const Rest rest = ended_ != Rest::None       ? ended_
+                      : conditions.switchedOff   ? Rest::SwitchedOff
                       : !streaming_              ? Rest::NoPictures
                       : hot_                     ? Rest::Heat
                       : conditions.onBattery     ? Rest::Battery
@@ -117,7 +179,6 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
                                                  : Rest::None;
     if (rest == Rest::None && !running_)
     {
-        runningSince_ = now;
         lowWindows_ = 0;
     }
     running_ = rest == Rest::None;
@@ -139,6 +200,8 @@ bool Worker::Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, co
     allBack_ = true;
     pictures_.store(0, std::memory_order_relaxed);
     starts_.store(0, std::memory_order_relaxed);
+    wanted_.store(true, std::memory_order_relaxed);
+    resting_.store(Rest::NoPictures, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     thread_ = std::thread(&Worker::Loop, this);
     return true;
@@ -209,6 +272,7 @@ void Worker::Loop()
             conditions = readConditions_();
             nextConditions = now + limits_.conditionsEvery;
         }
+        conditions.switchedOff = !wanted_.load(std::memory_order_relaxed);
         const Rest next = policy.Step(now, pictures, refreshHz_.load(std::memory_order_relaxed), conditions);
 
         if (next == Rest::None && !prepared)
@@ -224,13 +288,14 @@ void Worker::Loop()
         }
         if (next != rest)
         {
+            resting_.store(next, std::memory_order_release); // before filling_: who sees that one finds this
             if (next == Rest::None)
             {
                 spdlog::info("GpuSteady: start (keep_gpu_steady)");
                 chip_->TakeTotals();
                 lineStart = now;
-                starts_.fetch_add(1, std::memory_order_release);
                 filling_.store(true, std::memory_order_release);
+                starts_.fetch_add(1, std::memory_order_release); // after filling_: who sees it may wait for the rest
             }
             else if (rest == Rest::None)
             {
@@ -268,6 +333,7 @@ void Worker::Loop()
         }
     }
 
+    resting_.store(Rest::StreamEnded, std::memory_order_release);
     // Also when it rested last: a rest on a full chip may have left a command behind.
     allBack_ = !prepared || chip_->Drain(limits_.endTimeout);
     if (!allBack_)

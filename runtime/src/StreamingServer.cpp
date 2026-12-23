@@ -846,7 +846,9 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     // keep_gpu_steady: last for the same reason. Only a waiting thread until the first picture is sent.
     if (config.keepGpuSteady)
     {
-        gpuSteady_.Start(oxrsys::gpu_steady::MakeMetalChip(), oxrsys::gpu_steady::ReadMacConditions);
+        oxrsys::gpu_steady::Limits limits;
+        limits.runAtMost = std::chrono::minutes(config.keepGpuSteadyMinutes);
+        gpuSteady_.Start(oxrsys::gpu_steady::MakeMetalChip(), oxrsys::gpu_steady::ReadMacConditions, limits);
     }
     return true;
 }
@@ -1858,6 +1860,7 @@ void StreamingServer::EncodeThread()
             encoder->ForceKeyframe();
         }
         encoder->SetSharpening(config.encodeSharpening); // re-read while streaming
+        gpuSteady_.SetWanted(config.keepGpuSteady);      // likewise
 
         auto encodedFrame = std::make_shared<EncodedVideoFrame>();
         encodedFrame->frameIndex = frame.frameIndex;

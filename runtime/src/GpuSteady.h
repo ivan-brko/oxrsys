@@ -25,9 +25,16 @@
 //
 // When: from the first picture sent until none has been sent for half a second (the headset sleeps or is gone, the
 // application hangs or loads), and at the latest when the stream stops. Not while macOS reports serious heat, not on
-// battery, not in Low Power Mode, and not while the application misses its rate: a full chip needs no filler, and the
-// application needs all of it. It does not get smaller instead: one thread group is the least there is, and shorter
-// commands or gaps between them would only let the clock fall again.
+// battery, not in Low Power Mode, not while the setting is false in the settings file (read again while it runs), and
+// not while the application misses its rate: a full chip needs no filler, and the application needs all of it. It
+// does not get smaller instead: one thread group is the least there is, and shorter commands or gaps between them
+// would only let the clock fall again. For the rest of the session (until the next StreamingServer::Start) it stays
+// off after the third full chip, after keep_gpu_steady_minutes of running, when the battery loses charge although a
+// charger is connected, and after a failed command.
+//
+// What the rule about the rate does NOT see: pictures that are sent but come too late for their refresh. The
+// application can deliver 90 pictures a second while the headset repeats one in ten. The rule is a brake for a full
+// chip, no proof that the filler does no harm; that takes a comparison with and without it.
 //
 // Public Metal API only. Metal has no public way to give a queue a lower priority, so the size below keeps the filler
 // out of the way: one thread group occupies one core of the chip (of 14 or 18 in an M3 Pro), for about 0.3 ms.
@@ -63,9 +70,12 @@ struct Limits
     std::chrono::milliseconds rateWindow{1'000};
     int lowWindows = 2;                               // so many windows in a row ...
     double lowShare = 0.9;                            // ... with less than this share of the refreshes: chip full
-    std::chrono::milliseconds firstPause{10'000};     // then this long without; doubled each time ...
-    std::chrono::milliseconds longestPause{80'000};   // ... up to this ...
-    std::chrono::milliseconds goodAfter{60'000};      // ... and back to the first after running well for so long
+    std::chrono::milliseconds firstPause{10'000};     // then at least this long without, the next time twice as long
+    int fullChipAtMost = 3;                           // the third time in a session: off for the rest of it
+    std::chrono::milliseconds runAtMost{120 * 60'000}; // keep_gpu_steady_minutes; only the time in which it runs counts
+    int chargeLost = 3;                               // percent under the highest charge with this charger: too weak
+    int chargeLow = 30;                               // or under this many percent and not charging ...
+    std::chrono::milliseconds chargeLowFor{60'000};   // ... for so long (a charger just connected needs a moment)
     std::chrono::milliseconds commandTimeout{250};    // wait at most this long for a command to finish
     std::chrono::milliseconds endTimeout{1'000};      // ... and at the end of the stream for the last ones
     std::chrono::milliseconds restPoll{50};           // while it rests the thread looks this often
@@ -84,17 +94,41 @@ struct Conditions
     Heat heat = Heat::Nominal;
     bool onBattery = false;
     bool lowPowerMode = false;
+    bool hasBattery = false;
+    int chargePercent = 100;  // with hasBattery
+    bool charging = false;    // with hasBattery
+    bool switchedOff = false; // the setting became false; the worker fills this in
 };
+
+// NSProcessInfoThermalState, as the number macOS gives.
+Conditions::Heat HeatFromThermalState(long state);
+
+// What macOS says about its power sources, as it was read.
+struct PowerReading
+{
+    std::string providing; // IOPSGetProvidingPowerSourceType; empty: not known
+    bool battery = false;  // an internal battery is there
+    int current = 0;       // its charge, in the unit of max
+    int max = 0;
+    bool charging = false;
+};
+// Fills in the four fields about power.
+void SetPower(Conditions& conditions, const PowerReading& reading);
 
 // Why the filler rests; None = it runs.
 enum class Rest
 {
     None,
+    SwitchedOff,
     NoPictures,
     Heat,
     Battery,
     LowPowerMode,
     ChipFull,
+    // For the rest of the session:
+    ChipFullAgain,
+    TimeOver,
+    WeakCharger,
     CommandFailed,
     StreamEnded
 };
@@ -104,22 +138,27 @@ const char* Describe(Rest rest);
 class Policy
 {
 public:
-    explicit Policy(const Limits& limits = {}) : limits_(limits), pause_(limits.firstPause) {}
+    explicit Policy(const Limits& limits = {}) : limits_(limits) {}
 
     // pictures: sent since the start, only growing. refreshHz: what the headset shows; 0 = not known.
     Rest Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, const Conditions& conditions);
     // A command did not finish in time: the chip has more to do than it can.
     void OnCommandLate(Clock::time_point now) { Pause(now); }
-    // A command failed: no more for this stream. It shares the application's process, and Metal may count the fault
+    // A command failed: no more for this session. It shares the application's process, and Metal may count the fault
     // against the whole process.
-    void OnCommandFailed() { commandFailed_ = true; }
+    void OnCommandFailed() { End(Rest::CommandFailed); }
 
 private:
     void Pause(Clock::time_point now);
+    void WatchCharge(Clock::time_point now, const Conditions& conditions);
+    // Off for the rest of the session; the first reason stays.
+    void End(Rest reason) { ended_ = ended_ == Rest::None ? reason : ended_; }
 
     Limits limits_;
+    Rest ended_ = Rest::None;
     bool running_ = false;
-    Clock::time_point runningSince_{};
+    Clock::time_point lastStep_{};
+    Clock::duration ran_{0};
 
     bool streaming_ = false;
     uint64_t pictures_ = 0;
@@ -134,10 +173,11 @@ private:
     int lowWindows_ = 0;
     bool lastWindowGood_ = false;
     bool chipFull_ = false;
+    int fullChips_ = 0; // in this session
     Clock::time_point pauseEnd_{};
-    std::chrono::milliseconds pause_;
 
-    bool commandFailed_ = false;
+    int highestCharge_ = 0; // since the charger was connected
+    std::optional<Clock::time_point> chargeLowSince_;
 };
 
 // What the filler needs from the graphics chip. Only the worker's thread calls it.
@@ -199,8 +239,13 @@ public:
         pictures_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // keep_gpu_steady as the settings file has it now; for the thread that reads the settings for every picture. False:
+    // it rests until it is true again. Start sets it to true.
+    void SetWanted(bool wanted) { wanted_.store(wanted, std::memory_order_relaxed); }
+
     bool Running() const { return running_.load(std::memory_order_acquire); } // the thread
     bool Filling() const { return filling_.load(std::memory_order_acquire); } // commands
+    Rest Resting() const { return resting_.load(std::memory_order_acquire); } // why not, None while Filling
     uint64_t Starts() const { return starts_.load(std::memory_order_acquire); }
 
 private:
@@ -218,6 +263,8 @@ private:
     bool allBack_ = true; // written by the thread, read after its end
     std::atomic<bool> running_{false};
     std::atomic<bool> filling_{false};
+    std::atomic<Rest> resting_{Rest::NoPictures};
+    std::atomic<bool> wanted_{true};
     std::atomic<uint64_t> starts_{0};
     std::atomic<uint64_t> pictures_{0};
     std::atomic<uint32_t> refreshHz_{0};

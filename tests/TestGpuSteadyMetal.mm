@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "GpuSteady.h"
 
+#import <IOKit/ps/IOPowerSources.h>
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -188,6 +189,8 @@ TEST_CASE("GpuSteady on the real chip: starts, rests without pictures, starts ag
     const std::chrono::duration<double> time = std::chrono::steady_clock::now() - running;
     const double share = count.coveredSeconds.load() / time.count();
     const double mean = 1000.0 * count.commandSeconds.load() / static_cast<double>(submitted);
+    // Ten times what was measured on an M3 Pro (0.31): a filler that has grown shows here, a slow or shared chip not yet.
+    CHECK(mean < 3.0);
     std::this_thread::sleep_for(200ms);
     CHECK(count.submitted.load() == submitted); // none while it rests
     CHECK(FillerThreads() == 1);
@@ -226,6 +229,12 @@ TEST_CASE("GpuSteady reads heat and power of this Mac", "[gpusteady][metal]")
     const gs::Conditions conditions = gs::ReadMacConditions();
     CHECK(static_cast<int>(conditions.heat) >= 0);
     CHECK(static_cast<int>(conditions.heat) <= 3);
-    WARN("figures: heat " << static_cast<int>(conditions.heat) << " of 3, battery " << conditions.onBattery
-                          << ", Low Power Mode " << conditions.lowPowerMode);
+    // The same question asked in another way: "unlimited" is macOS' word for an external source without a limit of time.
+    CHECK(conditions.onBattery == (IOPSGetTimeRemainingEstimate() != kIOPSTimeRemainingUnlimited));
+    CHECK(std::string(kIOPMACPowerKey) == "AC Power"); // the name that SetPower compares with
+    CHECK(conditions.chargePercent >= 0);
+    CHECK(conditions.chargePercent <= 100);
+    WARN("figures: heat " << static_cast<int>(conditions.heat) << " of 3, on battery " << conditions.onBattery
+                          << ", has a battery " << conditions.hasBattery << ", charge " << conditions.chargePercent
+                          << " %, charging " << conditions.charging << ", Low Power Mode " << conditions.lowPowerMode);
 }

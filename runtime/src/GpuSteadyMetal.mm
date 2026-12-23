@@ -6,6 +6,7 @@
 #include "GpuSteady.h"
 
 #import <Foundation/Foundation.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <Metal/Metal.h>
 
@@ -221,29 +222,36 @@ Conditions ReadMacConditions()
     @autoreleasepool
     {
         NSProcessInfo* process = [NSProcessInfo processInfo];
-        switch (process.thermalState)
-        {
-            case NSProcessInfoThermalStateNominal:
-                conditions.heat = Conditions::Heat::Nominal;
-                break;
-            case NSProcessInfoThermalStateFair:
-                conditions.heat = Conditions::Heat::Fair;
-                break;
-            case NSProcessInfoThermalStateSerious:
-                conditions.heat = Conditions::Heat::Serious;
-                break;
-            case NSProcessInfoThermalStateCritical:
-                conditions.heat = Conditions::Heat::Critical;
-                break;
-        }
+        conditions.heat = HeatFromThermalState(process.thermalState);
         conditions.lowPowerMode = process.lowPowerModeEnabled;
-    }
-    // "AC Power" also on a Mac without a battery. A UPS counts as battery: then the mains are gone.
-    if (CFTypeRef sources = IOPSCopyPowerSourcesInfo())
-    {
-        const CFStringRef providing = IOPSGetProvidingPowerSourceType(sources); // belongs to sources
-        conditions.onBattery = providing != nullptr && !CFEqual(providing, CFSTR(kIOPMACPowerKey));
-        CFRelease(sources);
+
+        if (CFTypeRef sources = IOPSCopyPowerSourcesInfo())
+        {
+            PowerReading reading;
+            if (CFStringRef providing = IOPSGetProvidingPowerSourceType(sources)) // belongs to sources, as below
+            {
+                reading.providing = ((__bridge NSString*)providing).UTF8String;
+            }
+            CFArrayRef list = IOPSCopyPowerSourcesList(sources);
+            for (CFIndex i = 0; list != nullptr && i < CFArrayGetCount(list); ++i)
+            {
+                NSDictionary* source =
+                    (__bridge NSDictionary*)IOPSGetPowerSourceDescription(sources, CFArrayGetValueAtIndex(list, i));
+                if ([source[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType] && [source[@kIOPSIsPresentKey] boolValue])
+                {
+                    reading.battery = true;
+                    reading.current = [source[@kIOPSCurrentCapacityKey] intValue];
+                    reading.max = [source[@kIOPSMaxCapacityKey] intValue];
+                    reading.charging = [source[@kIOPSIsChargingKey] boolValue];
+                }
+            }
+            if (list != nullptr)
+            {
+                CFRelease(list);
+            }
+            CFRelease(sources);
+            SetPower(conditions, reading);
+        }
     }
     return conditions;
 }

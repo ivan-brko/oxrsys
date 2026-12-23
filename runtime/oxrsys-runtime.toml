@@ -132,11 +132,19 @@ keep_cpu_warm_pct = 0
 
 # Keep the clock of the Mac's graphics chip steady while pictures are being sent. Between two pictures the chip is idle
 # and macOS changes its clock many times a second, so the same picture takes now 1 ms, now 3. With true the runtime
-# gives the chip one very small command after the other (one core of the chip). Costs power, about 9 to 12 W more on an
-# M3 Pro: the Mac gets warmer and its fan may be heard. Rests when no pictures are sent, on battery, in Low Power Mode,
-# when macOS reports serious heat, and when the application misses its rate. The log says "GpuSteady: ..." at every
-# start and stop and every 10 s with its share. Not with Quest Link. Applies when the stream starts.
+# gives the chip one very small command after the other (one core of the chip). The Mac then uses about 10 W more (9 to
+# 12, measured on an M3 Pro only) while the headset shows pictures, gets warmer, and its fan may be heard. It needs its
+# own charger. It has not been tried for hours yet.
+# It stops by itself on battery, in Low Power Mode, when macOS reports serious heat, when the headset sleeps, and when
+# fewer than 90 % of the refreshes are sent (the third time for the rest of the session); also when the battery loses
+# charge although a charger is connected. The log says "GpuSteady: ..." at every start and stop and every 10 s with its
+# share. Not with Quest Link.
+# Applies when the application starts its session. While it runs, false stops it within about 0.3 s, and true lets it go
+# on.
 keep_gpu_steady = false
+# Off for the rest of the session after so many minutes of running (1-1440), so that a headset that is kept awake does
+# not keep it running all night. The application's next session starts it again.
+keep_gpu_steady_minutes = 120
 
 # Lab: tell a headset client that asks for it (lab word "samplephase") when each frame read its pose, against the
 # newest tracking sample, so that the client sends one of its samples to arrive sample_phase_margin_us (0-2000) before
