@@ -5,6 +5,7 @@
 #import "Config.h"
 #import "EncoderHelperClient.h"
 #import "EncoderPathPolicy.h"
+#import "EncoderRateLimit.h"
 #import "EncoderKeyframes.h"
 #import "EncoderSessionColor.h"
 #import "OverlayCompositor.h"
@@ -1399,13 +1400,20 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         spdlog::info("VideoEncoder: Using 'balanced' preset");
     }
 
-    int avgBitrate = bitrateMbps * 1000000;
+    const oxrsys::encoder_rate::Limited rate =
+        oxrsys::encoder_rate::Limit(bitrateMbps, config.encoderMinQp, width, frameHeight_, fps);
+    if (rate.acts)
+    {
+        spdlog::warn("VideoEncoder: {} Mbps are too much for {}x{} at {} fps; the encoder gets {} and a lowest quantiser of {}",
+                     bitrateMbps, width, frameHeight_, fps, rate.bitrateMbps, rate.minQp);
+    }
+    int avgBitrate = rate.bitrateMbps * 1000000;
     CFNumberRef bitrateRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_AverageBitRate, bitrateRef);
     CFRelease(bitrateRef);
 
-    double peakBytesPerSecond = (double)(bitrateMbps * 1000000) * 1.5 / 8.0;
+    double peakBytesPerSecond = (double)(rate.bitrateMbps * 1000000) * 1.5 / 8.0;
     NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
     VTSessionSetProperty(compressionSession,
         kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
@@ -1424,9 +1432,9 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     //  - BaseFrameQP per picture: ignored.
     // MinAllowedFrameQP is kept, but only the value from before the session starts: a change while it runs returns noErr
     // and does nothing. No picture was dropped with it.
-    if (config.encoderMinQp > 0)
+    if (rate.minQp > 0)
     {
-        const int minQp = config.encoderMinQp;
+        const int minQp = rate.minQp;
         CFNumberRef minQpRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minQp);
         const OSStatus minQpStatus = VTSessionSetProperty(compressionSession,
             kVTCompressionPropertyKey_MinAllowedFrameQP, minQpRef);
@@ -1699,7 +1707,9 @@ bool VideoEncoder::TryStartHelper()
     helperConfig.width = width_;
     helperConfig.height = frameHeight_;
     helperConfig.fps = fps_;
-    helperConfig.bitrateMbps = bitrateMbps_;
+    const oxrsys::encoder_rate::Limited rate =
+        oxrsys::encoder_rate::Limit(bitrateMbps_, config.encoderMinQp, width_, frameHeight_, fps_);
+    helperConfig.bitrateMbps = rate.bitrateMbps;
     helperConfig.keyframeIntervalSec = config.keyframeIntervalSec;
     helperConfig.preset = config.encoderPreset == "speed"      ? 1u
                           : config.encoderPreset == "quality"  ? 2u
@@ -1712,7 +1722,7 @@ bool VideoEncoder::TryStartHelper()
                                ? EncoderHelperClient::Profile::Main10
                                : EncoderHelperClient::Profile::Main;
     helperConfig.realTimeUnset = realTimeUnset_;
-    helperConfig.minQp = config.encoderMinQp;
+    helperConfig.minQp = rate.minQp;
     helperConfig.helperPath = helperPath;
 
     auto client = std::make_shared<EncoderHelperClient>();
@@ -3306,6 +3316,7 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
         bool notifyHelper = false;
         OSStatus status = noErr;
         uint32_t previousBitrateMbps = 0;
+        uint32_t encoderMbps = 0;
         {
             std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::defer_lock);
             if (!LockSession(sessionLock))
@@ -3322,7 +3333,9 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
             previousBitrateMbps = bitrateMbps_;
             notifyHelper = useHelper_.load();
 
-            int avgBitrate = bitrateMbps * 1000000;
+            encoderMbps =
+                oxrsys::encoder_rate::Limit(bitrateMbps, 0, width_, frameHeight_, fps_).bitrateMbps;
+            int avgBitrate = encoderMbps * 1000000;
             CFNumberRef bitrateRef =
                 CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
             status = VTSessionSetProperty(
@@ -3331,7 +3344,7 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
 
             if (status == noErr)
             {
-                double peakBytesPerSecond = (double)(bitrateMbps * 1000000) * 1.5 / 8.0;
+                double peakBytesPerSecond = (double)(encoderMbps * 1000000) * 1.5 / 8.0;
                 NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
                 VTSessionSetProperty(compressionSession,
                     kVTCompressionPropertyKey_DataRateLimits,
@@ -3348,14 +3361,14 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
             if (std::shared_ptr<EncoderHelperClient> client = AcquireHelperClient();
                 client != nullptr && client->IsAlive())
             {
-                client->SetBitrate(bitrateMbps);
+                client->SetBitrate(encoderMbps);
             }
         }
 
         if (status == noErr)
         {
-            spdlog::info("VideoEncoder: Bitrate changed {} -> {} Mbps",
-                         previousBitrateMbps, bitrateMbps);
+            spdlog::info("VideoEncoder: Bitrate changed {} -> {} Mbps (the encoder gets {})",
+                         previousBitrateMbps, bitrateMbps, encoderMbps);
         }
         else
         {

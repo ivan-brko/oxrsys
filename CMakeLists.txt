@@ -226,6 +226,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestControlReplies.cpp
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
+    tests/TestEncoderRateLimit.cpp
     tests/TestEncoderHang.cpp
     tests/TestEncoderStallWatchdog.cpp
     tests/TestFrameGrid.cpp

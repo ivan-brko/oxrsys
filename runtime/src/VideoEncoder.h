@@ -320,7 +320,7 @@ private:
     uint32_t frameHeight_ = 0; // Encoded height: height_ plus any packed alpha rows
     uint32_t eyeWidth_ = 0;   // Single eye width (width_/2 for stereo)
     uint32_t fps_ = 90;
-    uint32_t bitrateMbps_ = 50;
+    uint32_t bitrateMbps_ = 50; // as asked for; the encoder may get less (EncoderRateLimit.h)
     oxr::protocol::VideoCodec codec_ = oxr::protocol::VideoCodec::H265;
     FoveationSettings foveationSettings_ = {};
     bool tenBit_ = false;
