@@ -39,7 +39,8 @@ Marker ReadMarker(const std::string& directory)
     return marker;
 }
 
-// The hanging session calls back into this code, also after the application has unloaded it.
+} // namespace
+
 void KeepLibraryLoaded()
 {
     Dl_info library = {};
@@ -54,7 +55,6 @@ void KeepLibraryLoaded()
         spdlog::warn("EncoderHang: the runtime could not be kept in memory");
     }
 }
-} // namespace
 
 Watch& ProcessWatch()
 {
@@ -153,6 +153,26 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
         return false;
     }
     return true;
+}
+
+bool Retry::May(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs)
+{
+    if (nowNs < notBeforeNs_)
+    {
+        return false;
+    }
+    if (MayOpenSession(watch, directory, bootId, nowNs))
+    {
+        told_ = false;
+        return true;
+    }
+    Failed(nowNs);
+    if (!told_)
+    {
+        told_ = true;
+        spdlog::warn("EncoderHang: a change that needs a new encoder session waits");
+    }
+    return false;
 }
 
 void HoldBeforeEnd(Watch& watch)

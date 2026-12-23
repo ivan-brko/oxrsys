@@ -1763,6 +1763,7 @@ void StreamingServer::EncodeThread()
     auto telemetry = std::make_shared<EncodeTelemetry>();
     std::shared_ptr<PacketDispatchState> packetDispatchState = packetDispatchState_;
     bool encoderHangReported = false;
+    oxrsys::encoder_hang::Retry packedAlphaRetry;
 
     while (running_.load())
     {
@@ -1801,10 +1802,12 @@ void StreamingServer::EncodeThread()
                     config.appAlphaBlendPassthrough,
                     clientSupportsMixedRealityAlpha_.load(),
                     true) &&
-                IsGraphicsContextValid(graphicsContext_))
+                IsGraphicsContextValid(graphicsContext_) &&
+                packedAlphaRetry.May())
             {
+                packedAlphaRetry.Failed(); // unless it works, the next picture does not try again
                 const StreamLayoutState layoutState = GetStreamLayoutState();
-                auto newEncoder = std::make_shared<VideoEncoder>();
+                auto newEncoder = oxrsys::encoder_hang::MakeDroppable<VideoEncoder>();
                 const bool useFoveatedEncoding =
                     layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
                 VideoEncoder::FoveationSettings foveationSettings =
@@ -3679,7 +3682,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
         return;
     }
 
-    auto newEncoder = std::make_shared<VideoEncoder>();
+    auto newEncoder = oxrsys::encoder_hang::MakeDroppable<VideoEncoder>();
     const bool useFoveatedEncoding =
         pendingLayout.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
     VideoEncoder::FoveationSettings foveationSettings =
@@ -4239,7 +4242,7 @@ void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
 
     // The same session as the current one: its size, foveation, codec, 10-bit, packed alpha, current bitrate and
     // the config it was made with, not a config reloaded since.
-    auto renewed = std::make_shared<VideoEncoder>();
+    auto renewed = oxrsys::encoder_hang::MakeDroppable<VideoEncoder>();
     const auto started = Clock::now();
     if (!renewed->InitializeFrom(current->GetSessionSettings(), graphicsContext_))
     {

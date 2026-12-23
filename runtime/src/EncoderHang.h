@@ -183,6 +183,8 @@ void RemoveMarker(const std::string& directory);
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
 // False when a session must not be opened now: hung, a picture is late, or the marker counts.
 bool MayOpenSession(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
+// Keeps this library in memory: a session that was left behind calls back into it.
+void KeepLibraryLoaded();
 // For the end of the process: returns when no picture is in the encoder any more or the time to hold is over.
 void HoldBeforeEnd(Watch& watch);
 
@@ -234,4 +236,34 @@ bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeo
 {
     return DrainOrLeave(slot, timeout, ProcessWatch(), MarkerDirectory());
 }
+
+// A new encoder that may be dropped unused, because the old one did not drain. Closing an idle session can block as well while
+// the hardware hangs, and the plain destructor would then end the application. This one is left behind instead.
+template <class Encoder>
+std::shared_ptr<Encoder> MakeDroppable()
+{
+    return std::shared_ptr<Encoder>(new Encoder(), [](Encoder* encoder) {
+        if (encoder->Shutdown(std::chrono::milliseconds(500)))
+        {
+            delete encoder;
+            return;
+        }
+        KeepLibraryLoaded();
+        encoder->ReleaseFrameSources();
+    });
+}
+
+// For a caller that would try to open a session with every picture. After a refusal or a failure it asks again only a second
+// later, and it says so once.
+class Retry
+{
+public:
+    bool May(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
+    bool May() { return May(ProcessWatch(), MarkerDirectory(), BootId(), NowNs()); }
+    void Failed(int64_t nowNs = NowNs()) { notBeforeNs_ = nowNs + 1'000'000'000; }
+
+private:
+    int64_t notBeforeNs_ = 0;
+    bool told_ = false;
+};
 } // namespace oxrsys::encoder_hang
