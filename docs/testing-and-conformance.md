@@ -17,8 +17,10 @@ release, codec selection, Vulkan dispatch, and loader-backed OpenXR behavior.
 The VideoToolbox encoder tests also cover the encode-path policy, the encoder helper's IPC framing,
 host and helper survival when either side dies, the in-process fallback after the helper is killed
 mid-stream, and the BT.709 limited-range color description on every path: in-process hardware, the
-helper, and a pinned software session for H.264, HEVC Main, and HEVC Main10. ctest points them at
-the build's own helper. Helper cases skip on an Intel Mac, which cannot run the `arm64` helper, and
+helper, and a pinned software session for H.264, HEVC Main, and HEVC Main10. ctest does not
+start this program unless CMake was given `-DOXRSYS_CTEST_ENCODER_PROGRAM=ON`, and each test that uses the
+hardware encoder refuses to run unless `OXRSYS_CHIP_TEST` holds its exact name (`tests/ChipTestGate.h`): on
+23 December 2026 one of them hung the encoder, and the Mac crashed. Helper cases skip on an Intel Mac, which cannot run the `arm64` helper, and
 the mid-stream death case skips where the policy keeps the encode in-process.
 
 Graphics-extension tests must verify that Metal and Vulkan are exposed and that unsupported host

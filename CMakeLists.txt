@@ -220,6 +220,7 @@ set(OXRSYS_LOGCAT_TEST_ENV
 
 add_executable(oxrsys_runtime_tests
     tests/TestBoundedDrain.cpp
+    tests/TestChipTestGate.cpp
     tests/TestClientAdmission.cpp
     tests/TestClientLiveness.cpp
     tests/TestConfig.cpp
@@ -490,6 +491,7 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     tests/TestLinkServer.mm
     ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestVideoToolboxEncoder.mm
+    tests/ChipTestListener.cpp
     tests/TestSharpeningWithSound.mm
     tests/TestEncoderHelperClient.mm
     tests/TestOverlayCompositor.mm
@@ -504,17 +506,22 @@ target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_medi
 target_compile_definitions(oxrsys_videotoolbox_encoder_tests PRIVATE
     OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
 )
-add_test(NAME oxrsys_videotoolbox_encoder_tests
-    COMMAND oxrsys_videotoolbox_encoder_tests
-)
+# Not a part of ctest unless asked for: the program can reach the Mac's hardware encoder, and ctest ends a test that takes too
+# long, which must not happen to one that hangs with a picture in the encoder.
+option(OXRSYS_CTEST_ENCODER_PROGRAM "Let ctest start oxrsys_videotoolbox_encoder_tests" OFF)
 # The encoder tests drive the build's own native-arm64 helper, wherever the
 # runtime dylib that would normally sit beside it is.
 add_dependencies(oxrsys_videotoolbox_encoder_tests oxrsys-encoder-helper)
-set_tests_properties(oxrsys_videotoolbox_encoder_tests PROPERTIES
-    ENVIRONMENT
-        "${OXRSYS_ISOLATED_TEST_ENV};OXRSYS_ENCODER_HELPER_PATH=$<TARGET_FILE:oxrsys-encoder-helper>"
-    TIMEOUT 60
-)
+if(OXRSYS_CTEST_ENCODER_PROGRAM)
+    add_test(NAME oxrsys_videotoolbox_encoder_tests
+        COMMAND oxrsys_videotoolbox_encoder_tests
+    )
+    set_tests_properties(oxrsys_videotoolbox_encoder_tests PROPERTIES
+        ENVIRONMENT
+            "${OXRSYS_ISOLATED_TEST_ENV};OXRSYS_ENCODER_HELPER_PATH=$<TARGET_FILE:oxrsys-encoder-helper>"
+        TIMEOUT 60
+    )
+endif()
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_videotoolbox_encoder_tests)
 
 # The runtime's VideoEncoder against a stand-in for VideoToolbox's encoder that keeps pictures or never comes back. The test
