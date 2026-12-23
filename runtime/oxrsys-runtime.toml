@@ -138,9 +138,9 @@ keep_cpu_warm_pct = 0
 # 12, measured on an M3 Pro only) while the headset shows pictures, gets warmer, and its fan may be heard. It needs its
 # own charger. It has not been tried for hours yet.
 # It stops by itself on battery, in Low Power Mode, when macOS reports serious heat, when the headset sleeps, and when
-# fewer than 90 % of the refreshes are sent (the third time for the rest of the session); also when the battery loses
-# charge although a charger is connected. The log says "GpuSteady: ..." at every start and stop and every 10 s with its
-# share. Not with Quest Link.
+# fewer than 90 % of the refreshes are sent. The second serious heat, the first critical one and the third full chip end
+# it for the rest of the session; so does a battery that loses charge although a charger is connected. The log says
+# "GpuSteady: ..." at every start and stop and every 10 s with its share. Not with Quest Link.
 # Applies when the application starts its session. While it runs, false stops it within about 0.3 s, and true lets it go
 # on.
 keep_gpu_steady = false

@@ -29,8 +29,9 @@
 // not while the application misses its rate: a full chip needs no filler, and the application needs all of it. It
 // does not get smaller instead: one thread group is the least there is, and shorter commands or gaps between them
 // would only let the clock fall again. For the rest of the session (until the next StreamingServer::Start) it stays
-// off after the third full chip, after keep_gpu_steady_minutes of running, when the battery loses charge although a
-// charger is connected, and after a failed command.
+// off after the second serious heat that began while it ran and after the first critical one, after the third full
+// chip, after keep_gpu_steady_minutes of running, when the battery loses charge although a charger is connected, and
+// after a failed command.
 //
 // What the rule about the rate does NOT see: pictures that are sent but come too late for their refresh. The
 // application can deliver 90 pictures a second while the headset repeats one in ten. The rule is a brake for a full
@@ -65,6 +66,7 @@ struct Limits
 {
     std::chrono::milliseconds silence{500};           // no picture for so long: the stream rests
     std::chrono::milliseconds conditionsEvery{1'000}; // heat and power are read this often
+    int heatAtMost = 2;                               // the second serious heat while it ran: off for the session
     std::chrono::milliseconds coolFor{60'000};        // after serious heat: only when it has been cooler for so long
     std::chrono::milliseconds grace{3'000};           // the first pictures of a stream may come slowly
     std::chrono::milliseconds rateWindow{1'000};
@@ -126,6 +128,7 @@ enum class Rest
     LowPowerMode,
     ChipFull,
     // For the rest of the session:
+    HeatAgain,
     ChipFullAgain,
     TimeOver,
     WeakCharger,
@@ -166,6 +169,7 @@ private:
     Clock::time_point streamStart_{};
 
     bool hot_ = false;
+    int heats_ = 0; // that began while it ran, in this session
     std::optional<Clock::time_point> coolerSince_;
 
     Clock::time_point windowStart_{};

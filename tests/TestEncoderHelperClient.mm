@@ -484,7 +484,7 @@ TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrat
     }
     const Halves low = bytesWith(40);
     REQUIRE(low.started);
-    INFO("bytes before and after the new bitrate: without the setting " << off.before << " and " << off.after
+    WARN("figures: helper, bytes before and after the new bitrate: without the setting " << off.before << " and " << off.after
                                                                         << ", with 40 " << low.before << " and "
                                                                         << low.after);
     CHECK(low.before > 0);

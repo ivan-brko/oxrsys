@@ -1397,11 +1397,10 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
     }
     for (size_t i = 0; i < floors.size(); ++i)
     {
-        INFO("floor " << floors[i] << ": " << bytes[i][0] << " bytes, after a new bitrate " << bytes[i][1]);
+        WARN("figures: floor " << floors[i] << ": " << bytes[i][0] << " bytes, after a new bitrate " << bytes[i][1]);
         CHECK(bytes[i][0] > 0);
         if (i > 1) // the number itself counts, not only that there is one, and a new bitrate does not end it
         {
-            INFO("floor " << floors[i - 1] << ": " << bytes[i - 1][0] << ", after a new bitrate " << bytes[i - 1][1]);
             CHECK(bytes[i][0] < bytes[i - 1][0] / 10 * 9);
             CHECK(bytes[i][1] < bytes[i - 1][1] / 10 * 9);
         }

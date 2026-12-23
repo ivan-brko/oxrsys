@@ -32,6 +32,8 @@ const char* Describe(Rest rest)
             return "Low Power Mode is on";
         case Rest::ChipFull:
             return "fewer than 90 % of the refreshes were sent, or a command waited too long: the chip may be full";
+        case Rest::HeatAgain:
+            return "macOS reports serious heat for the second time, or critical heat; off for the rest of this session";
         case Rest::ChipFullAgain:
             return "the chip seemed full once too often; off for the rest of this session";
         case Rest::TimeOver:
@@ -135,6 +137,12 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
 
     if (conditions.heat >= Conditions::Heat::Serious)
     {
+        // Heat that begins while the filler rests is not its doing.
+        heats_ += running_ ? 1 : 0;
+        if (heats_ >= limits_.heatAtMost || conditions.heat == Conditions::Heat::Critical)
+        {
+            End(Rest::HeatAgain);
+        }
         hot_ = true;
         coolerSince_.reset();
     }

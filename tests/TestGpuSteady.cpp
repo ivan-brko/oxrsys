@@ -189,22 +189,64 @@ TEST_CASE("GpuSteady: runs from the first picture until none came for half a sec
 
 TEST_CASE("GpuSteady: serious heat stops it, and only a minute of cooler air brings it back", "[gpusteady]")
 {
-    for (const auto heat : {gs::Conditions::Heat::Serious, gs::Conditions::Heat::Critical})
+    Simulation s;
+    CHECK(s.Run(5s, 90) == gs::Rest::None);
+    s.conditions.heat = gs::Conditions::Heat::Fair; // warm is normal
+    CHECK(s.Run(5s, 90) == gs::Rest::None);
+    s.conditions.heat = gs::Conditions::Heat::Serious;
+    CHECK(s.Run(10ms, 90) == gs::Rest::Heat); // at once
+    CHECK(s.Run(300s, 90) == gs::Rest::Heat);
+    s.conditions.heat = gs::Conditions::Heat::Fair;
+    CHECK(s.Run(50s, 90) == gs::Rest::Heat);
+    s.conditions.heat = gs::Conditions::Heat::Serious;
+    CHECK(s.Run(10ms, 90) == gs::Rest::Heat); // the minute starts again
+    s.conditions.heat = gs::Conditions::Heat::Nominal;
+    CHECK(s.Run(59s, 90) == gs::Rest::Heat);
+    CHECK(s.Run(2s, 90) == gs::Rest::None);
+}
+
+TEST_CASE("GpuSteady: heat that comes back ends it for the session, critical heat at once", "[gpusteady]")
+{
+    using Heat = gs::Conditions::Heat;
+    Simulation s;
+    CHECK(s.Run(10s, 90) == gs::Rest::None);
+    SECTION("the second serious heat while it ran")
     {
-        Simulation s;
-        CHECK(s.Run(5s, 90) == gs::Rest::None);
-        s.conditions.heat = gs::Conditions::Heat::Fair; // warm is normal
-        CHECK(s.Run(5s, 90) == gs::Rest::None);
-        s.conditions.heat = heat;
-        CHECK(s.Run(10ms, 90) == gs::Rest::Heat); // at once
-        CHECK(s.Run(300s, 90) == gs::Rest::Heat);
-        s.conditions.heat = gs::Conditions::Heat::Fair;
-        CHECK(s.Run(50s, 90) == gs::Rest::Heat);
-        s.conditions.heat = heat;
-        CHECK(s.Run(10ms, 90) == gs::Rest::Heat); // the minute starts again
-        s.conditions.heat = gs::Conditions::Heat::Nominal;
-        CHECK(s.Run(59s, 90) == gs::Rest::Heat);
-        CHECK(s.Run(2s, 90) == gs::Rest::None);
+        s.conditions.heat = Heat::Serious;
+        CHECK(s.Run(60s, 90) == gs::Rest::Heat);
+        s.conditions.heat = Heat::Nominal;
+        CHECK(s.Run(61s, 90) == gs::Rest::None);
+        s.conditions.heat = Heat::Serious;
+        CHECK(s.Run(10ms, 90) == gs::Rest::HeatAgain);
+        s.conditions.heat = Heat::Nominal;
+        CHECK(s.Run(3600s, 90) == gs::Rest::HeatAgain);
+        CHECK(s.Run(10s, 0) == gs::Rest::HeatAgain);
+        CHECK(s.Run(10s, 90) == gs::Rest::HeatAgain); // the headset was away: still the same session
+    }
+    SECTION("heat while it rests is not its doing")
+    {
+        s.conditions.onBattery = true;
+        CHECK(s.Run(1s, 90) == gs::Rest::Battery);
+        for (int i = 0; i < 3; ++i)
+        {
+            s.conditions.heat = Heat::Serious;
+            CHECK(s.Run(10s, 90) == gs::Rest::Heat);
+            s.conditions.heat = Heat::Nominal;
+            CHECK(s.Run(61s, 90) == gs::Rest::Battery);
+        }
+        s.conditions.onBattery = false;
+        CHECK(s.Run(10ms, 90) == gs::Rest::None);
+        s.conditions.heat = Heat::Serious;
+        CHECK(s.Run(10ms, 90) == gs::Rest::Heat); // the first that counts
+        s.conditions.heat = Heat::Nominal;
+        CHECK(s.Run(61s, 90) == gs::Rest::None);
+    }
+    SECTION("critical once")
+    {
+        s.conditions.heat = Heat::Critical;
+        CHECK(s.Run(10ms, 90) == gs::Rest::HeatAgain);
+        s.conditions.heat = Heat::Nominal;
+        CHECK(s.Run(3600s, 90) == gs::Rest::HeatAgain);
     }
 }
 
@@ -245,6 +287,28 @@ TEST_CASE("GpuSteady: leaves the chip to an application that misses its rate", "
     CHECK(s.Run(3600s, 90) == gs::Rest::ChipFullAgain);
     CHECK(s.Run(10s, 0) == gs::Rest::ChipFullAgain);
     CHECK(s.Run(10s, 90) == gs::Rest::ChipFullAgain); // the headset was away: still the same session
+}
+
+TEST_CASE("GpuSteady: a full chip is not forgotten when the headset was away", "[gpusteady]")
+{
+    Simulation s;
+    CHECK(s.Run(10s, 90) == gs::Rest::None);
+    CHECK(s.Run(3s, 70) == gs::Rest::ChipFull);
+    CHECK(s.Run(30s, 90) == gs::Rest::None);
+    CHECK(s.Run(3s, 70) == gs::Rest::ChipFull);
+    CHECK(s.Run(30s, 90) == gs::Rest::None);
+    CHECK(s.Run(10s, 0) == gs::Rest::NoPictures);
+    CHECK(s.Run(20s, 90) == gs::Rest::None);
+    CHECK(s.Run(3s, 70) == gs::Rest::ChipFullAgain);
+}
+
+TEST_CASE("GpuSteady: 78 pictures of 90 mean a full chip, 84 do not", "[gpusteady]")
+{
+    Simulation s;
+    CHECK(s.Run(10s, 90) == gs::Rest::None);
+    CHECK(s.Run(10s, 84) == gs::Rest::None);
+    CHECK_FALSE(s.rested);
+    CHECK(s.Run(4s, 78) == gs::Rest::ChipFull);
 }
 
 TEST_CASE("GpuSteady: has a limit of running time", "[gpusteady]")
@@ -563,6 +627,7 @@ TEST_CASE("GpuSteady: the worker judges the rate against the refreshes that it w
     gs::Worker worker;
     gs::Limits limits = QuickLimits();
     limits.grace = 50ms;
+    limits.silence = 2s; // a busy Mac may hold the pictures up for more than 300 ms, and silence is not the subject
     REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, limits));
     Pictures pictures(worker, 1000);
     REQUIRE(Within(2s, [&] { return worker.Starts() > 0; }));
