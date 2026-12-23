@@ -37,8 +37,8 @@
 // that was locked (no_lock: a ramp is followed locked, a stamp far from the target never locks). The reports' phase
 // itself may move by at most holdAllowance in the hold (no_lock): acquiring moves the grid, not that phase, so only a
 // ramp moves it, or reports that move with the grid (a stuck stamp near the target, which looks locked). Once the wake
-// leads (see below) explain more than half a period, one whole period of it is no move: the phase is followed the short
-// way round, and the leads count the long way. The budget's
+// leads (see below) explain more than a quarter of a period, one whole period against their direction is no move: the
+// phase was followed the short way round, and the leads count the long way. The budget's
 // anchor and the no_lock reference are taken where the hold ends, so after it everything is as before. The bound over a
 // grid: the hold's moves (at most half a period + holdAllowance, once per seeded grid) plus the budget from the end of
 // the hold. The hold begins at the first report used on a seeded grid: a retry or a new connection on the same grid has

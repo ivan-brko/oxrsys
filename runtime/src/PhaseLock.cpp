@@ -279,18 +279,20 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
         // The headset's wake moved further than any start-up ramp: or the reports move with the grid (a stamp near the
         // target that looks locked while it slides). Reaching the target needs no move of this phase at all. What the
         // wake lead explains does not count.
-        int64_t movedNs = holdPhaseNs_ - holdFirstPhaseNs_ - (explainedNs_ - holdFirstExplainedNs_);
-        if (holdKind_ == HoldKind::Lead || std::llabs(explainedNs_ - holdFirstExplainedNs_) > periodNs / 2)
+        const int64_t leadsNs = explainedNs_ - holdFirstExplainedNs_;
+        int64_t movedNs = holdPhaseNs_ - holdFirstPhaseNs_ - leadsNs;
+        // v3f: in a hold for a lead change, one whole period of it is no move (see the end of the hold below). In the
+        // start-up hold only a period that points against what the leads explain, once that is more than a quarter of one:
+        // the phase was followed the short way round (a wake that comes most of a period later at once is seen as one that
+        // comes the rest of it earlier), while the leads count the long way. (Measured on 23 December: the lead fell from
+        // 36.4 to 27.8 ms within a second, and no_lock gave up 3 s after the scene's start.) What the grid itself may move
+        // in the hold is bounded in Guard as before.
+        const int64_t periods = std::clamp<int64_t>(
+            std::llround(static_cast<double>(movedNs) / static_cast<double>(periodNs)), -1, 1);
+        const bool shortWay = std::llabs(leadsNs) > periodNs / 4 && (periods < 0) == (leadsNs > 0);
+        if (holdKind_ == HoldKind::Lead || shortWay)
         {
-            // v3f: in a hold for a lead change, one whole period of it is no move (see the end of the hold below). In the
-            // start-up hold the same, once the leads explain more than half a period: the phase is followed the short way,
-            // so a wake that comes that much later at once is seen as one that comes the rest of a period earlier, while
-            // the leads count the long way. (Measured on 23 December: the lead fell from 36.4 to 27.8 ms within a second,
-            // and no_lock gave up 3 s after the scene's start.) What the grid itself may move in the hold is bounded in
-            // Guard as before.
-            movedNs -= std::clamp<int64_t>(std::llround(static_cast<double>(movedNs) / static_cast<double>(periodNs)),
-                                           -1, 1) *
-                       periodNs;
+            movedNs -= periods * periodNs;
         }
         if (std::llabs(movedNs) > settings_.holdAllowanceNs)
         {
