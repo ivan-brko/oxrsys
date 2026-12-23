@@ -141,7 +141,7 @@ struct Stand
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     std::shared_ptr<std::atomic<int>> answers = std::make_shared<std::atomic<int>>(0);
-    std::weak_ptr<void> image;
+    std::weak_ptr<void> image; // of the last picture that was taken
 
     GraphicsContext Graphics() const { return GraphicsContext::Metal((void*)device, (void*)queue); }
 
@@ -167,9 +167,15 @@ struct Stand
         FrameSource frame = {};
         frame.left = Eye();
         frame.right = Eye();
-        image = frame.left.image;
-        return encoder.EncodeStereo(std::move(frame), 1'000'000, [](const uint8_t*, size_t, bool, int64_t) {},
-                                    [answers = answers](const VideoEncoder::FrameMetrics&) { ++*answers; });
+        const std::weak_ptr<void> sent = frame.left.image;
+        const bool submitted =
+            encoder.EncodeStereo(std::move(frame), 1'000'000, [](const uint8_t*, size_t, bool, int64_t) {},
+                                 [answers = answers](const VideoEncoder::FrameMetrics&) { ++*answers; });
+        if (submitted)
+        {
+            image = sent; // not that of a picture the encoder refused
+        }
+        return submitted;
     }
 };
 
