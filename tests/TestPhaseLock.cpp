@@ -2064,22 +2064,23 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
 }
 
 // The worn run of 23 December: at the scene's start the headset's wake lead fell from 36.4 to 27.8 ms within a second and
-// to 22.9 ms in the next four, and the pictures came 2.6 ms later as the scene loaded. The phase went the short way round
-// (8.6 ms later is 2.5 ms earlier at 90 Hz), the leads explained the long way, and the start-up hold took the period
-// between them for a move the headset had made: no_lock after 3 s, the grid held for 30 s, and the retry moved it by 3 ms
-// in the middle of the scene. The step is given in periods, so that it is more than half a one at 120 Hz too.
+// to 22.9 ms in the next four, and the pictures came later as the scene loaded. The phase went the short way round (8.6 ms
+// later is 2.5 ms earlier at 90 Hz) and 1.1 ms more, 5.7 -> 2.1 ms in the log, while the leads explained 8.6 ms the long
+// way: 12.2 ms between them, more than the start-up hold allows, so no_lock 3 s after the start, the grid held for 30 s,
+// and a retry in the middle of the scene. The course here is in periods. At 120 Hz the same shares stay under the hold's
+// 12 ms, so only 90 Hz tells the rules apart.
 TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most of a period at once", "[phase-lock]")
 {
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
         const double p = static_cast<double>(periodNs);
+        const auto ramp = [](double s, double from, double length) { return std::clamp((s - from) / length, 0.0, 1.0); };
         const auto later = [=](double s) { // the headset wakes this much later
-            return 0.77 * p * (s >= 0.6 ? 1.0 : 0.0) + 0.44 * p * std::clamp((s - 1.0) / 4.0, 0.0, 1.0);
+            return p * (0.77 * (s >= 0.4 ? 1.0 : 0.0) + 0.13 * ramp(s, 0.4, 1.0) + 0.31 * ramp(s, 1.4, 3.6));
         };
         const auto lead = [=](double s) { return 36'400'000 - static_cast<int64_t>(later(s)); };
         const auto phase = [=](double s) {
-            const double slower = 0.23 * p * std::clamp((s - 0.6) / 2.0, 0.0, 1.0); // the scene loads
-            return 5'700'000 + static_cast<int64_t>(later(s) - slower);
+            return 5'700'000 + static_cast<int64_t>(later(s) - 0.23 * p * ramp(s, 0.4, 1.0)); // the scene loads
         };
         Controller controller;
         const StreamOutcome o = RunStream(controller, periodNs, 40.0, phase, lead);
@@ -2090,21 +2091,21 @@ TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most o
     }
 }
 
-// The other side of it: leads that explain less than half a period take no period off the phase's move, so reports that
-// slide by more than the hold allows still end the hold as before, with and without such leads. (With leads that say more
-// than half a period a peer may gain one period of phase in the hold; the grid's own moves in it stay bounded.)
+// The other side of it. Reports that slide by more than the hold allows still end it (no_lock) while the leads explain
+// less than half a period: nothing is taken off then. Leads that say more may win a peer one period of phase in the hold,
+// but the grid's own moves in it stay bounded as before (budget). 2.5 ms a second: the lock follows that locked, so that
+// no other rule is there first, and the phase is never flat.
 TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", "[phase-lock]")
 {
     for (int64_t periodNs : {kPeriod, kPeriod120})
     {
         const double p = static_cast<double>(periodNs);
-        for (const double explained : {0.0, 0.4, 0.9})
+        for (const double explained : {0.0, 0.3, 0.9})
         {
             const auto lead = [=](double s) {
                 return 36'400'000 - static_cast<int64_t>(explained * p * std::clamp((s - 0.5) / 0.5, 0.0, 1.0));
             };
-            // 6 ms a second, never flat: more than the hold's 12 ms in it, whatever the leads say.
-            const auto phase = [](double s) { return 5'000'000 + static_cast<int64_t>(s * 6.0e6); };
+            const auto phase = [](double s) { return 5'000'000 + static_cast<int64_t>(s * 2.5e6); };
             Controller controller;
             int64_t farthestNs = 0;
             const StreamOutcome o =
@@ -2116,9 +2117,11 @@ TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", 
                            << farthestNs / 1e6 << " ms");
             CHECK(o.giveUps == 1);
             CHECK(farthestNs <= periodNs / 2 + 12'000'000);
+            CHECK(o.lastGiveUp == (explained < 0.5 ? GiveUpReason::NoLock : GiveUpReason::Budget));
             if (explained < 0.5)
             {
-                CHECK(o.firstGiveUpSeconds < 3.0); // without a period taken off
+                const double expected = (12.0 + explained * p / 1e6) / 2.5; // the hold's 12 ms beyond what the leads explain
+                CHECK(std::fabs(o.firstGiveUpSeconds - expected) < 0.5);
             }
         }
     }
