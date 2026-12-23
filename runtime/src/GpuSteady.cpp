@@ -143,7 +143,10 @@ std::optional<SwitchOnReport::Report> SwitchOnReport::Take(Clock::time_point now
         const double gapMs =
             i == 0 ? 0.0 : std::chrono::duration<double, std::milli>(picture.at - pictures_[i - 1].at).count();
         Side& side = picture.at < *switch_ ? report.before : report.after;
-        side.longestGapMs = std::max(side.longestGapMs, gapMs);
+        if (picture.at > *switch_ - kAround) // a gap that ended before does not count
+        {
+            side.longestGapMs = std::max(side.longestGapMs, gapMs);
+        }
         if (picture.at >= *switch_ - kAround)
         {
             ++side.pictures;
