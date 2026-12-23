@@ -1440,9 +1440,17 @@ TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at it
                                               bytesPerRow:kEye * sizeof(uint32_t)];
         return image;
     };
-    const auto keyPictures = [&](VideoEncoder& encoder, int pictures, int asked) {
+    struct Seen
+    {
         std::mutex mutex;
+        std::condition_variable changed;
         std::set<int> keys;
+        int done = 0;
+    };
+    // Waits for each picture as the stream gets it, by its callback. Not with FlushPendingFrames: that asks VideoToolbox
+    // to complete all frames, a call that can block for good inside macOS (see VideoEncoder::Shutdown).
+    const auto keyPictures = [&](VideoEncoder& encoder, int pictures, int asked) {
+        const auto seen = std::make_shared<Seen>();
         for (int i = 0; i < pictures; ++i)
         {
             if (i == asked)
@@ -1454,18 +1462,24 @@ TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at it
             frame.right = source((i / 50) % 2);
             REQUIRE(encoder.EncodeStereo(
                 std::move(frame), static_cast<int64_t>(i + 1) * 33'333'333, // 13 s of time in all
-                [&, i](const uint8_t*, size_t, bool keyframe, int64_t) {
-                    std::lock_guard<std::mutex> lock(mutex);
+                [seen, i](const uint8_t*, size_t, bool keyframe, int64_t) {
+                    std::lock_guard<std::mutex> lock(seen->mutex);
                     if (keyframe)
                     {
-                        keys.insert(i);
+                        seen->keys.insert(i);
                     }
                 },
-                [](const VideoEncoder::FrameMetrics&) {}));
-            encoder.FlushPendingFrames();
+                [seen](const VideoEncoder::FrameMetrics& metrics) {
+                    std::lock_guard<std::mutex> lock(seen->mutex);
+                    seen->done += metrics.frameDropped ? 0 : 1;
+                    seen->changed.notify_all();
+                }));
+            INFO("picture " << i);
+            std::unique_lock<std::mutex> lock(seen->mutex);
+            REQUIRE(seen->changed.wait_for(lock, std::chrono::seconds(5), [&] { return seen->done > i; }));
         }
-        std::lock_guard<std::mutex> lock(mutex);
-        return keys;
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        return seen->keys;
     };
     const auto start = [&](VideoEncoder& encoder, uint32_t intervalSec) {
         VideoEncoder::SessionSettings settings;
@@ -1484,19 +1498,21 @@ TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at it
     start(onRequest, 0);
     CHECK(keyPictures(onRequest, kPictures, kAsked) == std::set<int>{0, kAsked});
 
+    const VideoEncoder::SessionSettings same = onRequest.GetSessionSettings();
+    REQUIRE(onRequest.Shutdown(std::chrono::seconds(5)));
+
     // The encoder that takes its place after a slow phase: the same setting, and a key picture first.
     VideoEncoder renewed;
-    REQUIRE(renewed.InitializeFrom(onRequest.GetSessionSettings(), graphics));
+    REQUIRE(renewed.InitializeFrom(same, graphics));
     CHECK(renewed.GetSessionSettings().config.keyframeIntervalSec == 0);
     CHECK(keyPictures(renewed, 100, -1) == std::set<int>{0});
+    REQUIRE(renewed.Shutdown(std::chrono::seconds(5)));
 
     // With an interval the encoder does make some by itself: the test can see them.
     VideoEncoder clock;
     start(clock, 1);
     CHECK(keyPictures(clock, 200, -1).size() >= 4); // 6.7 s of time
 
-    REQUIRE(onRequest.Shutdown(std::chrono::seconds(5)));
-    REQUIRE(renewed.Shutdown(std::chrono::seconds(5)));
     REQUIRE(clock.Shutdown(std::chrono::seconds(5)));
     [queue release];
     [device release];
