@@ -818,6 +818,18 @@ TEST_CASE("Config parser reads keep_gpu_steady, off by default, and it changes n
     expected.keepGpuSteady = true;
     CHECK((parsed("keep_gpu_steady = true") == expected));
 
+    // "auto", as TOML writes a word or bare. Nothing else turns it on, and the default stays false.
+    CHECK_FALSE(ConfigValues{}.keepGpuSteadyAuto);
+    CHECK_FALSE(parsed("").keepGpuSteadyAuto);
+    CHECK_FALSE(parsed("keep_gpu_steady = false").keepGpuSteadyAuto);
+    CHECK_FALSE(parsed("keep_gpu_steady = automatic").keepGpuSteadyAuto);
+    CHECK_FALSE(parsed("keep_gpu_steady = automatic").keepGpuSteady);
+    CHECK_FALSE(parsed("keep_gpu_steady = auto\nkeep_gpu_steady = true").keepGpuSteadyAuto);
+    CHECK_FALSE(parsed("keep_gpu_steady = auto\nkeep_gpu_steady = false").keepGpuSteady);
+    expected.keepGpuSteadyAuto = true;
+    CHECK((parsed("keep_gpu_steady = auto") == expected));
+    CHECK((parsed("keep_gpu_steady = \"auto\"") == expected));
+
     // The limit of its running time.
     CHECK(ConfigValues{}.keepGpuSteadyMinutes == 120);
     CHECK(parsed("keep_gpu_steady = true").keepGpuSteadyMinutes == 120);

@@ -22,6 +22,8 @@ const char* Describe(Rest rest)
             return "running";
         case Rest::SwitchedOff:
             return "keep_gpu_steady is false in the settings file now";
+        case Rest::NotNeeded:
+            return "keep_gpu_steady is auto and the copies have not shown that the clock swings";
         case Rest::NoPictures:
             return "no pictures are being sent";
         case Rest::Heat:
@@ -64,6 +66,92 @@ void SetPower(Conditions& conditions, const PowerReading& reading)
     conditions.hasBattery = reading.battery && reading.max > 0;
     conditions.chargePercent = conditions.hasBattery ? std::clamp(100 * reading.current / reading.max, 0, 100) : 100;
     conditions.charging = conditions.hasBattery && reading.charging;
+}
+
+double SwingRule::Ratio(const CopySecond& second)
+{
+    return second.averageMs > 0.0 ? second.p95Ms / second.averageMs : 0.0;
+}
+
+bool SwingRule::Swings(const CopySecond& second)
+{
+    return second.pictures >= kFewest && Ratio(second) > kRatio;
+}
+
+bool SwingRule::Step(const CopySecond& second)
+{
+    if (fired_)
+    {
+        return false;
+    }
+    if (!started_ || second.length > kLongest)
+    {
+        started_ = true;
+        streamed_ = {};
+        last_.clear();
+        return false;
+    }
+    streamed_ += second.length;
+    if (streamed_ < kStart)
+    {
+        return false;
+    }
+    last_.push_back(second);
+    if (last_.size() > kOf)
+    {
+        last_.pop_front();
+    }
+    ++judged_;
+    swung_ += Swings(second) ? 1 : 0;
+    fired_ = std::count_if(last_.begin(), last_.end(), Swings) >= kNeeded;
+    return fired_;
+}
+
+void SwitchOnReport::OnPicture(Clock::time_point now, double tookMs)
+{
+    if (done_)
+    {
+        return;
+    }
+    pictures_.push_back({now, tookMs});
+    // One more than two seconds: the time from it to the next belongs to them.
+    while (!switch_ && pictures_.size() > 1 && now - pictures_[1].at > kAround)
+    {
+        pictures_.pop_front();
+    }
+}
+
+void SwitchOnReport::OnSwitch(Clock::time_point now)
+{
+    if (!switch_)
+    {
+        switch_ = now;
+    }
+}
+
+std::optional<SwitchOnReport::Report> SwitchOnReport::Take(Clock::time_point now, bool ends)
+{
+    if (done_ || !switch_ || (!ends && now - *switch_ < kAround))
+    {
+        return std::nullopt;
+    }
+    done_ = true;
+    Report report;
+    for (size_t i = 0; i < pictures_.size(); ++i)
+    {
+        const Picture& picture = pictures_[i];
+        const double gapMs =
+            i == 0 ? 0.0 : std::chrono::duration<double, std::milli>(picture.at - pictures_[i - 1].at).count();
+        Side& side = picture.at < *switch_ ? report.before : report.after;
+        side.longestGapMs = std::max(side.longestGapMs, gapMs);
+        if (picture.at >= *switch_ - kAround)
+        {
+            ++side.pictures;
+            side.longestMs = std::max(side.longestMs, picture.tookMs);
+        }
+    }
+    pictures_.clear();
+    return report;
 }
 
 void Policy::Pause(Clock::time_point now)
@@ -179,6 +267,7 @@ Rest Policy::Step(Clock::time_point now, uint64_t pictures, uint32_t refreshHz, 
 
     const Rest rest = ended_ != Rest::None       ? ended_
                       : conditions.switchedOff   ? Rest::SwitchedOff
+                      : conditions.notNeeded     ? Rest::NotNeeded
                       : !streaming_              ? Rest::NoPictures
                       : hot_                     ? Rest::Heat
                       : conditions.onBattery     ? Rest::Battery
@@ -208,7 +297,13 @@ bool Worker::Start(std::unique_ptr<Chip> chip, ReadConditions readConditions, co
     allBack_ = true;
     pictures_.store(0, std::memory_order_relaxed);
     starts_.store(0, std::memory_order_relaxed);
-    wanted_.store(true, std::memory_order_relaxed);
+    SetWanted(true, limits.automatic);
+    swung_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> automatic(autoMutex_);
+        rule_ = {};
+        switchOn_ = {};
+    }
     resting_.store(Rest::NoPictures, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     thread_ = std::thread(&Worker::Loop, this);
@@ -240,6 +335,51 @@ bool Worker::Stop()
     return true;
 }
 
+void Worker::OnSecond(const CopySecond& second)
+{
+    if (wanted_.load(std::memory_order_relaxed) != Wanted::Auto || Resting() == Rest::StreamEnded)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(autoMutex_);
+    if (!rule_.Step(second))
+    {
+        return;
+    }
+    std::string seconds;
+    for (const CopySecond& one : rule_.Last())
+    {
+        seconds += fmt::format("{}{:.2f} ({:.2f}/{:.2f} ms, {} pictures, {} repeated)", seconds.empty() ? "" : ", ",
+                               SwingRule::Ratio(one), one.p95Ms, one.averageMs, one.pictures, one.repeats);
+    }
+    spdlog::info("GpuSteady: auto: the clock swings, the filler is wanted until the session ends; p95/average of the "
+                 "copy in the last {} seconds: {}", rule_.Last().size(), seconds);
+    swung_.store(true, std::memory_order_release);
+}
+
+void Worker::OnEncoded(double tookMs)
+{
+    if (wanted_.load(std::memory_order_relaxed) != Wanted::Auto || Resting() == Rest::StreamEnded)
+    {
+        return;
+    }
+    const Clock::time_point now = Clock::now();
+    std::lock_guard<std::mutex> lock(autoMutex_);
+    switchOn_.OnPicture(now, tookMs);
+    LogSwitchOn(switchOn_.Take(now));
+}
+
+void Worker::LogSwitchOn(const std::optional<SwitchOnReport::Report>& report)
+{
+    if (report)
+    {
+        spdlog::info("GpuSteady: auto: switched on; longest picture {:.1f} ms, longest gap {:.1f} ms in the 2 s after "
+                     "({} pictures); {:.1f} ms, {:.1f} ms in the 2 s before ({} pictures)",
+                     report->after.longestMs, report->after.longestGapMs, report->after.pictures,
+                     report->before.longestMs, report->before.longestGapMs, report->before.pictures);
+    }
+}
+
 void Worker::LogShare(const char* what, std::chrono::duration<double> time)
 {
     const Chip::Totals totals = chip_->TakeTotals();
@@ -261,6 +401,7 @@ void Worker::Loop()
     Conditions conditions;
     Clock::time_point nextConditions{};
     Clock::time_point lineStart{};
+    Clock::time_point fillStart{};
     bool prepared = false;
     Rest rest = Rest::NoPictures;
 
@@ -280,10 +421,13 @@ void Worker::Loop()
             conditions = readConditions_();
             nextConditions = now + limits_.conditionsEvery;
         }
-        conditions.switchedOff = !wanted_.load(std::memory_order_relaxed);
+        const Wanted wanted = wanted_.load(std::memory_order_relaxed);
+        conditions.switchedOff = wanted == Wanted::No;
+        conditions.notNeeded = wanted == Wanted::Auto && !Swung();
         const Rest next = policy.Step(now, pictures, refreshHz_.load(std::memory_order_relaxed), conditions);
 
-        if (next == Rest::None && !prepared)
+        // With auto already at the start of the stream, so that nothing is compiled in the middle of it.
+        if ((next == Rest::None || (next == Rest::NotNeeded && pictures > 0)) && !prepared)
         {
             std::string error;
             if (!chip_->Prepare(error))
@@ -301,7 +445,12 @@ void Worker::Loop()
             {
                 spdlog::info("GpuSteady: start (keep_gpu_steady)");
                 chip_->TakeTotals();
-                lineStart = now;
+                lineStart = fillStart = now;
+                if (wanted == Wanted::Auto)
+                {
+                    std::lock_guard<std::mutex> lock(autoMutex_);
+                    switchOn_.OnSwitch(now);
+                }
                 filling_.store(true, std::memory_order_release);
                 starts_.fetch_add(1, std::memory_order_release); // after filling_: who sees it may wait for the rest
             }
@@ -339,9 +488,26 @@ void Worker::Loop()
                 policy.OnCommandFailed();
                 break;
         }
+        if (wanted == Wanted::Auto && now - fillStart < limits_.rampFor)
+        {
+            const std::chrono::duration<double, std::micro> pause =
+                limits_.rampPause * (1.0 - std::chrono::duration<double>(now - fillStart) / limits_.rampFor);
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait_for(lock, pause, [this] { return stopRequested_; });
+        }
     }
 
     resting_.store(Rest::StreamEnded, std::memory_order_release);
+    if (wanted_.load(std::memory_order_relaxed) == Wanted::Auto && prepared)
+    {
+        std::lock_guard<std::mutex> lock(autoMutex_);
+        LogSwitchOn(switchOn_.Take(Clock::now(), true));
+        if (!rule_.Fired())
+        {
+            spdlog::info("GpuSteady: auto: the filler was never wanted; {} seconds judged, {} of them above {:.2f}",
+                         rule_.Judged(), rule_.Swung(), SwingRule::kRatio);
+        }
+    }
     // Also when it rested last: a rest on a full chip may have left a command behind.
     allBack_ = !prepared || chip_->Drain(limits_.endTimeout);
     if (!allBack_)

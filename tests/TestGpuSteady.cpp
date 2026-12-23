@@ -5,6 +5,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include "GpuSteady.h"
 
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -14,10 +17,12 @@
 #include <memory>
 #include <poll.h>
 #include <spawn.h>
+#include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace std::chrono_literals;
 namespace gs = oxrsys::gpu_steady;
@@ -858,4 +863,442 @@ TEST_CASE("GpuSteady: nothing stays behind when the application is killed", "[gp
     CHECK(commands >= 100);
     CHECK(WIFSIGNALED(status));
     CHECK(ended);
+}
+
+// ---- keep_gpu_steady = auto ----
+
+namespace
+{
+
+struct RecordedRun
+{
+    const char* name;
+    int firesAt; // the second of the stream, -1 = never
+    const char* seconds;
+};
+
+const RecordedRun kRecorded[] = {
+#include "GpuSteadySeconds.inc"
+};
+
+std::vector<gs::CopySecond> SecondsOf(const RecordedRun& run)
+{
+    std::vector<gs::CopySecond> seconds;
+    std::istringstream input(run.seconds);
+    std::string word;
+    double length = 1.0;
+    while (input >> word)
+    {
+        if (word[0] == '+')
+        {
+            length = std::stod(word.substr(1));
+            continue;
+        }
+        std::istringstream entry(word);
+        double average = 0, p95 = 0;
+        size_t pictures = 0;
+        uint32_t repeats = 0;
+        char slash = 0;
+        entry >> average >> slash >> p95 >> slash >> pictures >> slash >> repeats;
+        REQUIRE(entry);
+        seconds.push_back({average / 100, p95 / 100, pictures, std::chrono::duration<double>(length), repeats});
+        length = 1.0;
+    }
+    return seconds;
+}
+
+gs::CopySecond Second(double ratio, size_t pictures = 90, double length = 1.0, uint32_t repeats = 0)
+{
+    return {1.0, ratio, pictures, std::chrono::duration<double>(length), repeats};
+}
+
+// Feeds the same second so many times. The number of the one with which it fired, 0 = none.
+int Feed(gs::SwingRule& rule, int times, const gs::CopySecond& second)
+{
+    for (int i = 1; i <= times; ++i)
+    {
+        if (rule.Step(second))
+        {
+            return i;
+        }
+    }
+    return 0;
+}
+
+// A rule behind the first seconds of its stream, with five even ones judged.
+gs::SwingRule Streaming()
+{
+    gs::SwingRule rule;
+    CHECK(Feed(rule, 1 + 2 + 5, Second(1.1)) == 0);
+    CHECK(rule.Judged() == 5);
+    return rule;
+}
+
+// What the runtime says while it lives.
+class Said
+{
+public:
+    Said() : before_(spdlog::default_logger())
+    {
+        auto logger = std::make_shared<spdlog::logger>("said", std::make_shared<spdlog::sinks::ostream_sink_mt>(text_));
+        logger->set_pattern("%v");
+        spdlog::set_default_logger(logger);
+    }
+    ~Said() { spdlog::set_default_logger(before_); }
+    // Only when no thread of the test logs any more.
+    int Count(const std::string& words) const
+    {
+        const std::string all = text_.str();
+        int count = 0;
+        for (size_t at = all.find(words); at != std::string::npos; at = all.find(words, at + 1))
+        {
+            ++count;
+        }
+        return count;
+    }
+
+private:
+    std::ostringstream text_;
+    std::shared_ptr<spdlog::logger> before_;
+};
+
+gs::Limits AutoLimits()
+{
+    gs::Limits limits = QuickLimits();
+    limits.automatic = true;
+    limits.rampFor = 0ms;
+    return limits;
+}
+
+// The start of a stream and then seconds that swing: the rule fires with the last one.
+void Swing(gs::Worker& worker)
+{
+    for (int i = 0; i < 1 + 2 + 4; ++i)
+    {
+        worker.OnSecond(Second(1.5));
+    }
+}
+
+} // namespace
+
+TEST_CASE("GpuSteady auto: the rule on the recorded runs", "[gpusteady][auto]")
+{
+    int cars = 0, settled = 0;
+    for (const RecordedRun& run : kRecorded)
+    {
+        INFO(run.name);
+        const std::string name = run.name;
+        gs::SwingRule rule;
+        double at = -1; // the stream begins with the first second's end
+        int fired = -1;
+        for (const gs::CopySecond& second : SecondsOf(run))
+        {
+            at += second.length.count();
+            if (rule.Step(second))
+            {
+                CHECK(fired == -1); // once
+                fired = static_cast<int>(at + 0.5);
+                CHECK(rule.Last().size() == gs::SwingRule::kOf - (fired == 6 ? 1 : 0));
+                CHECK(std::count_if(rule.Last().begin(), rule.Last().end(), gs::SwingRule::Swings) == 4);
+            }
+        }
+        CHECK(rule.Fired() == (fired != -1)); // also after a drop-out, and when the chip settles later
+        CHECK(fired == run.firesAt);
+        if (name.starts_with("car"))
+        {
+            ++cars;
+            CHECK(fired != -1);
+            CHECK(fired <= 16);
+        }
+        settled += fired == -1 ? 1 : 0;
+    }
+    CHECK(cars == 21);
+    // The terrace, the lab player and the corner on a quiet evening. One corner (corner 5) was counted as settled too
+    // when the limits were chosen; second by second it swings for a while after a minute, and it repeated 3.5 %.
+    CHECK(settled == 14);
+}
+
+TEST_CASE("GpuSteady auto: four of five seconds above 1.25, not fewer and not less", "[gpusteady][auto]")
+{
+    gs::SwingRule rule = Streaming();
+    SECTION("four in a row")
+    {
+        CHECK(Feed(rule, 10, Second(1.26)) == 4);
+        CHECK(rule.Fired());
+        CHECK(Feed(rule, 10, Second(1.26)) == 0); // says it once
+    }
+    SECTION("one even second between them")
+    {
+        CHECK(Feed(rule, 2, Second(1.4)) == 0);
+        CHECK(Feed(rule, 1, Second(1.0)) == 0);
+        CHECK(Feed(rule, 10, Second(1.4)) == 2);
+    }
+    SECTION("three of five, for ever")
+    {
+        for (int i = 0; i < 100; ++i)
+        {
+            CHECK(Feed(rule, 3, Second(3.0)) == 0);
+            CHECK(Feed(rule, 2, Second(1.0)) == 0);
+        }
+    }
+    SECTION("exactly 1.25")
+    {
+        CHECK(Feed(rule, 100, Second(1.25)) == 0);
+    }
+    SECTION("it stays")
+    {
+        CHECK(Feed(rule, 10, Second(1.4)) == 4);
+        CHECK(Feed(rule, 300, Second(1.0)) == 0); // the filler makes the copies even
+        CHECK(Feed(rule, 1, Second(1.0, 1, 60.0)) == 0);
+        CHECK(Feed(rule, 300, Second(1.0)) == 0);
+        CHECK(rule.Fired());
+    }
+}
+
+TEST_CASE("GpuSteady auto: the start of a stream and a gap are no swinging", "[gpusteady][auto]")
+{
+    gs::SwingRule rule;
+    SECTION("the first seconds")
+    {
+        CHECK(Feed(rule, 1, Second(9.0, 90, 40.0)) == 0); // since the application's start
+        CHECK(Feed(rule, 2, Second(9.0)) == 0);
+        CHECK(rule.Judged() == 0);
+        CHECK(Feed(rule, 3, Second(1.4)) == 0); // three that count, six that swing
+        CHECK(Feed(rule, 100, Second(1.1)) == 0);
+    }
+    SECTION("a drop-out or an application without pictures, again and again")
+    {
+        rule = Streaming();
+        for (int i = 0; i < 50; ++i)
+        {
+            CHECK(Feed(rule, 3, Second(1.4)) == 0);
+            CHECK(Feed(rule, 1, Second(9.0, 90, i % 2 == 0 ? 11.2 : 1.6)) == 0);
+            CHECK(Feed(rule, 2, Second(9.0)) == 0);
+            CHECK(rule.Last().empty());
+        }
+        CHECK(Feed(rule, 10, Second(1.4)) == 4); // and then it still works
+    }
+}
+
+TEST_CASE("GpuSteady auto: a second with too few pictures says nothing", "[gpusteady][auto]")
+{
+    gs::SwingRule rule = Streaming();
+    CHECK(Feed(rule, 100, Second(3.0, 44)) == 0);
+    CHECK(Feed(rule, 100, Second(3.0, 1)) == 0);
+    CHECK(Feed(rule, 100, gs::CopySecond{0.0, 0.0, 0, 1s, 0}) == 0);
+    CHECK(rule.Swung() == 0);
+    CHECK(Feed(rule, 10, Second(3.0, 45)) == 4);
+}
+
+TEST_CASE("GpuSteady auto: the headset's repeats decide nothing", "[gpusteady][auto]")
+{
+    // They have many causes, and the filler helps against one. In the recorded corners there were some without it.
+    gs::SwingRule rule = Streaming();
+    CHECK(Feed(rule, 300, Second(1.1, 90, 1.0, 20)) == 0);
+    CHECK(Feed(rule, 10, Second(1.4, 90, 1.0, 0)) == 4);
+}
+
+TEST_CASE("GpuSteady auto: the policy keeps every stop above it", "[gpusteady][auto]")
+{
+    Simulation s;
+    s.conditions.notNeeded = true;
+    CHECK(s.Run(60s, 90) == gs::Rest::NotNeeded);
+    s.conditions.notNeeded = false; // the rule has fired
+    CHECK(s.Run(5s, 90) == gs::Rest::None);
+    SECTION("heat, and off for good after the second time")
+    {
+        s.conditions.heat = gs::Conditions::Heat::Serious;
+        CHECK(s.Run(10ms, 90) == gs::Rest::Heat);
+        s.conditions.heat = gs::Conditions::Heat::Nominal;
+        CHECK(s.Run(61s, 90) == gs::Rest::None);
+        s.conditions.heat = gs::Conditions::Heat::Serious;
+        CHECK(s.Run(10ms, 90) == gs::Rest::HeatAgain);
+    }
+    SECTION("the battery")
+    {
+        s.conditions.onBattery = true;
+        CHECK(s.Run(10ms, 90) == gs::Rest::Battery);
+    }
+    SECTION("a full chip")
+    {
+        CHECK(s.Run(3s, 60) == gs::Rest::ChipFull);
+    }
+    SECTION("false in the settings file")
+    {
+        s.conditions.switchedOff = true;
+        CHECK(s.Run(10ms, 90) == gs::Rest::SwitchedOff);
+        s.conditions.notNeeded = true;
+        CHECK(s.Run(10ms, 90) == gs::Rest::SwitchedOff);
+    }
+}
+
+TEST_CASE("GpuSteady auto: the worker waits for the rule, then fills until the session ends", "[gpusteady][auto]")
+{
+    Said said;
+    Board board, next;
+    std::atomic<bool> hot{false};
+    gs::Worker worker;
+    const auto conditions = [&] {
+        gs::Conditions now;
+        now.heat = hot ? gs::Conditions::Heat::Serious : gs::Conditions::Heat::Nominal;
+        return now;
+    };
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), conditions, AutoLimits()));
+    {
+        Pictures pictures(worker);
+        REQUIRE(Within(2s, [&] { return board.prepared == 1; })); // compiled before it is needed
+        for (int i = 0; i < 20; ++i)
+        {
+            worker.OnSecond(Second(1.1));
+        }
+        std::this_thread::sleep_for(100ms);
+        CHECK(worker.Resting() == gs::Rest::NotNeeded);
+        CHECK(board.commands.load() == 0);
+        worker.OnEncoded(8.0);
+        Swing(worker);
+        CHECK(worker.Swung());
+        REQUIRE(Within(2s, [&] { return board.commands > 20; }));
+        worker.OnEncoded(9.0);
+
+        hot = true;
+        REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        CHECK(worker.Resting() == gs::Rest::Heat);
+        hot = false;
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+    }
+    REQUIRE(Within(2s, [&] { return !worker.Filling(); })); // a drop-out
+    CHECK(worker.Resting() == gs::Rest::NoPictures);
+    {
+        Pictures pictures(worker);
+        worker.OnSecond(Second(1.0, 1, 11.2));
+        REQUIRE(Within(2s, [&] { return worker.Filling(); })); // at once, the rule is not asked again
+
+        worker.SetWanted(false, false);
+        REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        CHECK(worker.Resting() == gs::Rest::SwitchedOff);
+        const uint64_t commands = board.commands;
+        std::this_thread::sleep_for(50ms);
+        CHECK(board.commands.load() == commands);
+        worker.SetWanted(true, true);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+    }
+    worker.Stop();
+    CHECK(board.prepared.load() == 1);
+
+    // The next session begins without it, and says at its end that it was never wanted.
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(next), conditions, AutoLimits()));
+    CHECK_FALSE(worker.Swung());
+    {
+        Pictures pictures(worker);
+        REQUIRE(Within(2s, [&] { return next.prepared == 1; }));
+        for (int i = 0; i < 1 + 2 + 11; ++i)
+        {
+            worker.OnSecond(Second(i == 7 ? 1.4 : 1.1));
+        }
+        std::this_thread::sleep_for(100ms);
+        worker.Stop();
+    }
+    CHECK(next.commands.load() == 0);
+    worker.OnSecond(Second(1.5)); // nobody listens any more
+    worker.OnEncoded(5.0);
+
+    CHECK(said.Count("GpuSteady: auto: the clock swings, the filler is wanted until the session ends; p95/average of the "
+                     "copy in the last 5 seconds: 1.10 (1.10/1.00 ms, 90 pictures, 0 repeated), 1.50 (1.50/1.00 ms, 90 "
+                     "pictures, 0 repeated), 1.50") == 1);
+    CHECK(said.Count("auto: the clock swings") == 1);
+    CHECK(said.Count("GpuSteady: auto: switched on; longest picture 9.0 ms, ") == 1);
+    CHECK(said.Count("GpuSteady: auto: the filler was never wanted; 11 seconds judged, 1 of them above 1.25") == 1);
+    CHECK(said.Count("never wanted") == 1);
+}
+
+TEST_CASE("GpuSteady auto: true fills at once and false never, whatever the copies do", "[gpusteady][auto]")
+{
+    Said said;
+    Board board;
+    gs::Worker worker;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, QuickLimits()));
+    {
+        Pictures pictures(worker);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+        Swing(worker);
+        CHECK_FALSE(worker.Swung());
+        worker.SetWanted(false);
+        REQUIRE(Within(2s, [&] { return !worker.Filling(); }));
+        Swing(worker);
+        std::this_thread::sleep_for(50ms);
+        CHECK_FALSE(worker.Filling());
+        worker.SetWanted(true, true); // now auto: nothing has swung yet
+        std::this_thread::sleep_for(50ms);
+        CHECK_FALSE(worker.Filling());
+        worker.SetWanted(true);
+        REQUIRE(Within(2s, [&] { return worker.Filling(); }));
+    }
+    worker.Stop();
+    CHECK(said.Count("auto: ") == 0);
+}
+
+TEST_CASE("GpuSteady auto: it begins with pauses that get shorter", "[gpusteady][auto]")
+{
+    Board board;
+    gs::Worker worker;
+    gs::Limits limits = AutoLimits();
+    limits.rampFor = 400ms;
+    limits.rampPause = 40ms;
+    REQUIRE(worker.Start(std::make_unique<StandInChip>(board), AllWell, limits));
+    Pictures pictures(worker);
+    REQUIRE(Within(2s, [&] { return board.prepared == 1; }));
+    Swing(worker);
+    REQUIRE(Within(2s, [&] { return board.commands > 0; }));
+    const auto begin = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(100ms);
+    const uint64_t early = board.commands;
+    if (std::chrono::steady_clock::now() - begin < 200ms) // else the Mac was too busy to say anything
+    {
+        CHECK(early < 15); // without the pauses about 300
+    }
+    CHECK(Within(5s, [&] { return board.commands > early + 500; }));
+    worker.Stop();
+}
+
+TEST_CASE("GpuSteady auto: the report on the switch looks two seconds back and forth", "[gpusteady][auto]")
+{
+    using ms = std::chrono::milliseconds;
+    const gs::Clock::time_point zero = gs::Clock::time_point{} + 1h;
+    gs::SwitchOnReport report;
+    const auto pictures = [&](int from, int to, double took) {
+        for (int at = from; at < to; at += 10)
+        {
+            report.OnPicture(zero + ms(at), took);
+        }
+    };
+    pictures(0, 1000, 50.0); // too long ago
+    pictures(3000, 4000, 7.0);
+    pictures(4030, 5000, 8.0);
+    CHECK_FALSE(report.Take(zero + 5000ms));
+    report.OnSwitch(zero + 5000ms);
+    SECTION("two seconds later")
+    {
+        pictures(5020, 6000, 9.0);
+        report.OnSwitch(zero + 5500ms); // a second start is not the one
+        pictures(6000, 6900, 21.0);
+        CHECK_FALSE(report.Take(zero + 6990ms));
+        const auto told = report.Take(zero + 7000ms);
+        REQUIRE(told);
+        CHECK(told->before.longestMs == 8.0);
+        CHECK(told->before.longestGapMs == 40.0);
+        CHECK(told->before.pictures == 197);
+        CHECK(told->after.longestMs == 21.0);
+        CHECK(told->after.longestGapMs == 30.0); // from the last one before the switch
+        CHECK(told->after.pictures == 188);
+        CHECK_FALSE(report.Take(zero + 7010ms));
+    }
+    SECTION("the stream ends before")
+    {
+        pictures(5000, 5100, 9.0);
+        const auto told = report.Take(zero + 5100ms, true);
+        REQUIRE(told);
+        CHECK(told->after.pictures == 10);
+        CHECK(told->after.longestGapMs == 10.0);
+        CHECK_FALSE(report.Take(zero + 9000ms, true));
+    }
 }

@@ -860,6 +860,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     {
         oxrsys::gpu_steady::Limits limits;
         limits.runAtMost = std::chrono::minutes(config.keepGpuSteadyMinutes);
+        limits.automatic = config.keepGpuSteadyAuto;
         gpuSteady_.Start(oxrsys::gpu_steady::MakeMetalChip(), oxrsys::gpu_steady::ReadMacConditions, limits);
     }
     return true;
@@ -1899,7 +1900,7 @@ void StreamingServer::EncodeThread()
                          frame.frameIndex);
         }
         encoder->SetSharpening(config.encodeSharpening); // re-read while streaming
-        gpuSteady_.SetWanted(config.keepGpuSteady);      // likewise
+        gpuSteady_.SetWanted(config.keepGpuSteady, config.keepGpuSteadyAuto); // likewise
 
         auto encodedFrame = std::make_shared<EncodedVideoFrame>();
         encodedFrame->frameIndex = frame.frameIndex;
@@ -1999,6 +2000,7 @@ void StreamingServer::EncodeThread()
 
                 if (!metrics.frameDropped)
                 {
+                    server->gpuSteady_.OnEncoded(queueWaitMs + metrics.totalLatencyMs);
                     float smoothed = static_cast<float>(queueWaitMs + metrics.totalLatencyMs);
                     float previous = server->serverPipelineLatencyMs_.load();
                     server->serverPipelineLatencyMs_.store(previous * 0.85f + smoothed * 0.15f);
@@ -2014,6 +2016,9 @@ void StreamingServer::EncodeThread()
                     MetricSummary submitSummary = telemetry->encodeSubmitMs.Consume();
                     MetricSummary callbackSummary = telemetry->callbackLatencyMs.Consume();
                     MetricSummary totalSummary = telemetry->totalPipelineMs.Consume();
+                    server->gpuSteady_.OnSecond({gpuSummary.average, gpuSummary.p95, gpuSummary.count,
+                                                 now - telemetry->lastLogTime,
+                                                 server->clientReprojectedFramesDelta_.load()});
 
                     const uint32_t replacedFrames = server->replacedFrameCount_.exchange(0);
                     const uint32_t encoderDrops = encoder->GetDroppedFrameCount();

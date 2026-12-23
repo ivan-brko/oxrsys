@@ -5,7 +5,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -37,6 +39,12 @@
 // application can deliver 90 pictures a second while the headset repeats one in ten. The rule is a brake for a full
 // chip, no proof that the filler does no harm; that takes a comparison with and without it.
 //
+// keep_gpu_steady = auto: the filler costs about 8 to 10 W, and many scenes do not need it. macOS then lets the chip
+// settle at one clock by itself, and the encoder's copies all take about the same time. In other scenes the clock goes
+// up and down all the time, and the slow copies take much longer than the average. SwingRule below looks at that once a
+// second and, when it holds, wants the filler from then on, until the session ends. It is one way on purpose: with the
+// filler the copies are even, so that nothing would show whether it is still needed. Every brake above stays above it.
+//
 // Public Metal API only. Metal has no public way to give a queue a lower priority, so the size below keeps the filler
 // out of the way: one thread group occupies one core of the chip (of 14 or 18 in an M3 Pro), for about 0.3 ms.
 //
@@ -61,9 +69,91 @@ struct Load
 };
 inline constexpr Load kLoad{};
 
+// keep_gpu_steady = auto. One second of the stream as the log line "encode queue ... gpu(average/p95)" shows it.
+struct CopySecond
+{
+    double averageMs = 0.0; // the encoder's copy of a picture, from its start until the graphics chip has done it
+    double p95Ms = 0.0;
+    size_t pictures = 0;                 // that the two figures come from
+    std::chrono::duration<double> length{0.0}; // since the second before
+    uint32_t repeats = 0;                // refreshes the headset had to repeat; for the log only, never for the rule
+};
+
+// Does the chip's clock go up and down? 1.25 and "4 of 5" were chosen on 23 December 2026 on 39 recorded runs on one
+// Mac (M3 Pro), the same ones that TestGpuSteady.cpp feeds in, and are fixed since then: new runs may show that
+// they are wrong, but they are not to be moved until the new runs fit.
+class SwingRule
+{
+public:
+    static constexpr double kRatio = 1.25; // p95 over average, more than this: the second swings
+    static constexpr int kNeeded = 4;      // so many seconds that swing ...
+    static constexpr size_t kOf = 5;       // ... of the last so many
+    // Not judged, neither way: the first seconds of a stream and those after a gap (pictures come slowly, and the
+    // application still loads). A second that took longer than kLongest is a gap; it also makes the rule start again.
+    static constexpr std::chrono::duration<double> kStart{3.0};
+    static constexpr std::chrono::duration<double> kLongest{1.5};
+    // Of fewer pictures the p95 is one of the two slowest: chance. Such a second counts as one that does not swing.
+    static constexpr size_t kFewest = 45;
+
+    // True once: with the second that decides it.
+    bool Step(const CopySecond& second);
+    bool Fired() const { return fired_; }
+    static double Ratio(const CopySecond& second);
+    static bool Swings(const CopySecond& second);
+    // The last kOf seconds that were judged, the oldest first.
+    const std::deque<CopySecond>& Last() const { return last_; }
+    uint64_t Judged() const { return judged_; }
+    uint64_t Swung() const { return swung_; }
+
+private:
+    std::deque<CopySecond> last_;
+    std::chrono::duration<double> streamed_{0.0}; // since the start or the last gap
+    bool started_ = false;
+    bool fired_ = false;
+    uint64_t judged_ = 0;
+    uint64_t swung_ = 0;
+};
+
+// What switching the filler on in the middle of a stream did to the pictures: the longest time that one needed on the
+// Mac, and the longest time between two, in the two seconds before and after. For the log.
+class SwitchOnReport
+{
+public:
+    static constexpr std::chrono::seconds kAround{2};
+    struct Side
+    {
+        size_t pictures = 0;
+        double longestMs = 0.0;
+        double longestGapMs = 0.0;
+    };
+    struct Report
+    {
+        Side before;
+        Side after; // its first gap is the one in which the filler was switched on
+    };
+    void OnPicture(Clock::time_point now, double tookMs);
+    void OnSwitch(Clock::time_point now); // only the first one counts
+    // Once: when two seconds have passed since the switch, or with what there is when the stream ends.
+    std::optional<Report> Take(Clock::time_point now, bool ends = false);
+
+private:
+    struct Picture
+    {
+        Clock::time_point at;
+        double tookMs;
+    };
+    std::deque<Picture> pictures_; // the last two seconds; from the switch on all until the report
+    std::optional<Clock::time_point> switch_;
+    bool done_ = false;
+};
+
 // When it runs. Values of their own only in the tests.
 struct Limits
 {
+    bool automatic = false;                           // keep_gpu_steady = auto, as the session starts
+    // With auto it starts in the middle of a stream: for so long with pauses between the commands, that get shorter.
+    std::chrono::milliseconds rampFor{1'000};
+    std::chrono::microseconds rampPause{3'000};       // the first one
     std::chrono::milliseconds silence{500};           // no picture for so long: the stream rests
     std::chrono::milliseconds conditionsEvery{1'000}; // heat and power are read this often
     int heatAtMost = 2;                               // the second serious heat while it ran: off for the session
@@ -99,7 +189,9 @@ struct Conditions
     bool hasBattery = false;
     int chargePercent = 100;  // with hasBattery
     bool charging = false;    // with hasBattery
-    bool switchedOff = false; // the setting became false; the worker fills this in
+    // The worker fills these in:
+    bool switchedOff = false; // the setting became false
+    bool notNeeded = false;   // the setting is auto, and SwingRule has not fired
 };
 
 // NSProcessInfoThermalState, as the number macOS gives.
@@ -122,6 +214,7 @@ enum class Rest
 {
     None,
     SwitchedOff,
+    NotNeeded,
     NoPictures,
     Heat,
     Battery,
@@ -244,16 +337,33 @@ public:
     }
 
     // keep_gpu_steady as the settings file has it now; for the thread that reads the settings for every picture. False:
-    // it rests until it is true again. Start sets it to true.
-    void SetWanted(bool wanted) { wanted_.store(wanted, std::memory_order_relaxed); }
+    // it rests until it is true again. Automatic (with wanted): it rests until SwingRule has fired in this session.
+    // Start sets it to true, or to auto with Limits::automatic.
+    void SetWanted(bool wanted, bool automatic = false)
+    {
+        wanted_.store(!wanted ? Wanted::No : automatic ? Wanted::Auto : Wanted::Yes, std::memory_order_relaxed);
+    }
+
+    // For auto; without it both do nothing. Once a second, and for every picture when it is encoded (the time it took on
+    // the Mac). From any thread; a short lock that is never held while something waits for the chip.
+    void OnSecond(const CopySecond& second);
+    void OnEncoded(double tookMs);
 
     bool Running() const { return running_.load(std::memory_order_acquire); } // the thread
     bool Filling() const { return filling_.load(std::memory_order_acquire); } // commands
     Rest Resting() const { return resting_.load(std::memory_order_acquire); } // why not, None while Filling
+    bool Swung() const { return swung_.load(std::memory_order_acquire); }     // auto: the rule has fired
     uint64_t Starts() const { return starts_.load(std::memory_order_acquire); }
 
 private:
+    enum class Wanted : uint8_t
+    {
+        No,
+        Yes,
+        Auto
+    };
     void Loop();
+    void LogSwitchOn(const std::optional<SwitchOnReport::Report>& report);
     void LogShare(const char* what, std::chrono::duration<double> time);
 
     std::mutex lifecycle_; // one Start or Stop at a time
@@ -268,7 +378,11 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> filling_{false};
     std::atomic<Rest> resting_{Rest::NoPictures};
-    std::atomic<bool> wanted_{true};
+    std::atomic<Wanted> wanted_{Wanted::Yes};
+    std::atomic<bool> swung_{false};
+    std::mutex autoMutex_; // the next two; never taken together with mutex_
+    SwingRule rule_;
+    SwitchOnReport switchOn_;
     std::atomic<uint64_t> starts_{0};
     std::atomic<uint64_t> pictures_{0};
     std::atomic<uint32_t> refreshHz_{0};

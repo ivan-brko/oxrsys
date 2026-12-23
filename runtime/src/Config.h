@@ -97,7 +97,9 @@ struct ConfigValues
     // not lower and raise its clock between two pictures. GpuSteady.h says where, when and how much. Read when the
     // stream starts; a change to false and back is read again while it runs. keep_gpu_steady_minutes (1-1440): it is off
     // for the rest of the session after so many minutes of running. Read when the stream starts.
+    // "auto" sets both: the filler waits until the encoder's copies show that the clock swings (SwingRule).
     bool keepGpuSteady = false;
+    bool keepGpuSteadyAuto = false;
     int keepGpuSteadyMinutes = 120;
     // sample_phase (lab): tell a client that asks for it (CLIENT_CAPABILITY_LAB_SAMPLE_PHASE) when each frame's pose
     // was read against the newest tracking sample, so that it sends one of its samples to arrive just before the read

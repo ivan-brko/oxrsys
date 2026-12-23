@@ -618,7 +618,8 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         }
         else if (key == "keep_gpu_steady")
         {
-            values.keepGpuSteady = ParseBool(value);
+            values.keepGpuSteadyAuto = ParseString(value) == "auto";
+            values.keepGpuSteady = values.keepGpuSteadyAuto || ParseBool(value);
         }
         else if (key == "keep_gpu_steady_minutes")
         {

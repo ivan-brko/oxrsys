@@ -148,6 +148,10 @@ keep_cpu_warm_pct = 0
 # "GpuSteady: ..." at every start and stop and every 10 s with its share. Not with Quest Link.
 # Applies when the application starts its session. While it runs, false stops it within about 0.3 s, and true lets it go
 # on.
+# "auto": the filler waits and starts only when the clock really swings: the slow copies of a picture for the encoder
+# (gpu(average/p95) in the log) take more than 1.25 times the average in 4 of 5 seconds. Then it stays on until the
+# session ends, with all the stops above. Scenes in which the chip settles by itself cost no extra power. The log says
+# when and why it started, or at the end that it was never wanted. The limits come from one Mac (M3 Pro).
 keep_gpu_steady = false
 # Off for the rest of the session after so many minutes of running (1-1440), so that a headset that is kept awake does
 # not keep it running all night. The application's next session starts it again.
