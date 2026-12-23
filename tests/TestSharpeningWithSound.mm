@@ -59,7 +59,7 @@ FrameImageSource Eye(id<MTLDevice> device, uint32_t seed)
 } // namespace
 
 TEST_CASE("While the encoder sharpens 90 pictures a second no sound and no picture is lost",
-          "[video][encoder][videotoolbox][sharpening][audio]")
+          "[.smallchip][video][encoder][videotoolbox][sharpening][audio]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);

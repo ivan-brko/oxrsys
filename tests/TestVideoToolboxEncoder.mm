@@ -228,7 +228,7 @@ void EncodeOneFrame(oxr::protocol::VideoCodec codec,
 }
 
 TEST_CASE("VideoToolbox accepts every advertised Metal swapchain color format",
-          "[video][encoder][videotoolbox][format]")
+          "[.smallchip][video][encoder][videotoolbox][format]")
 {
     constexpr MTLPixelFormat formats[] = {
         MTLPixelFormatBGRA8Unorm,
@@ -244,7 +244,7 @@ TEST_CASE("VideoToolbox accepts every advertised Metal swapchain color format",
 }
 
 TEST_CASE("Foveated encoding converts sRGB Metal sources",
-          "[video][encoder][videotoolbox][format][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][format][foveation]")
 {
     EncodeOneFrame(oxr::protocol::VideoCodec::H264,
                    MTLPixelFormatRGBA8Unorm_sRGB,
@@ -252,7 +252,7 @@ TEST_CASE("Foveated encoding converts sRGB Metal sources",
 }
 
 TEST_CASE("Foveated encoding accepts source eyes of another size with the target aspect",
-          "[video][encoder][videotoolbox][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][foveation]")
 {
     // The foveation kernel samples in normalized coordinates, so apps that render larger or
     // smaller than the 64x64 target eye (The Lab renders 1600x1777 for a 1512x1680 Quest eye)
@@ -264,7 +264,7 @@ TEST_CASE("Foveated encoding accepts source eyes of another size with the target
 }
 
 TEST_CASE("Foveated encoding allows a 1% aspect mismatch and rejects more",
-          "[video][encoder][videotoolbox][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][foveation]")
 {
     // 128x129 is within 1% of the 64x64 target aspect; 128x130 is not and is dropped.
     EncodeOneFrame(oxr::protocol::VideoCodec::H264, MTLPixelFormatBGRA8Unorm, /*foveated=*/true,
@@ -274,7 +274,7 @@ TEST_CASE("Foveated encoding allows a 1% aspect mismatch and rejects more",
 }
 
 TEST_CASE("Every drop before encode is counted, and logged on the first and every 450th",
-          "[video][encoder][videotoolbox][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][foveation]")
 {
     CHECK_FALSE(VideoEncoder::ShouldLogPreEncodeDrop(0));
     CHECK(VideoEncoder::ShouldLogPreEncodeDrop(1));
@@ -325,7 +325,7 @@ TEST_CASE("Every drop before encode is counted, and logged on the first and ever
 }
 
 TEST_CASE("A run of frames dropped before encode does not stall the next frame",
-          "[video][encoder][videotoolbox][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][foveation]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -388,7 +388,7 @@ TEST_CASE("A run of frames dropped before encode does not stall the next frame",
 }
 
 TEST_CASE("VideoToolbox shutdown drains submitted frame-source ownership",
-          "[video][encoder][videotoolbox][lifecycle]")
+          "[.smallchip][video][encoder][videotoolbox][lifecycle]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -420,7 +420,7 @@ TEST_CASE("VideoToolbox shutdown drains submitted frame-source ownership",
 }
 
 TEST_CASE("A frame superseded during its snapshot wait is not encoded",
-          "[video][encoder][videotoolbox]")
+          "[.smallchip][video][encoder][videotoolbox]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -460,7 +460,7 @@ TEST_CASE("A frame superseded during its snapshot wait is not encoded",
 } // namespace
 
 TEST_CASE("VideoToolbox encodes Metal textures with every advertised codec",
-          "[video][encoder][videotoolbox]")
+          "[.smallchip][video][encoder][videotoolbox]")
 {
     const auto capabilities = VideoEncoder::QueryBackendCapabilities();
     REQUIRE(capabilities.backendName == "VideoToolbox");
@@ -478,7 +478,7 @@ TEST_CASE("VideoToolbox encodes Metal textures with every advertised codec",
 }
 
 TEST_CASE("Software VideoToolbox sessions keep the limited-range colour contract",
-          "[video][encoder][videotoolbox][color]")
+          "[.smallchip][video][encoder][videotoolbox][color]")
 {
     // Without the video-range conversion, VideoToolbox's software HEVC encoder
     // signals full range for HEVC Main, so a helper death under Rosetta would
@@ -496,7 +496,7 @@ TEST_CASE("Software VideoToolbox sessions keep the limited-range colour contract
     }
 }
 
-TEST_CASE("A renewed encoder keeps its session's settings, config included", "[video][encoder][videotoolbox]")
+TEST_CASE("A renewed encoder keeps its session's settings, config included", "[.smallchip][video][encoder][videotoolbox]")
 {
     // A renewal must not pick up a config reloaded since the session was made: InitializeFrom uses the
     // settings' config, not the live one. Software sessions, so this runs anywhere.
@@ -537,7 +537,7 @@ TEST_CASE("A renewed encoder keeps its session's settings, config included", "[v
 }
 
 TEST_CASE("Software HEVC fallback downgrades Main10 to 8-bit Main and reports ten-bit state",
-          "[video][encoder][videotoolbox][tenbit]")
+          "[.smallchip][video][encoder][videotoolbox][tenbit]")
 {
     auto parseHevcGeneralProfileIdc = [](const std::vector<std::vector<uint8_t>>& nals) -> int {
         for (const auto& nal : nals)
@@ -649,7 +649,7 @@ TEST_CASE("Software HEVC fallback downgrades Main10 to 8-bit Main and reports te
 }
 
 TEST_CASE("VideoEncoder falls back in-process when the encoder helper dies mid-stream",
-          "[video][encoder][videotoolbox][helper][lifecycle]")
+          "[.smallchip][video][encoder][videotoolbox][helper][lifecycle]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -840,7 +840,7 @@ CVPixelBufferRef DecodeH264Keyframe(const std::vector<std::vector<uint8_t>>& nal
 } // namespace
 
 TEST_CASE("Eye-centred foveation centres each eye's sharp region on its own forward direction",
-          "[video][encoder][videotoolbox][foveation]")
+          "[.smallchip][video][encoder][videotoolbox][foveation]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -938,7 +938,7 @@ TEST_CASE("Eye-centred foveation centres each eye's sharp region on its own forw
 }
 
 TEST_CASE("Packed alpha appends each eye's alpha below the eyes",
-          "[video][encoder][videotoolbox][passthrough]")
+          "[.smallchip][video][encoder][videotoolbox][passthrough]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -1011,7 +1011,7 @@ TEST_CASE("Packed alpha appends each eye's alpha below the eyes",
 VulkanDispatch gVulkanDispatch;
 
 TEST_CASE("A quad drawn before the headset connects is composited once it connects",
-          "[video][encoder][videotoolbox][overlay]")
+          "[.smallchip][video][encoder][videotoolbox][overlay]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -1187,7 +1187,7 @@ TEST_CASE("Metal swapchain preserves mipmap levels through array slice views and
 }
 
 TEST_CASE("Bicubic downscale kernel preserves sRGB eye colors when resolution_scale < 1.0",
-          "[video][encoder][videotoolbox]")
+          "[.smallchip][video][encoder][videotoolbox]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -1237,7 +1237,7 @@ TEST_CASE("Bicubic downscale kernel preserves sRGB eye colors when resolution_sc
 }
 
 TEST_CASE("SetSharpening changes the encoded picture of both eyes from the next frame on, and back",
-          "[video][encoder][videotoolbox][sharpening]")
+          "[.smallchip][video][encoder][videotoolbox][sharpening]")
 {
     // The way from VideoEncoder::SetSharpening through the choice of the copy kernel to the stream. (That the server
     // passes encode_sharpening on is one line in StreamingServer::EncodeThread; the encoder logs every new value.)
@@ -1533,7 +1533,7 @@ TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at it
 }
 
 TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-free metrics",
-          "[video][encoder][videotoolbox]")
+          "[.smallchip][video][encoder][videotoolbox]")
 {
     const bool forceSoftware = GENERATE(false, true);
     INFO("forceSoftware=" << forceSoftware);
@@ -1648,7 +1648,7 @@ TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-fr
 }
 
 TEST_CASE("In-process VideoToolbox shutdown drains rapid in-flight frames exactly once",
-          "[video][encoder][videotoolbox]")
+          "[.smallchip][video][encoder][videotoolbox]")
 {
     const bool forceSoftware = GENERATE(false, true);
     INFO("forceSoftware=" << forceSoftware);

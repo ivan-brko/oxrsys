@@ -241,7 +241,7 @@ bool ChildInheritsDescriptor(int descriptor)
 } // namespace
 
 TEST_CASE("Host survives the encoder helper dying with a write pending",
-          "[video][encoder][helper][lifecycle]")
+          "[.smallchip][video][encoder][helper][lifecycle]")
 {
     if (HelperPath().empty())
     {
@@ -316,7 +316,7 @@ TEST_CASE("Host survives the encoder helper dying with a write pending",
 }
 
 TEST_CASE("Encoder helper exits cleanly when the host closes on frames in flight",
-          "[video][encoder][helper][lifecycle]")
+          "[.smallchip][video][encoder][helper][lifecycle]")
 {
     if (HelperPath().empty())
     {
@@ -390,7 +390,7 @@ void RequireBt709FromHelper(EncoderHelperClient::Codec codec, EncoderHelperClien
 } // namespace
 
 TEST_CASE("Encoder helper bitstream carries the BT.709 colour description",
-          "[video][encoder][helper][color]")
+          "[.smallchip][video][encoder][helper][color]")
 {
     if (HelperPath().empty())
     {
@@ -566,7 +566,7 @@ TEST_CASE("keyframe_interval_sec = 0 reaches the encoder helper's encoder",
 }
 
 TEST_CASE("A helper that ends without an answer does not hold the encoder's start up",
-          "[video][encoder][helper][lifecycle]")
+          "[.smallchip][video][encoder][helper][lifecycle]")
 {
     // As one from another build does, which refuses the first message. It used to cost the whole wait of 5 s, at every
     // start of the encoder.
@@ -598,7 +598,7 @@ TEST_CASE("A helper that ends without an answer does not hold the encoder's star
 }
 
 TEST_CASE("Processes the host starts do not inherit the encoder helper's descriptors",
-          "[video][encoder][helper][lifecycle]")
+          "[.smallchip][video][encoder][helper][lifecycle]")
 {
     if (HelperPath().empty())
     {

@@ -371,7 +371,7 @@ bool UsbTransport::Write(const uint8_t* data, size_t size, int)
     return true;
 }
 
-TEST_CASE("Five Link strips preserve stereo and vertical order through VideoToolbox", "[link][strips][encoder]")
+TEST_CASE("Five Link strips preserve stereo and vertical order through VideoToolbox", "[.smallchip][link][strips][encoder]")
 {
     @autoreleasepool
     {
@@ -460,7 +460,7 @@ TEST_CASE("Five Link strips preserve stereo and vertical order through VideoTool
     }
 }
 
-TEST_CASE("USB Link streams Metal stereo and reconnects without replaying queued frames", "[link][usb][encoder]")
+TEST_CASE("USB Link streams Metal stereo and reconnects without replaying queued frames", "[.smallchip][link][usb][encoder]")
 {
     @autoreleasepool
     {
@@ -555,7 +555,7 @@ TEST_CASE("USB Link streams Metal stereo and reconnects without replaying queued
     }
 }
 
-TEST_CASE("USB Link keeps sending video past the tracking timeout with fresh Quest 1 poses", "[link][usb][encoder]")
+TEST_CASE("USB Link keeps sending video past the tracking timeout with fresh Quest 1 poses", "[.smallchip][link][usb][encoder]")
 {
     @autoreleasepool
     {
@@ -615,7 +615,7 @@ TEST_CASE("USB Link keeps sending video past the tracking timeout with fresh Que
     }
 }
 
-TEST_CASE("Link Home switches both ways on decodable frames without ending USB", "[link][home][encoder]")
+TEST_CASE("Link Home switches both ways on decodable frames without ending USB", "[.smallchip][link][home][encoder]")
 {
     @autoreleasepool
     {
@@ -676,7 +676,7 @@ TEST_CASE("Link Home switches both ways on decodable frames without ending USB",
     }
 }
 
-TEST_CASE("USB Link disconnects on unusable encoder geometry", "[link][usb][encoder]")
+TEST_CASE("USB Link disconnects on unusable encoder geometry", "[.smallchip][link][usb][encoder]")
 {
     @autoreleasepool
     {
