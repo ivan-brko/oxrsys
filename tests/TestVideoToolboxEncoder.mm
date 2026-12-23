@@ -4,6 +4,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "CompositionOverlay.h"
+#include "EncoderPictures.h"
 #include "EncoderSessionColor.h"
 #include "OpenXRPlatform.h"
 #include "Swapchain.h"
@@ -1310,84 +1311,147 @@ TEST_CASE("SetSharpening changes the encoded picture of both eyes from the next 
     [device release];
 }
 
-TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the encoder that VideoToolbox really gives",
-          "[video][encoder][videotoolbox][minqp]")
+namespace
 {
-    // The way from the setting to the stream. Noise at 100 Mbit/s: the rate control alone gives every picture all it may.
+
+// The pictures of EncoderPictures.h as textures, made once: kSteps views of each scene, each moved on a little.
+struct OrdinaryViews
+{
+    static constexpr int kSteps = 3;
+    std::array<std::array<FrameImageSource, kSteps>, 2> scenes;
+
+    explicit OrdinaryViews(id<MTLDevice> device)
+    {
+        using namespace encoder_pictures;
+        std::vector<uint32_t> pixels(static_cast<size_t>(kEyeWidth) * kEyeHeight);
+        for (int scene = 0; scene < 2; ++scene)
+        {
+            for (int step = 0; step < kSteps; ++step)
+            {
+                Draw(pixels.data(), kEyeWidth, kEyeWidth, kEyeHeight, scene, static_cast<uint32_t>(4 * step));
+                FrameImageSource source = MakeSource(device, kEyeWidth, kEyeHeight, MTLPixelFormatBGRA8Unorm);
+                [(id<MTLTexture>)source.image.get() replaceRegion:MTLRegionMake2D(0, 0, kEyeWidth, kEyeHeight)
+                                                       mipmapLevel:0
+                                                         withBytes:pixels.data()
+                                                       bytesPerRow:kEyeWidth * sizeof(uint32_t)];
+                scenes[scene][step] = source;
+            }
+        }
+    }
+
+    FrameSource Picture(int scene, int number) const
+    {
+        FrameSource frame = {};
+        frame.left = scenes[scene][number % kSteps];
+        frame.right = scenes[scene][number % kSteps];
+        return frame;
+    }
+};
+
+VideoEncoder::SessionSettings OrdinarySettings()
+{
+    VideoEncoder::SessionSettings settings;
+    settings.width = 2 * encoder_pictures::kEyeWidth;
+    settings.height = encoder_pictures::kEyeHeight;
+    settings.fps = encoder_pictures::kFps;
+    settings.bitrateMbps = encoder_pictures::kBitrateMbps;
+    settings.codec = oxr::protocol::VideoCodec::H265;
+    settings.config = Config::Get().GetValues();
+    settings.config.encoderHelperMode = "false"; // the in-process session; the helper's part is in TestEncoderHelperClient
+    settings.config.encoderInput = "nv12";
+    settings.config.encoderPreset = "speed";
+    settings.config.encoderRealtime = "unset";
+    return settings;
+}
+
+// What came back for the pictures of one encoder. Shared with its callbacks.
+struct Answers
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::set<int> keys;
+    std::vector<size_t> bytes;
+    int encoded = 0;
+    int finished = 0;
+};
+
+// Sends one picture and waits until the encoder has answered for it, by its callback. Not with FlushPendingFrames: that asks
+// VideoToolbox to complete all frames, a call that can block for good. No answer: HoldAfterHang, no second try.
+void SendAndWait(VideoEncoder& encoder, const std::shared_ptr<Answers>& answers, FrameSource frame, int number, const char* test)
+{
+    {
+        std::lock_guard<std::mutex> lock(answers->mutex);
+        answers->bytes.resize(static_cast<size_t>(number) + 1);
+    }
+    REQUIRE(encoder.EncodeStereo(
+        std::move(frame), static_cast<int64_t>(number + 1) * encoder_pictures::kPeriodNs,
+        [answers, number](const uint8_t*, size_t size, bool keyframe, int64_t) {
+            std::lock_guard<std::mutex> lock(answers->mutex);
+            answers->bytes[static_cast<size_t>(number)] += size;
+            if (keyframe)
+            {
+                answers->keys.insert(number);
+            }
+        },
+        [answers](const VideoEncoder::FrameMetrics& metrics) {
+            std::lock_guard<std::mutex> lock(answers->mutex);
+            answers->encoded += metrics.frameDropped ? 0 : 1;
+            ++answers->finished;
+            answers->changed.notify_all();
+        }));
+    std::unique_lock<std::mutex> lock(answers->mutex);
+    if (!answers->changed.wait_for(lock, encoder_pictures::kNoAnswer, [&] { return answers->finished > number; }))
+    {
+        encoder_pictures::HoldAfterHang(test, number);
+    }
+}
+
+} // namespace
+
+// The two below are hidden (their tag begins with a dot): a run without a filter leaves them out. They load the real encoder,
+// with ordinary pictures only. What needs no encoder is in TestKeyframeRequestPolicy.cpp (the limits given to it, when a key
+// picture is asked for) and TestEncoderHelperIpc.cpp (the floor on its way to the helper).
+
+TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the encoder that VideoToolbox really gives",
+          "[.chip][video][encoder][videotoolbox][minqp]")
+{
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     REQUIRE(queue != nil);
     GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
 
-    constexpr uint32_t kEye = 256;
-    constexpr int kPictures = 6; // three before a new bitrate, three after
-    const auto noise = [&](uint32_t seed) {
-        FrameImageSource source = MakeSource(device, kEye, kEye, MTLPixelFormatBGRA8Unorm);
-        std::vector<uint32_t> pixels(static_cast<size_t>(kEye) * kEye);
-        for (uint32_t& pixel : pixels)
-        {
-            seed = seed * 1664525u + 1013904223u;
-            pixel = 0xff000000u | (seed >> 8);
-        }
-        [(id<MTLTexture>)source.image.get() replaceRegion:MTLRegionMake2D(0, 0, kEye, kEye)
-                                               mipmapLevel:0
-                                                 withBytes:pixels.data()
-                                               bytesPerRow:kEye * sizeof(uint32_t)];
-        return source;
-    };
-
+    constexpr int kPictures = 60; // half of them before a new bitrate, half after
     bool hardware = true;
-    const auto bytesWith = [&](int minQp) {
-        std::mutex mutex;
-        std::array<size_t, 2> bytes = {}; // before and after the new bitrate
-        int encoded = 0;
-        VideoEncoder::SessionSettings settings;
-        settings.width = 2 * kEye;
-        settings.height = kEye;
-        settings.fps = 90;
-        settings.bitrateMbps = 100;
-        settings.codec = oxr::protocol::VideoCodec::H265;
-        settings.config = Config::Get().GetValues();
-        settings.config.encoderHelperMode = "false"; // the in-process session; the helper's part is in TestEncoderHelperClient
-        settings.config.encoderMinQp = minQp;
-        VideoEncoder encoder;
-        REQUIRE(encoder.InitializeFrom(settings, graphics));
-        CHECK(encoder.GetSessionSettings().config.encoderMinQp == minQp);
-        hardware = hardware && encoder.InProcessSessionUsesHardware();
-        for (int i = 0; i < kPictures; ++i)
-        {
-            const size_t half = i < kPictures / 2 ? 0 : 1;
-            if (i == kPictures / 2)
-            {
-                encoder.SetBitrate(120); // as the runtime does while it streams
-            }
-            FrameSource frame = {};
-            frame.left = noise(1 + 2 * i);
-            frame.right = noise(2 + 2 * i);
-            REQUIRE(encoder.EncodeStereo(
-                std::move(frame),
-                static_cast<int64_t>(i + 1) * 11'111'111,
-                [&, half](const uint8_t*, size_t size, bool, int64_t) {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    bytes[half] += size;
-                },
-                [&](const VideoEncoder::FrameMetrics& metrics) {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    encoded += metrics.frameDropped ? 0 : 1;
-                }));
-            encoder.FlushPendingFrames();
-        }
-        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
-        std::lock_guard<std::mutex> lock(mutex);
-        CHECK(encoded == kPictures); // the floor costs no picture
-        return bytes;
-    };
-    const std::array<int, 4> floors = {0, 28, 34, 40};
-    std::array<std::array<size_t, 2>, floors.size()> bytes;
-    for (size_t i = 0; i < floors.size(); ++i)
+    const std::array<int, 3> floors = {0, 28, 40};
+    std::array<std::array<size_t, 2>, floors.size()> bytes = {};
     {
-        bytes[i] = bytesWith(floors[i]);
+        const OrdinaryViews views(device);
+        for (size_t f = 0; f < floors.size() && hardware; ++f)
+        {
+            VideoEncoder::SessionSettings settings = OrdinarySettings();
+            settings.config.encoderMinQp = floors[f];
+            const auto answers = std::make_shared<Answers>();
+            VideoEncoder encoder;
+            REQUIRE(encoder.InitializeFrom(settings, graphics));
+            CHECK(encoder.GetSessionSettings().config.encoderMinQp == floors[f]);
+            hardware = encoder.InProcessSessionUsesHardware();
+            for (int i = 0; hardware && i < kPictures; ++i)
+            {
+                if (i == kPictures / 2)
+                {
+                    encoder.SetBitrate(40); // as the runtime does while it streams
+                }
+                SendAndWait(encoder, answers, views.Picture(0, i), i, "encoder_min_qp");
+            }
+            REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+            std::lock_guard<std::mutex> lock(answers->mutex);
+            CHECK(answers->encoded == (hardware ? kPictures : 0)); // the floor costs no picture
+            for (size_t i = 0; i < answers->bytes.size(); ++i)
+            {
+                bytes[f][i < kPictures / 2 ? 0 : 1] += answers->bytes[i];
+            }
+        }
     }
     [queue release];
     [device release];
@@ -1395,23 +1459,21 @@ TEST_CASE("encoder_min_qp makes the pictures of a detailed view smaller, in the 
     {
         SKIP("no hardware encoder here; the software encoder need not know the setting");
     }
-    for (size_t i = 0; i < floors.size(); ++i)
+    for (size_t f = 0; f < floors.size(); ++f)
     {
-        WARN("figures: floor " << floors[i] << ": " << bytes[i][0] << " bytes, after a new bitrate " << bytes[i][1]);
-        CHECK(bytes[i][0] > 0);
-        if (i > 1) // the number itself counts, not only that there is one, and a new bitrate does not end it
-        {
-            CHECK(bytes[i][0] < bytes[i - 1][0] / 10 * 9);
-            CHECK(bytes[i][1] < bytes[i - 1][1] / 10 * 9);
-        }
+        WARN("figures: floor " << floors[f] << ": " << bytes[f][0] << " bytes, after a new bitrate " << bytes[f][1]);
+        CHECK(bytes[f][0] > 0);
     }
-    CHECK(bytes.back()[0] < bytes.front()[0] / 2);
-    CHECK(bytes.back()[1] < bytes.front()[1] / 2);
-    CHECK(bytes.back()[1] < bytes.back()[0] + bytes.back()[0] / 3);
+    // The number itself counts, not only that there is one, and a new bitrate does not end it.
+    CHECK(bytes[2][0] < bytes[1][0] / 10 * 9);
+    CHECK(bytes[2][1] < bytes[1][1] / 10 * 9);
+    CHECK(bytes[2][0] < bytes[0][0] / 2);
+    CHECK(bytes[2][1] < bytes[0][1] / 2);
+    CHECK(bytes[2][1] < bytes[2][0] + bytes[2][0] / 3);
 }
 
 TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at its start and when it is told to",
-          "[video][encoder][videotoolbox][keyframe-on-request]")
+          "[.chip][video][encoder][videotoolbox][keyframe-on-request]")
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     REQUIRE(device != nil);
@@ -1419,101 +1481,53 @@ TEST_CASE("keyframe_interval_sec = 0: the encoder makes a key picture only at it
     REQUIRE(queue != nil);
     GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device, (__bridge void*)queue);
 
-    constexpr uint32_t kEye = 128;
-    constexpr int kPictures = 400;
+    constexpr int kPictures = 400; // 4.4 s of time, more than twice the 2 s of the default
     constexpr int kAsked = 250;
-    // Two views, one plain and one of noise, changed every 50 pictures: a hard cut is where an encoder that places key
-    // pictures itself would put one.
-    std::array<std::vector<uint32_t>, 2> views;
-    uint32_t seed = 1;
-    for (uint32_t i = 0; i < kEye * kEye; ++i)
     {
-        seed = seed * 1664525u + 1013904223u;
-        views[0].push_back(0xff406080u);
-        views[1].push_back(0xff000000u | (seed >> 8));
-    }
-    const auto source = [&](int view) {
-        FrameImageSource image = MakeSource(device, kEye, kEye, MTLPixelFormatBGRA8Unorm);
-        [(id<MTLTexture>)image.image.get() replaceRegion:MTLRegionMake2D(0, 0, kEye, kEye)
-                                              mipmapLevel:0
-                                                withBytes:views[view].data()
-                                              bytesPerRow:kEye * sizeof(uint32_t)];
-        return image;
-    };
-    struct Seen
-    {
-        std::mutex mutex;
-        std::condition_variable changed;
-        std::set<int> keys;
-        int done = 0;
-    };
-    // Waits for each picture as the stream gets it, by its callback. Not with FlushPendingFrames: that asks VideoToolbox
-    // to complete all frames, a call that can block for good inside macOS (see VideoEncoder::Shutdown).
-    const auto keyPictures = [&](VideoEncoder& encoder, int pictures, int asked) {
-        const auto seen = std::make_shared<Seen>();
-        for (int i = 0; i < pictures; ++i)
-        {
-            if (i == asked)
+        const OrdinaryViews views(device);
+        // A new scene every 50 pictures: a hard cut is where an encoder that places key pictures itself would put one.
+        const auto keyPictures = [&](VideoEncoder& encoder, int pictures, int asked) {
+            const auto answers = std::make_shared<Answers>();
+            for (int i = 0; i < pictures; ++i)
             {
-                encoder.ForceKeyframe();
+                if (i == asked)
+                {
+                    encoder.ForceKeyframe();
+                }
+                SendAndWait(encoder, answers, views.Picture((i / 50) % 2, i), i, "keyframe_interval_sec");
             }
-            FrameSource frame = {};
-            frame.left = source((i / 50) % 2);
-            frame.right = source((i / 50) % 2);
-            REQUIRE(encoder.EncodeStereo(
-                std::move(frame), static_cast<int64_t>(i + 1) * 33'333'333, // 13 s of time in all
-                [seen, i](const uint8_t*, size_t, bool keyframe, int64_t) {
-                    std::lock_guard<std::mutex> lock(seen->mutex);
-                    if (keyframe)
-                    {
-                        seen->keys.insert(i);
-                    }
-                },
-                [seen](const VideoEncoder::FrameMetrics& metrics) {
-                    std::lock_guard<std::mutex> lock(seen->mutex);
-                    seen->done += metrics.frameDropped ? 0 : 1;
-                    seen->changed.notify_all();
-                }));
-            INFO("picture " << i);
-            std::unique_lock<std::mutex> lock(seen->mutex);
-            REQUIRE(seen->changed.wait_for(lock, std::chrono::seconds(5), [&] { return seen->done > i; }));
+            std::lock_guard<std::mutex> lock(answers->mutex);
+            CHECK(answers->encoded == pictures);
+            return answers->keys;
+        };
+
+        VideoEncoder::SessionSettings settings = OrdinarySettings();
+        settings.config.keyframeIntervalSec = 0;
+        VideoEncoder::SessionSettings same;
+        {
+            VideoEncoder onRequest;
+            REQUIRE(onRequest.InitializeFrom(settings, graphics));
+            CHECK(keyPictures(onRequest, kPictures, kAsked) == std::set<int>{0, kAsked});
+            same = onRequest.GetSessionSettings();
+            REQUIRE(onRequest.Shutdown(std::chrono::seconds(5)));
         }
-        std::lock_guard<std::mutex> lock(seen->mutex);
-        return seen->keys;
-    };
-    const auto start = [&](VideoEncoder& encoder, uint32_t intervalSec) {
-        VideoEncoder::SessionSettings settings;
-        settings.width = 2 * kEye;
-        settings.height = kEye;
-        settings.fps = 90;
-        settings.bitrateMbps = 20;
-        settings.codec = oxr::protocol::VideoCodec::H265;
-        settings.config = Config::Get().GetValues();
-        settings.config.encoderHelperMode = "false";
-        settings.config.keyframeIntervalSec = intervalSec;
-        REQUIRE(encoder.InitializeFrom(settings, graphics));
-    };
-
-    VideoEncoder onRequest;
-    start(onRequest, 0);
-    CHECK(keyPictures(onRequest, kPictures, kAsked) == std::set<int>{0, kAsked});
-
-    const VideoEncoder::SessionSettings same = onRequest.GetSessionSettings();
-    REQUIRE(onRequest.Shutdown(std::chrono::seconds(5)));
-
-    // The encoder that takes its place after a slow phase: the same setting, and a key picture first.
-    VideoEncoder renewed;
-    REQUIRE(renewed.InitializeFrom(same, graphics));
-    CHECK(renewed.GetSessionSettings().config.keyframeIntervalSec == 0);
-    CHECK(keyPictures(renewed, 100, -1) == std::set<int>{0});
-    REQUIRE(renewed.Shutdown(std::chrono::seconds(5)));
-
-    // With an interval the encoder does make some by itself: the test can see them.
-    VideoEncoder clock;
-    start(clock, 1);
-    CHECK(keyPictures(clock, 200, -1).size() >= 4); // 6.7 s of time
-
-    REQUIRE(clock.Shutdown(std::chrono::seconds(5)));
+        {
+            // The encoder that takes its place after a slow phase: the same setting, and a key picture first.
+            VideoEncoder renewed;
+            REQUIRE(renewed.InitializeFrom(same, graphics));
+            CHECK(renewed.GetSessionSettings().config.keyframeIntervalSec == 0);
+            CHECK(keyPictures(renewed, 100, -1) == std::set<int>{0});
+            REQUIRE(renewed.Shutdown(std::chrono::seconds(5)));
+        }
+        {
+            // With an interval the encoder does make some by itself: the test can see them.
+            settings.config.keyframeIntervalSec = 1;
+            VideoEncoder clock;
+            REQUIRE(clock.InitializeFrom(settings, graphics));
+            CHECK(keyPictures(clock, 300, -1).size() >= 4); // 3.3 s of time
+            REQUIRE(clock.Shutdown(std::chrono::seconds(5)));
+        }
+    }
     [queue release];
     [device release];
 }

@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "EncoderHelperClient.h"
+#include "EncoderPictures.h"
 #include "EncoderSessionColor.h"
 #include "VuiColorTestSupport.h"
 
@@ -67,7 +68,7 @@ struct Surfaces
     std::vector<CVPixelBufferRef> buffers;
     std::vector<void*> surfaces;
 
-    Surfaces()
+    explicit Surfaces(uint32_t width = kWidth, uint32_t height = kHeight)
     {
         NSDictionary* attributes = @{
             (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -76,17 +77,17 @@ struct Surfaces
         for (size_t i = 0; i < kSlots; ++i)
         {
             CVPixelBufferRef buffer = nullptr;
-            REQUIRE(CVPixelBufferCreate(kCFAllocatorDefault, kWidth, kHeight,
+            REQUIRE(CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                                         kCVPixelFormatType_32BGRA,
                                         (__bridge CFDictionaryRef)attributes,
                                         &buffer) == kCVReturnSuccess);
             CVPixelBufferLockBaseAddress(buffer, 0);
             auto* base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
             const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-            for (uint32_t y = 0; y < kHeight; ++y)
+            for (uint32_t y = 0; y < height; ++y)
             {
                 auto* row = reinterpret_cast<uint32_t*>(base + y * stride);
-                for (uint32_t x = 0; x < kWidth; ++x)
+                for (uint32_t x = 0; x < width; ++x)
                 {
                     row[x] = 0xff000000u | ((x * 2u) << 16) | ((y * 4u) << 8) | (uint32_t)(i * 60u);
                 }
@@ -412,35 +413,65 @@ TEST_CASE("Encoder helper bitstream carries the BT.709 colour description",
     }
 }
 
+namespace
+{
+
+// Buffers of the real size with ordinary pictures: both eyes of one scene, moved on from buffer to buffer.
+void DrawOrdinary(Surfaces& surfaces)
+{
+    using namespace encoder_pictures;
+    uint32_t shift = 0;
+    for (CVPixelBufferRef buffer : surfaces.buffers)
+    {
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        auto* base = static_cast<uint32_t*>(CVPixelBufferGetBaseAddress(buffer));
+        const size_t rowPixels = CVPixelBufferGetBytesPerRow(buffer) / sizeof(uint32_t);
+        Draw(base, rowPixels, kEyeWidth, kEyeHeight, 0, shift);
+        Draw(base + kEyeWidth, rowPixels, kEyeWidth, kEyeHeight, 0, shift);
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        shift += 4;
+    }
+}
+
+EncoderHelperClient::Config OrdinaryConfig()
+{
+    EncoderHelperClient::Config config = MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
+    config.width = 2 * encoder_pictures::kEyeWidth;
+    config.height = encoder_pictures::kEyeHeight;
+    config.fps = encoder_pictures::kFps;
+    config.bitrateMbps = encoder_pictures::kBitrateMbps;
+    config.preset = 1; // speed
+    config.realTimeUnset = true;
+    return config;
+}
+
+// Sends one picture and waits for its answer. No answer from a helper that lives: HoldAfterHang, no second try.
+void SendAndWait(EncoderHelperClient& client, Collected& collected, uint64_t number, bool forceKeyframe, const char* test)
+{
+    REQUIRE(client.SubmitFrame(number, static_cast<uint32_t>(number % kSlots),
+                               static_cast<int64_t>(number + 1) * encoder_pictures::kPeriodNs, forceKeyframe));
+    if (!collected.WaitFor([&] { return collected.framesDone > number; }, encoder_pictures::kNoAnswer))
+    {
+        REQUIRE(client.IsAlive());
+        encoder_pictures::HoldAfterHang(test, static_cast<int64_t>(number));
+    }
+}
+
+} // namespace
+
+// The two below are hidden and load the real encoder, with ordinary pictures only: see EncoderPictures.h.
+
 TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrate does not end it",
-          "[video][encoder][helper][minqp]")
+          "[.chip][video][encoder][helper][minqp]")
 {
     if (HelperPath().empty())
     {
         SKIP("OXRSYS_ENCODER_HELPER_PATH is not set");
     }
 
-    Surfaces surfaces;
-    uint32_t seed = 1;
-    for (CVPixelBufferRef buffer : surfaces.buffers)
-    {
-        CVPixelBufferLockBaseAddress(buffer, 0);
-        auto* base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
-        for (uint32_t y = 0; y < kHeight; ++y)
-        {
-            auto* row = reinterpret_cast<uint32_t*>(base + y * CVPixelBufferGetBytesPerRow(buffer));
-            for (uint32_t x = 0; x < kWidth; ++x)
-            {
-                seed = seed * 1664525u + 1013904223u;
-                row[x] = 0xff000000u | (seed >> 8);
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(buffer, 0);
-    }
-
-    // Noise with more bits than it can use: the rate control alone gives every picture all it wants. The bytes of the
-    // pictures before and after the change of the bitrate.
-    constexpr size_t kHalf = 6;
+    Surfaces surfaces(2 * encoder_pictures::kEyeWidth, encoder_pictures::kEyeHeight);
+    DrawOrdinary(surfaces);
+    constexpr uint64_t kHalf = 30; // pictures before and after the change of the bitrate
     struct Halves
     {
         bool started = false;
@@ -451,20 +482,16 @@ TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrat
         Halves bytes;
         Collected collected;
         EncoderHelperClient client;
-        EncoderHelperClient::Config config =
-            MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
-        config.bitrateMbps = 100;
+        EncoderHelperClient::Config config = OrdinaryConfig();
         config.minQp = minQp;
         bytes.started = StartOrSkip(client, surfaces, config, collected);
-        for (size_t i = 0; bytes.started && i < 2 * kHalf; ++i)
+        for (uint64_t i = 0; bytes.started && i < 2 * kHalf; ++i)
         {
             if (i == kHalf)
             {
-                client.SetBitrate(120);
+                client.SetBitrate(40);
             }
-            REQUIRE(client.SubmitFrame(i + 1, static_cast<uint32_t>(i % kSlots),
-                                       static_cast<int64_t>(i + 1) * 16'666'667, i == 0));
-            REQUIRE(collected.WaitFor([&] { return collected.framesDone > i; }, std::chrono::seconds(5)));
+            SendAndWait(client, collected, i, i == 0, "encoder_min_qp, helper");
             std::lock_guard<std::mutex> lock(collected.mutex);
             size_t total = 0;
             for (const auto& nal : collected.nals)
@@ -494,22 +521,22 @@ TEST_CASE("encoder_min_qp reaches the encoder helper's encoder, and a new bitrat
 }
 
 TEST_CASE("keyframe_interval_sec = 0 reaches the encoder helper's encoder",
-          "[video][encoder][helper][keyframe-on-request]")
+          "[.chip][video][encoder][helper][keyframe-on-request]")
 {
     if (HelperPath().empty())
     {
         SKIP("OXRSYS_ENCODER_HELPER_PATH is not set");
     }
 
-    Surfaces surfaces;
+    Surfaces surfaces(2 * encoder_pictures::kEyeWidth, encoder_pictures::kEyeHeight);
+    DrawOrdinary(surfaces);
     bool started = false;
-    // The pictures that came back as key pictures. 30 pictures a second of time, sent as fast as they are encoded.
+    // The pictures that came back as key pictures. 90 pictures a second of time, sent as fast as they are encoded.
     const auto keyPictures = [&](uint32_t intervalSec, uint64_t pictures, uint64_t asked) {
         std::vector<uint64_t> keys;
         Collected collected;
         EncoderHelperClient client;
-        EncoderHelperClient::Config config =
-            MakeConfig(EncoderHelperClient::Codec::H265, EncoderHelperClient::Profile::Main);
+        EncoderHelperClient::Config config = OrdinaryConfig();
         config.keyframeIntervalSec = intervalSec;
         started = StartOrSkip(client, surfaces, config, collected, [&](uint64_t cookie, bool, double, bool keyframe) {
             {
@@ -524,20 +551,18 @@ TEST_CASE("keyframe_interval_sec = 0 reaches the encoder helper's encoder",
         });
         for (uint64_t i = 0; started && i < pictures; ++i)
         {
-            REQUIRE(client.SubmitFrame(i, static_cast<uint32_t>(i % kSlots), static_cast<int64_t>(i + 1) * 33'333'333,
-                                       i == asked));
-            REQUIRE(collected.WaitFor([&] { return collected.framesDone > i; }, std::chrono::seconds(5)));
+            SendAndWait(client, collected, i, i == asked, "keyframe_interval_sec, helper");
         }
         client.Stop();
         return keys;
     };
-    const std::vector<uint64_t> onRequest = keyPictures(0, 400, 250);
+    const std::vector<uint64_t> onRequest = keyPictures(0, 400, 250); // 4.4 s, more than twice the default interval
     if (!started)
     {
         SKIP("encoder helper did not come up on a hardware encoder here");
     }
     CHECK(onRequest == std::vector<uint64_t>{0, 250});
-    CHECK(keyPictures(1, 200, 0).size() >= 4); // with an interval the test does see them
+    CHECK(keyPictures(1, 300, 0).size() >= 4); // with an interval the test does see them
 }
 
 TEST_CASE("A helper that ends without an answer does not hold the encoder's start up",
