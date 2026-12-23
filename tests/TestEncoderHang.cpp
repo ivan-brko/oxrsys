@@ -241,6 +241,28 @@ TEST_CASE("Encoder hang: no new session while a picture is late", "[encoder][han
     CHECK(MayOpenSession(watch, folder.path, "boot-a", now));
 }
 
+TEST_CASE("Encoder hang: a caller that asks with every picture gets one answer a second", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    Retry retry;
+    int64_t now = 1000 * kMs;
+    WriteMarker(folder.path, "boot-a");
+    CHECK_FALSE(retry.May(watch, folder.path, "boot-a", now));
+    std::filesystem::remove(MarkerPath(folder.path));
+    for (int i = 0; i < 89; ++i)
+    {
+        now += 11 * kMs;
+        REQUIRE_FALSE(retry.May(watch, folder.path, "boot-a", now)); // the file is not read again
+    }
+    now += 21 * kMs;
+    CHECK(retry.May(watch, folder.path, "boot-a", now));
+    CHECK(retry.May(watch, folder.path, "boot-a", now)); // no wait after a yes
+    retry.Failed(now);
+    CHECK_FALSE(retry.May(watch, folder.path, "boot-a", now + 999 * kMs));
+    CHECK(retry.May(watch, folder.path, "boot-a", now + 1000 * kMs));
+}
+
 TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not destroyed", "[encoder][hang]")
 {
     Folder folder;

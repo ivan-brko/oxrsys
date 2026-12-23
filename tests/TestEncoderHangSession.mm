@@ -14,6 +14,9 @@
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <unistd.h>
 
 #include <atomic>
@@ -363,6 +366,72 @@ TEST_CASE("A late picture holds up the end of its session, and the session ends 
         CHECK(encoder.Shutdown(5s));
         CHECK(*stand.answers == 1);
         CHECK_FALSE(std::filesystem::exists(Marker()));
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("A new encoder that is dropped unused during a hang does not hold up the application or end it", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto current = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*current));
+        // Its session is open before the hang, as in a change of size, and closing it blocks too: the stand-in's CompleteFrames
+        // waits for every picture in the encoder.
+        auto renewed = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*renewed));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(*current));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+
+        // On a thread of its own: without the repair it does not come back in time.
+        auto dropped = std::make_shared<std::atomic<bool>>(false);
+        std::thread([dropped, encoder = std::move(renewed)]() mutable {
+            encoder.reset();
+            dropped->store(true);
+        }).detach();
+        CHECK(WaitFor([&] { return dropped->load(); }, 2000ms));
+        CHECK(encoder_hang::DrainOrLeave(current, 500ms));
+        Chip().GiveBack();
+        CHECK(WaitFor([&] { return dropped->load(); }));
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("Pictures that ask for a new session during a hang do not fill the log", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto current = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*current));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(*current));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+
+        auto lines = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000);
+        spdlog::default_logger()->sinks().push_back(lines);
+        const int calls = Chip().Calls();
+        encoder_hang::Retry retry; // as EncodeThread has one for packed alpha
+        for (int picture = 0; picture < 90; ++picture)
+        {
+            if (retry.May())
+            {
+                VideoEncoder encoder;
+                CHECK_FALSE(stand.Start(encoder));
+            }
+        }
+        spdlog::default_logger()->sinks().pop_back();
+        CHECK(lines->last_raw().size() == 1);
+        CHECK(Chip().Calls() == calls);
+        CHECK(encoder_hang::DrainOrLeave(current, 500ms));
         [stand.queue release];
     }
 }
