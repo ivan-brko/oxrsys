@@ -2063,6 +2063,67 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
     }
 }
 
+// The worn run of 23 December: at the scene's start the headset's wake lead fell from 36.4 to 27.8 ms within a second and
+// to 22.9 ms in the next four, and the pictures came 2.6 ms later as the scene loaded. The phase went the short way round
+// (8.6 ms later is 2.5 ms earlier at 90 Hz), the leads explained the long way, and the start-up hold took the period
+// between them for a move the headset had made: no_lock after 3 s, the grid held for 30 s, and the retry moved it by 3 ms
+// in the middle of the scene. The step is given in periods, so that it is more than half a one at 120 Hz too.
+TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most of a period at once", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        const double p = static_cast<double>(periodNs);
+        const auto later = [=](double s) { // the headset wakes this much later
+            return 0.77 * p * (s >= 0.6 ? 1.0 : 0.0) + 0.44 * p * std::clamp((s - 1.0) / 4.0, 0.0, 1.0);
+        };
+        const auto lead = [=](double s) { return 36'400'000 - static_cast<int64_t>(later(s)); };
+        const auto phase = [=](double s) {
+            const double slower = 0.23 * p * std::clamp((s - 0.6) / 2.0, 0.0, 1.0); // the scene loads
+            return 5'700'000 + static_cast<int64_t>(later(s) - slower);
+        };
+        Controller controller;
+        const StreamOutcome o = RunStream(controller, periodNs, 40.0, phase, lead);
+        INFO("period " << periodNs << ": explained " << o.explainedMs << " ms, gave up " << o.giveUps << " ("
+                       << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds << " s");
+        CHECK(o.giveUps == 0);
+        CHECK(o.lastState == State::Locked);
+    }
+}
+
+// The other side of it: leads that explain less than half a period take no period off the phase's move, so reports that
+// slide by more than the hold allows still end the hold as before, with and without such leads. (With leads that say more
+// than half a period a peer may gain one period of phase in the hold; the grid's own moves in it stay bounded.)
+TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        const double p = static_cast<double>(periodNs);
+        for (const double explained : {0.0, 0.4, 0.9})
+        {
+            const auto lead = [=](double s) {
+                return 36'400'000 - static_cast<int64_t>(explained * p * std::clamp((s - 0.5) / 0.5, 0.0, 1.0));
+            };
+            // 6 ms a second, never flat: more than the hold's 12 ms in it, whatever the leads say.
+            const auto phase = [](double s) { return 5'000'000 + static_cast<int64_t>(s * 6.0e6); };
+            Controller controller;
+            int64_t farthestNs = 0;
+            const StreamOutcome o =
+                RunStream(controller, periodNs, 11.0, phase, lead, [&](double, const Controller& c) {
+                    farthestNs = std::max(farthestNs, std::llabs(c.OffsetNs()));
+                });
+            INFO("period " << periodNs << ", leads explain " << explained << " of it: gave up " << o.giveUps << " ("
+                           << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds << " s, the grid moved up to "
+                           << farthestNs / 1e6 << " ms");
+            CHECK(o.giveUps == 1);
+            CHECK(farthestNs <= periodNs / 2 + 12'000'000);
+            if (explained < 0.5)
+            {
+                CHECK(o.firstGiveUpSeconds < 3.0); // without a period taken off
+            }
+        }
+    }
+}
+
 // v3f: a measured run at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
 // (the reports came in two groups 6 ms apart, and the median flipped between them), the full gain chased it at maxStep
 // (6.9 ms in 1 s), and the lock went round. When a lock breaks, the grid now moves at the locked loop's pace for
