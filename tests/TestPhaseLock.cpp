@@ -2117,7 +2117,8 @@ TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", 
             const auto lead = [=](double s) {
                 return 36'400'000 - static_cast<int64_t>(explained * p * std::clamp((s - 0.5) / 0.5, 0.0, 1.0));
             };
-            const auto phase = [](double s) { return 5'000'000 + static_cast<int64_t>(s * 2.5e6); };
+            // From near the target (1.5 ms), so that reaching it uses up little of the grid's own bound.
+            const auto phase = [](double s) { return 2'000'000 + static_cast<int64_t>(s * 2.5e6); };
             Controller controller;
             int64_t farthestNs = 0;
             const StreamOutcome o =
@@ -2136,6 +2137,28 @@ TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", 
                 CHECK(std::fabs(o.firstGiveUpSeconds - expected) < 0.5);
             }
         }
+    }
+}
+
+// Leads that explain less than a quarter of a period take no period off either, whatever their direction: here the phase
+// slides against them, and the hold ends as soon as it does without them.
+TEST_CASE("Phase lock's start-up hold gives leads that explain little no period", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod, kPeriod120})
+    {
+        const double p = static_cast<double>(periodNs);
+        const auto lead = [=](double s) {
+            return 36'400'000 - static_cast<int64_t>(0.15 * p * std::clamp((s - 0.5) / 0.5, 0.0, 1.0));
+        };
+        const auto phase = [](double s) { return 2'000'000 - static_cast<int64_t>(s * 2.5e6); };
+        Controller controller;
+        const StreamOutcome o = RunStream(controller, periodNs, 11.0, phase, lead);
+        const double expected = (12.0 - 0.15 * p / 1e6) / 2.5;
+        INFO("period " << periodNs << ": gave up " << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp) << ") at "
+                       << o.firstGiveUpSeconds << " s, expected " << expected);
+        CHECK(o.giveUps == 1);
+        CHECK(o.lastGiveUp == GiveUpReason::NoLock);
+        CHECK(std::fabs(o.firstGiveUpSeconds - expected) < 0.5);
     }
 }
 
