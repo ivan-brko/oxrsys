@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Session.h"
+#include "EncoderHang.h"
 #include "CompositionLayerAlpha.h"
 #include "CompositionOverlay.h"
 #include "Config.h"
@@ -188,7 +189,7 @@ Session::Session(Instance* instance, const GraphicsContext& graphicsContext)
 
 Session::~Session()
 {
-    if (Shutdown() != XR_SUCCESS)
+    if (!oxrsys::encoder_hang::TryToEnd([this] { return Shutdown() == XR_SUCCESS; }))
     {
         // xrDestroySession retains the Session on a bounded drain timeout.
         // Freeing it here would invalidate callbacks and app-device resources.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "LinkServer.h"
+#include "EncoderHang.h"
 #include "LinkHomeBridge.h"
 #include "LinkProtocol.h"
 #include "LinkTracking.h"
@@ -84,7 +85,7 @@ LinkServer::LinkServer(Role role, std::string homePath) : role_(role), homePath_
 
 LinkServer::~LinkServer()
 {
-    if (!Stop())
+    if (!encoder_hang::TryToEnd([this] { return Stop(); }))
         std::terminate();
 }
 
@@ -137,7 +138,7 @@ bool LinkServer::Stop(std::chrono::nanoseconds timeout)
             RuntimeStatus::SetWaitingForClient(false);
         }
     }
-    return encoder_.Shutdown(timeout);
+    return encoder_hang::DrainOrLeave(encoder_, timeout);
 }
 
 std::string LinkServer::GetClientName() const
@@ -472,6 +473,8 @@ void LinkServer::StartEncoder(const HomeTracking& stream)
         reduceSize_ = false;
     }
     frames_.Start();
+    if (!encoder_)
+        encoder_ = std::make_shared<VideoEncoder>();
     connected_.store(true);
     encodeThread_ = std::thread(&LinkServer::EncodeLoop, this, stream.codec, stream.limit, stream.legacy,
                                 stream.width, stream.height);
@@ -492,7 +495,7 @@ void LinkServer::Disconnect()
         encodeThread_.join();
     // On unplug, also release the encoder and any helper resources. During
     // xrEndSession the owner supplies the drain timeout in Stop instead.
-    if (running_.load() && !encoder_.Shutdown())
+    if (running_.load() && !encoder_hang::DrainOrLeave(encoder_, 500ms))
         spdlog::warn("Quest Link: encoder still draining after disconnect");
     encoderFailed_.store(false);
     frames_.Clear();
@@ -657,7 +660,15 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
             // Only take the latest source once USB can accept another picture.
             // Replacing an encoded P picture would break the reference chain.
             std::unique_lock lock(mutex_);
-            encoderReady_.wait(lock, [this] { return !pending_ || !connected_.load(); });
+            while (!encoderReady_.wait_for(lock, 250ms, [this] { return !pending_ || !connected_.load(); }))
+            {
+                if (encoder_hang::Hangs())
+                {
+                    RuntimeStatus::SetLastError(encoder_hang::kMessage);
+                    encoderFailed_.store(true);
+                    return;
+                }
+            }
             if (!connected_.load())
                 break;
             force = needKeyframe_;
@@ -700,12 +711,14 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
         if (initialize)
         {
             // encoder_input = "nv12" is for the OXRSys player's stream; Meta's Link decoder keeps BGRA input.
-            encoder_.SetQuestLinkEncoder(true);
+            encoder_->SetQuestLinkEncoder(true);
             if (size.width < 256 || size.height < 128 ||
-                !encoder_.Initialize(size.width, size.height, refreshHz_.load(), bitrate,
+                !encoder_->Initialize(size.width, size.height, refreshHz_.load(), bitrate,
                                      graphicsContext_, format))
             {
-                RuntimeStatus::SetLastError("Quest Link encoder could not start within the USB frame limit");
+                RuntimeStatus::SetLastError(encoder_hang::MayOpenSession()
+                                                ? "Quest Link encoder could not start within the USB frame limit"
+                                                : encoder_hang::kMessage);
                 encoderFailed_.store(true);
                 return;
             }
@@ -733,8 +746,8 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
             next->picture.SetRenderPose(frame.headOrientation, frame.headPosition,
                                         frame.source.left.fov, frame.source.right.fov);
         if (force)
-            encoder_.ForceKeyframe();
-        const bool submitted = encoder_.EncodeStereo(std::move(frame.source), frame.timestampNs,
+            encoder_->ForceKeyframe();
+        const bool submitted = encoder_->EncodeStereo(std::move(frame.source), frame.timestampNs,
             [next, codec, limit](const uint8_t* data, size_t length, bool, int64_t) {
                 next->picture.Append({data, length}, codec, limit);
             },

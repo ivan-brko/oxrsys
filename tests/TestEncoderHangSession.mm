@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// The runtime's VideoEncoder with an encoder that does not answer. VideoToolbox's session functions are defined in this file,
+// so the linker binds the runtime to these and no session of the Mac's encoder is opened. The pictures are made by the GPU as
+// usual. nm -u on this program must show no _VTCompressionSession function.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "EncoderHang.h"
+#include "VideoEncoder.h"
+
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace oxrsys;
+using namespace std::chrono_literals;
+
+namespace
+{
+struct FakeChip
+{
+    enum class Mode { Answers, Keeps, Blocks }; // Blocks: the encode call itself does not come back
+
+    struct Session
+    {
+        VTCompressionOutputCallback callback;
+        void* owner;
+    };
+    struct Picture
+    {
+        Session session;
+        void* cookie;
+    };
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    Mode mode = Mode::Answers;
+    std::map<const void*, Session> sessions;
+    std::vector<Picture> kept;
+    int created = 0, pictures = 0, properties = 0, completeCalls = 0, closed = 0;
+
+    static void Answer(const Picture& picture)
+    {
+        CMSampleBufferRef sample = nullptr; // no data: encoded, and nothing to send
+        CMSampleBufferCreateReady(kCFAllocatorDefault, nullptr, nullptr, 0, 0, nullptr, 0, nullptr, &sample);
+        picture.session.callback(picture.session.owner, picture.cookie, noErr, 0, sample);
+        if (sample != nullptr)
+        {
+            CFRelease(sample);
+        }
+    }
+
+    void GiveBack()
+    {
+        std::vector<Picture> all;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            mode = Mode::Answers;
+            all.swap(kept);
+        }
+        for (const Picture& picture : all)
+        {
+            Answer(picture);
+        }
+        changed.notify_all();
+    }
+
+    int Calls()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return created + pictures + properties + completeCalls + closed;
+    }
+
+    int Get(int FakeChip::*value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return this->*value;
+    }
+
+    void Set(Mode value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        mode = value;
+    }
+};
+
+FakeChip& Chip()
+{
+    static FakeChip* const chip = new FakeChip();
+    return *chip;
+}
+
+// Before the runtime reads its folder: the marker of these tests must never be the person's.
+const std::string kHome = [] {
+    const std::string home =
+        (std::filesystem::temp_directory_path() / ("oxrsys-hang-home-" + std::to_string(getpid()))).string();
+    std::filesystem::create_directories(home + "/Library/Application Support/OXRSys");
+    std::ofstream(home + "/Library/Application Support/OXRSys/oxrsys-runtime.toml") << "encoder_helper = \"off\"\n";
+    setenv("HOME", home.c_str(), 1);
+    return home;
+}();
+
+template <class Condition>
+bool WaitFor(Condition&& condition, std::chrono::milliseconds timeout = 5000ms)
+{
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    while (!condition())
+    {
+        if (std::chrono::steady_clock::now() >= end)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return true;
+}
+
+struct Stand
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    std::shared_ptr<std::atomic<int>> answers = std::make_shared<std::atomic<int>>(0);
+    std::weak_ptr<void> image;
+
+    GraphicsContext Graphics() const { return GraphicsContext::Metal((void*)device, (void*)queue); }
+
+    bool Start(VideoEncoder& encoder) const
+    {
+        return encoder.Initialize(128, 64, 60, 1, Graphics(), oxr::protocol::VideoCodec::H265);
+    }
+
+    FrameImageSource Eye() const
+    {
+        MTLTextureDescriptor* descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        FrameImageSource source = {};
+        source.image = std::shared_ptr<void>((void*)[device newTextureWithDescriptor:descriptor],
+                                             [](void* texture) { [(id)texture release]; });
+        source.sourceWidth = source.sourceHeight = source.imageWidth = source.imageHeight = 64;
+        return source;
+    }
+
+    bool Send(VideoEncoder& encoder)
+    {
+        FrameSource frame = {};
+        frame.left = Eye();
+        frame.right = Eye();
+        image = frame.left.image;
+        return encoder.EncodeStereo(std::move(frame), 1'000'000, [](const uint8_t*, size_t, bool, int64_t) {},
+                                    [answers = answers](const VideoEncoder::FrameMetrics&) { ++*answers; });
+    }
+};
+
+std::string Marker()
+{
+    return encoder_hang::MarkerPath(encoder_hang::MarkerDirectory());
+}
+
+// Whatever a test did: the next one starts with an encoder that answers.
+struct Recover
+{
+    ~Recover()
+    {
+        Chip().GiveBack();
+        WaitFor([] { return !encoder_hang::IsLate(); });
+    }
+};
+} // namespace
+
+extern "C"
+{
+OSStatus VTCopyVideoEncoderList(CFDictionaryRef, CFArrayRef* list)
+{
+    *list = (CFArrayRef)[@[@{
+        (NSString*)kVTVideoEncoderList_CodecType : @(kCMVideoCodecType_HEVC),
+        (NSString*)kVTVideoEncoderList_IsHardwareAccelerated : @YES,
+    }] retain];
+    return noErr;
+}
+
+OSStatus VTCompressionSessionCreate(CFAllocatorRef, int32_t, int32_t, CMVideoCodecType, CFDictionaryRef, CFDictionaryRef,
+                                    CFAllocatorRef, VTCompressionOutputCallback callback, void* owner,
+                                    VTCompressionSessionRef* session)
+{
+    CFMutableDictionaryRef object = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, nullptr, nullptr);
+    std::lock_guard<std::mutex> lock(Chip().mutex);
+    ++Chip().created;
+    Chip().sessions[object] = {callback, owner};
+    *session = (VTCompressionSessionRef)object;
+    return noErr;
+}
+
+OSStatus VTCompressionSessionPrepareToEncodeFrames(VTCompressionSessionRef)
+{
+    return noErr;
+}
+
+OSStatus VTSessionSetProperty(VTSessionRef, CFStringRef, CFTypeRef)
+{
+    std::lock_guard<std::mutex> lock(Chip().mutex);
+    ++Chip().properties;
+    return noErr;
+}
+
+OSStatus VTSessionCopyProperty(VTSessionRef, CFStringRef key, CFAllocatorRef, void* value)
+{
+    if (!CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder))
+    {
+        return kVTPropertyNotSupportedErr;
+    }
+    *static_cast<CFBooleanRef*>(value) = (CFBooleanRef)CFRetain(kCFBooleanTrue);
+    return noErr;
+}
+
+OSStatus VTCompressionSessionEncodeFrame(VTCompressionSessionRef session, CVImageBufferRef, CMTime, CMTime, CFDictionaryRef,
+                                         void* cookie, VTEncodeInfoFlags*)
+{
+    FakeChip& chip = Chip();
+    std::unique_lock<std::mutex> lock(chip.mutex);
+    ++chip.pictures;
+    const FakeChip::Picture picture{chip.sessions.at(session), cookie};
+    if (chip.mode == FakeChip::Mode::Keeps)
+    {
+        chip.kept.push_back(picture);
+        return noErr;
+    }
+    chip.changed.wait(lock, [&] { return chip.mode != FakeChip::Mode::Blocks; });
+    lock.unlock();
+    FakeChip::Answer(picture);
+    return noErr;
+}
+
+OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef, CMTime)
+{
+    FakeChip& chip = Chip();
+    std::unique_lock<std::mutex> lock(chip.mutex);
+    ++chip.completeCalls;
+    chip.changed.wait(lock, [&] { return chip.kept.empty() && chip.mode != FakeChip::Mode::Blocks; });
+    return noErr;
+}
+
+void VTCompressionSessionInvalidate(VTCompressionSessionRef)
+{
+    std::lock_guard<std::mutex> lock(Chip().mutex);
+    ++Chip().closed;
+}
+}
+
+TEST_CASE("After a hang the encoder is asked for nothing more, and the application can go on", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        for (const FakeChip::Mode mode : {FakeChip::Mode::Keeps, FakeChip::Mode::Blocks})
+        {
+            INFO("the encode call " << (mode == FakeChip::Mode::Blocks ? "blocks" : "returns"));
+            Recover recover;
+            Stand stand;
+            const int createdBefore = Chip().Get(&FakeChip::created);
+            auto encoder = std::make_shared<VideoEncoder>();
+            REQUIRE(stand.Start(*encoder));
+            REQUIRE(Chip().Get(&FakeChip::created) == createdBefore + 1); // the stand-in, not the Mac's encoder
+            REQUIRE(encoder->EncoderHelperPid() == -1);
+            Chip().Set(mode);
+            const int before = Chip().Get(&FakeChip::pictures);
+            REQUIRE(stand.Send(*encoder));
+            REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+            REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+            CHECK(std::filesystem::exists(Marker()));
+
+            const int calls = Chip().Calls();
+            const auto started = std::chrono::steady_clock::now();
+            CHECK_FALSE(stand.Send(*encoder));
+            encoder->SetBitrate(2);
+            CHECK_FALSE(encoder->FlushPendingFrames());
+            {
+                VideoEncoder another;
+                CHECK_FALSE(stand.Start(another));
+                CHECK_FALSE(another.InitializeFrom(encoder->GetSessionSettings(), stand.Graphics()));
+            } // and its destructor does not wait or end the process
+            CHECK_FALSE(encoder->Shutdown());
+            CHECK_FALSE(stand.image.expired());
+            CHECK(encoder_hang::DrainOrLeave(encoder, 500ms));
+            CHECK(encoder == nullptr);
+            CHECK(stand.image.expired()); // the application may destroy its images
+            CHECK(std::chrono::steady_clock::now() - started < 1s);
+            CHECK(Chip().Calls() == calls);
+            CHECK(*stand.answers == 0);
+
+            // It was only very slow.
+            Chip().GiveBack();
+            CHECK(WaitFor([&] { return *stand.answers == 1; }));
+            CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
+            CHECK_FALSE(std::filesystem::exists(Marker()));
+            VideoEncoder next;
+            CHECK(stand.Start(next));
+            CHECK(next.Shutdown());
+            [stand.queue release];
+        }
+    }
+}
+
+TEST_CASE("An encoder that is closed while it hangs is left behind after 2 s", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto encoder = std::make_shared<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures), closedBefore = Chip().Get(&FakeChip::closed);
+        REQUIRE(stand.Send(*encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+
+        const auto started = std::chrono::steady_clock::now();
+        CHECK_FALSE(encoder_hang::DrainOrLeave(encoder, 200ms)); // not a hang yet: kept for another try
+        REQUIRE(encoder != nullptr);
+        CHECK(encoder_hang::TryToEnd([&] { return encoder_hang::DrainOrLeave(encoder, 500ms); }));
+        CHECK(encoder == nullptr);
+        CHECK(std::chrono::steady_clock::now() - started >= 1900ms);
+        CHECK(Chip().Get(&FakeChip::closed) == closedBefore);
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("A late picture holds up the end of its session, and the session ends in order", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        VideoEncoder encoder;
+        REQUIRE(stand.Start(encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::IsLate(); }));
+        const int calls = Chip().Calls();
+        CHECK_FALSE(encoder.Shutdown(100ms));
+        CHECK(Chip().Calls() == calls); // neither CompleteFrames nor Invalidate beside a late picture
+        CHECK_FALSE(encoder_hang::Hangs());
+        Chip().GiveBack();
+        CHECK(encoder.Shutdown(5s));
+        CHECK(*stand.answers == 1);
+        CHECK_FALSE(std::filesystem::exists(Marker()));
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("The marker of another run stops a new session until it is deleted", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Stand stand;
+        encoder_hang::WriteMarker(encoder_hang::MarkerDirectory(), encoder_hang::BootId());
+        const int calls = Chip().Calls();
+        VideoEncoder encoder;
+        CHECK_FALSE(stand.Start(encoder));
+        CHECK(Chip().Calls() == calls);
+        std::filesystem::remove(Marker());
+        CHECK(stand.Start(encoder));
+        CHECK(encoder.Shutdown());
+        [stand.queue release];
+    }
+}

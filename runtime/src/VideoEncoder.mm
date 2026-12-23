@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #import "VideoEncoder.h"
+#import "EncoderHang.h"
 #import "Config.h"
 #import "EncoderHelperClient.h"
 #import "EncoderPathPolicy.h"
@@ -58,9 +59,21 @@ struct EncodeFrameContext
     VideoEncoder::FrameMetrics metrics;
     oxr::protocol::VideoCodec codec = oxr::protocol::VideoCodec::H265;
     size_t slotIndex = 0;
+    uint64_t hangNumber = 0; // EncoderHang.h: while the hardware encoder has the picture
     Clock::time_point encodeStart;
     Clock::time_point encodeSubmitFinished;
 };
+
+// EncoderHang.h, for this process.
+bool EncoderHangs()
+{
+    return oxrsys::encoder_hang::Hangs();
+}
+
+bool EncoderIsLate()
+{
+    return oxrsys::encoder_hang::IsLate();
+}
 
 class ScopedDrainLease
 {
@@ -238,6 +251,10 @@ void FinalizeEncodeFrame(EncodeFrameContext* context, bool frameDropped)
         return;
     }
 
+    if (context->hangNumber != 0)
+    {
+        oxrsys::encoder_hang::ProcessWatch().Answered(context->hangNumber, oxrsys::encoder_hang::NowNs(), !frameDropped);
+    }
     auto now = Clock::now();
     context->metrics.frameDropped = frameDropped;
     context->metrics.callbackLatencyMs = ToMilliseconds(now - context->encodeSubmitFinished);
@@ -896,10 +913,11 @@ VideoEncoder::VideoEncoder() = default;
 
 VideoEncoder::~VideoEncoder()
 {
-    if (!Shutdown())
+    if (!oxrsys::encoder_hang::TryToEnd([this] { return Shutdown(); }))
     {
-        // A timed-out public shutdown retains this object for retry. Reaching
-        // the destructor would otherwise free memory still captured by Metal
+        // A timed-out public shutdown retains this object for retry, and an
+        // owner leaves a hanging one behind (DrainOrLeave). Reaching the
+        // destructor would otherwise free memory still captured by Metal
         // or VideoToolbox callbacks, which is never a recoverable state.
         std::terminate();
     }
@@ -949,6 +967,12 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     if (!Shutdown())
     {
         spdlog::error("VideoEncoder: Previous encoder generation did not drain");
+        return false;
+    }
+    // Before anything asks VideoToolbox: no session of any kind beside a hanging one.
+    if (!forceSoftwareForTesting_ && !oxrsys::encoder_hang::MayOpenSession())
+    {
+        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder does not answer");
         return false;
     }
     if (!callbackDrain_.Reset())
@@ -1482,7 +1506,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         }
     }
     {
-        std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
+        std::lock_guard<std::timed_mutex> sessionLock(videoToolboxSessionMutex_);
         videoToolbox_.session = compressionSession;
     }
 
@@ -1861,6 +1885,8 @@ void VideoEncoder::OnHelperDied()
     // parameter sets (e.g. switching cleanly from helper Main10 to software Main).
     helperTenBitActive_.store(false, std::memory_order_release);
     forceKeyframe_.store(true);
+    // Not onto the in-process session when the helper ended because the hardware hangs.
+    oxrsys::encoder_hang::ProcessWatch().HelperEnded(oxrsys::encoder_hang::NowNs());
     ReclaimHelperFrames("encoder helper died");
 }
 
@@ -1898,6 +1924,54 @@ void VideoEncoder::ReclaimInProcessFrames(const char* reason)
     {
         FinalizeEncodeFrame(context, true);
     }
+}
+
+void VideoEncoder::ReleaseFrameSources()
+{
+    // A picture leaves its map, under the same lock, before anything finalizes it, so none of these can go meanwhile.
+    std::vector<FrameSource> sources;
+    {
+        std::lock_guard<std::mutex> lock(helperContextMutex_);
+        for (const auto& entry : helperContexts_)
+        {
+            sources.push_back(std::exchange(static_cast<EncodeFrameContext*>(entry.second)->frameSource, {}));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(inProcessContextMutex_);
+        for (const auto& entry : inProcessContexts_)
+        {
+            sources.push_back(std::exchange(static_cast<EncodeFrameContext*>(entry.second)->frameSource, {}));
+        }
+    }
+}
+
+bool VideoEncoder::LockSession(std::unique_lock<std::timed_mutex>& lock)
+{
+    for (int i = 0; i < 50; ++i)
+    {
+        if (lock.try_lock_for(std::chrono::milliseconds(100)))
+        {
+            return true;
+        }
+        if (EncoderHangs())
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool VideoEncoder::PicturesInHelper()
+{
+    std::lock_guard<std::mutex> lock(helperContextMutex_);
+    return !helperContexts_.empty();
+}
+
+bool VideoEncoder::PicturesInSession()
+{
+    std::lock_guard<std::mutex> lock(inProcessContextMutex_);
+    return !inProcessContexts_.empty();
 }
 
 bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
@@ -1963,6 +2037,18 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
     // calls retain a lease until they either return or transfer it to their
     // Metal/VideoToolbox callback context.
     callbackDrain_.Stop();
+    // Wait for the helper's pictures: stopping it kills it, and that must not happen while the hardware hangs. For the same
+    // reason nothing asks this process' session to complete or end while a picture is late in it.
+    while (!EncoderHangs() && Clock::now() < deadline &&
+           (PicturesInHelper() || (PicturesInSession() && EncoderIsLate())))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (PicturesInHelper() || (PicturesInSession() && EncoderIsLate()))
+    {
+        spdlog::warn("VideoEncoder: not closed, the encoder has not given back every picture");
+        return false;
+    }
     // Stop the helper before the VideoToolbox drain so no new frame is submitted
     // to it, and so frames in flight to it release their slots and drain leases.
     StopHelper();
@@ -1981,7 +2067,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                 // already entered finish before invalidation.
                 VTCompressionSessionRef compressionSession = nullptr;
                 {
-                    std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
+                    std::lock_guard<std::timed_mutex> sessionLock(videoToolboxSessionMutex_);
                     compressionSession =
                         (VTCompressionSessionRef)videoToolbox_.session;
                     videoToolbox_.session = nullptr;
@@ -2008,6 +2094,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                 return sessionShutdownComplete_;
             }))
         {
+            EncoderHangs(); // counts the time
             spdlog::warn("VideoEncoder: VideoToolbox session drain timed out");
             return false;
         }
@@ -2140,11 +2227,19 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true)
     {
+        if (EncoderIsLate())
+        {
+            return false;
+        }
         // Retain under the lock, complete outside it: CompleteFrames blocks and would otherwise
         // stall a concurrent EncodeFrame.
         VTCompressionSessionRef compressionSession = nullptr;
         {
-            std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
+            std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::defer_lock);
+            if (!LockSession(sessionLock))
+            {
+                return false;
+            }
             compressionSession = (VTCompressionSessionRef)videoToolbox_.session;
             if (compressionSession != nullptr)
             {
@@ -2206,9 +2301,13 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
     {
         return false;
     }
+    if (EncoderHangs())
     {
-        std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
-        if (videoToolbox_.session == nullptr)
+        return false;
+    }
+    {
+        std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::defer_lock);
+        if (!LockSession(sessionLock) || videoToolbox_.session == nullptr)
         {
             return false;
         }
@@ -2802,6 +2901,12 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             return;
         }
 
+        if (EncoderHangs())
+        {
+            FinalizeEncodeFrame(context, true);
+            return;
+        }
+
         context->metrics.gpuCopyMs = ToMilliseconds(copyDone - context->encodeStart);
         this->RecordOverlayGpuTime(overlaysDrawn,
                                    (commandBuffer.GPUEndTime - commandBuffer.GPUStartTime) * 1000.0);
@@ -2830,6 +2935,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             const uint32_t slot = (uint32_t)context->slotIndex;
             context->metrics.encodeSubmitMs = 0.0;
             context->encodeSubmitFinished = Clock::now();
+            context->hangNumber = oxrsys::encoder_hang::ProcessWatch().Submitted(oxrsys::encoder_hang::NowNs());
             {
                 std::lock_guard<std::mutex> lock(this->helperContextMutex_);
                 this->helperContexts_[cookie] = context;
@@ -2879,10 +2985,11 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             // Shutdown detaches and invalidates the VT session under the same
             // lock. Recheck after locking so a Metal completion racing teardown
             // cannot submit through a released VTCompressionSessionRef.
-            std::lock_guard<std::mutex> sessionLock(this->videoToolboxSessionMutex_);
+            std::unique_lock<std::timed_mutex> sessionLock(this->videoToolboxSessionMutex_, std::defer_lock);
+            const bool locked = this->LockSession(sessionLock);
             VTCompressionSessionRef compressionSession =
-                (VTCompressionSessionRef)this->videoToolbox_.session;
-            if (this->shuttingDown_.load() || compressionSession == nullptr)
+                locked ? (VTCompressionSessionRef)this->videoToolbox_.session : nullptr;
+            if (this->shuttingDown_.load() || EncoderHangs() || compressionSession == nullptr)
             {
                 context->encodeSubmitFinished = Clock::now();
                 failedContext = context;
@@ -2907,6 +3014,10 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 const auto submitReady = Clock::now();
                 context->metrics.encodeSubmitMs = ToMilliseconds(submitReady - submitStart);
                 context->encodeSubmitFinished = submitReady;
+                if (this->inProcessSessionHardware_) // a software session may keep pictures back until it is flushed
+                {
+                    context->hangNumber = oxrsys::encoder_hang::ProcessWatch().Submitted(oxrsys::encoder_hang::NowNs());
+                }
                 {
                     std::lock_guard<std::mutex> contextLock(this->inProcessContextMutex_);
                     this->inProcessContexts_[cookie] = context;
@@ -3187,11 +3298,20 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
 {
     @autoreleasepool
     {
+        if (EncoderIsLate())
+        {
+            spdlog::warn("VideoEncoder: bitrate not changed to {} Mbps: the encoder does not answer", bitrateMbps);
+            return;
+        }
         bool notifyHelper = false;
         OSStatus status = noErr;
         uint32_t previousBitrateMbps = 0;
         {
-            std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
+            std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::defer_lock);
+            if (!LockSession(sessionLock))
+            {
+                return;
+            }
             VTCompressionSessionRef compressionSession =
                 (VTCompressionSessionRef)videoToolbox_.session;
             if (compressionSession == nullptr || bitrateMbps == bitrateMbps_)
