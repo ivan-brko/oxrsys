@@ -2042,6 +2042,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                     VTCompressionSessionInvalidate(compressionSession);
                     CFRelease(compressionSession);
                     watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
+                    EncoderHangs(); // takes the marker away if that was a hang: nobody else may ask again
                 }
                 ReclaimInProcessFrames("VideoToolbox session invalidated");
                 {
