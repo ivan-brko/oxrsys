@@ -27,6 +27,7 @@ namespace
 
 constexpr int64_t kPeriod = 11'111'111; // 90 Hz on the Mac's grid
 constexpr int64_t kPeriod120 = 8'333'333;
+constexpr int64_t kPeriod72 = 13'888'889;
 
 struct Scenario
 {
@@ -2074,7 +2075,7 @@ TEST_CASE("Phase lock rebases no_lock by the period a lead hold went round", "[p
 TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most of a period at once", "[phase-lock]")
 {
     const auto ramp = [](double s, double from, double length) { return std::clamp((s - from) / length, 0.0, 1.0); };
-    for (int64_t periodNs : {kPeriod, kPeriod120})
+    for (int64_t periodNs : {kPeriod72, kPeriod, kPeriod120})
     {
         for (const bool goesBack : {false, true})
         {
@@ -2109,7 +2110,7 @@ TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most o
 // no other rule is there first, and the phase is never flat.
 TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", "[phase-lock]")
 {
-    for (int64_t periodNs : {kPeriod, kPeriod120})
+    for (int64_t periodNs : {kPeriod72, kPeriod, kPeriod120})
     {
         const double p = static_cast<double>(periodNs);
         for (const double explained : {0.0, 0.3, 0.9})
@@ -2144,7 +2145,7 @@ TEST_CASE("Phase lock's start-up hold still ends for a phase that slides away", 
 // slides against them, and the hold ends as soon as it does without them.
 TEST_CASE("Phase lock's start-up hold gives leads that explain little no period", "[phase-lock]")
 {
-    for (int64_t periodNs : {kPeriod, kPeriod120})
+    for (int64_t periodNs : {kPeriod72, kPeriod, kPeriod120})
     {
         const double p = static_cast<double>(periodNs);
         const auto lead = [=](double s) {
