@@ -294,7 +294,11 @@ bool Controller::TrackHold(int64_t frameNs, int64_t phaseNs, int64_t periodNs)
         {
             movedNs -= periods * periodNs;
         }
-        if (std::llabs(movedNs) > settings_.holdAllowanceNs)
+        // Nor may a period hide a slide: the short way round is at most half a period and what the pipeline adds, so in the
+        // start-up hold the phase itself stays within the allowance when a period is taken off.
+        const bool slid = holdKind_ == HoldKind::Start && shortWay &&
+                          std::llabs(holdPhaseNs_ - holdFirstPhaseNs_) > settings_.holdAllowanceNs;
+        if (slid || std::llabs(movedNs) > settings_.holdAllowanceNs)
         {
             GiveUp(GiveUpReason::NoLock, frameNs);
             return true;

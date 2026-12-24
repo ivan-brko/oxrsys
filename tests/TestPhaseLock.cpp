@@ -2226,6 +2226,34 @@ TEST_CASE("Phase lock's start-up hold gives leads that explain little no period"
     }
 }
 
+// Nor may the leads hide such a slide. Here they explain 0.3 of a period, and the phase slides 14 ms the other way, more
+// than any start-up ramp: together that looks like a wake followed the short way round, but the phase itself has left the
+// hold's 12 ms. Then it stands still, so that a hold that let it pass would take the moved grid for its new reference.
+TEST_CASE("Phase lock's start-up hold ends for a slide against the leads too", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod72, kPeriod, kPeriod120})
+    {
+        for (const double direction : {1.0, -1.0})
+        {
+            const double p = static_cast<double>(periodNs);
+            const auto lead = [=](double s) {
+                return 36'400'000 - static_cast<int64_t>(direction * 0.3 * p * std::clamp((s - 0.5) / 0.5, 0.0, 1.0));
+            };
+            const auto phase = [=](double s) { // from the packages' aim, 2.5 ms a second for 5.6 s
+                return 3'500'000 - static_cast<int64_t>(direction * std::min(s, 5.6) * 2.5e6);
+            };
+            Controller controller(Settings{.targetNs = 1'500'000, .targetExtraNs = 2'000'000, .targetFixed = true});
+            const StreamOutcome o = RunStream(controller, periodNs, 20.0, phase, lead);
+            INFO("period " << periodNs << ", direction " << direction << ": gave up " << o.giveUps << " ("
+                           << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds << " s, the grid moved "
+                           << static_cast<double>(controller.OffsetNs()) / 1e6 << " ms");
+            CHECK(o.giveUps == 1);
+            CHECK(o.lastGiveUp == GiveUpReason::NoLock);
+            CHECK(std::fabs(o.firstGiveUpSeconds - 12.0 / 2.5) < 0.5);
+        }
+    }
+}
+
 // v3f: a measured run at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
 // (the reports came in two groups 6 ms apart, and the median flipped between them), the full gain chased it at maxStep
 // (6.9 ms in 1 s), and the lock went round. When a lock breaks, the grid now moves at the locked loop's pace for
