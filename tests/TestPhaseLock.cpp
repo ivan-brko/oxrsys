@@ -2104,6 +2104,69 @@ TEST_CASE("Phase lock's start-up hold rides out a wake lead that falls by most o
     }
 }
 
+// The same start as two logs have it: the villa on 24 December, worn, with the settings of the packages (aim 3.5 ms), at
+// 08:44:18 and at 08:58:05. Once a second the log gives the median error, the grid's offset and the lead; the phase is
+// aim + error + offset: 4.86, 3.28, 2.59, 1.20 ms and 8.05, 3.00, 1.67 ms. So the phase went 3.7 and 6.4 ms earlier while the
+// leads said 8.4 and 5.6 ms later, 12.07 and 12.01 ms between them, and no_lock gave up in the last of these seconds.
+// Assumed, not in the logs: a straight line between the seconds, a still phase before the first one, and after the
+// give-up, where the logs have no error any more, a phase that goes with the lead.
+TEST_CASE("Phase lock's start-up hold rides out the starts of the villa on 24 December", "[phase-lock]")
+{
+    struct Point
+    {
+        double s;
+        double leadMs;
+        double phaseMs; // up to gaveUp
+    };
+    struct Start
+    {
+        const char* name;
+        double gaveUp; // seconds after the first report
+        std::vector<Point> points;
+    };
+    const std::vector<Start> starts = {
+        {"08:44:18", 3.20,
+         {{0.0, 35.89, 4.86}, {0.18, 35.40, 4.86}, {1.19, 26.87, 3.28}, {2.19, 26.74, 2.59}, {3.20, 26.99, 1.20},
+          {4.21, 26.37, 0}, {5.22, 25.02, 0}, {6.22, 23.59, 0}, {7.22, 22.61, 0}, {8.23, 22.56, 0}, {9.23, 22.34, 0},
+          {10.23, 21.82, 0}, {11.24, 21.43, 0}, {14.27, 21.46, 0}, {20.33, 21.78, 0}, {26.38, 21.73, 0}}},
+        {"08:58:05", 2.23,
+         {{0.0, 30.43, 8.05}, {0.21, 29.78, 8.05}, {1.22, 25.15, 3.00}, {2.23, 24.16, 1.67}, {3.24, 23.36, 0},
+          {4.24, 22.95, 0}, {5.25, 22.56, 0}, {6.25, 22.18, 0}, {8.27, 22.06, 0}, {10.27, 22.04, 0}, {24.36, 21.75, 0}}}};
+    for (const Start& start : starts)
+    {
+        const std::vector<Point>& points = start.points;
+        const auto between = [&](double s, double Point::*value) {
+            for (size_t i = 1; i < points.size(); ++i)
+            {
+                if (s <= points[i].s)
+                {
+                    const double share = (s - points[i - 1].s) / (points[i].s - points[i - 1].s);
+                    return points[i - 1].*value + share * (points[i].*value - points[i - 1].*value);
+                }
+            }
+            return points.back().*value;
+        };
+        const double lastPhaseMs = between(start.gaveUp, &Point::phaseMs);
+        const double lastLeadMs = between(start.gaveUp, &Point::leadMs);
+        const auto lead = [&](double s) { return static_cast<int64_t>(between(s, &Point::leadMs) * 1e6); };
+        const auto phase = [&](double s) {
+            const double ms = s <= start.gaveUp ? between(s, &Point::phaseMs)
+                                                : lastPhaseMs + lastLeadMs - between(s, &Point::leadMs);
+            return static_cast<int64_t>(ms * 1e6);
+        };
+        Controller controller(Settings{.targetNs = 1'500'000, .targetExtraNs = 2'000'000, .targetFixed = true});
+        double mostExplained = 0.0;
+        const StreamOutcome o = RunStream(controller, kPeriod, 40.0, phase, lead, [&](double s, const Controller& c) {
+            mostExplained = s < start.gaveUp ? std::max(mostExplained, static_cast<double>(c.ExplainedNs())) : mostExplained;
+        });
+        INFO(start.name << ": explained up to " << mostExplained / 1e6 << " ms before " << start.gaveUp << " s, gave up "
+                        << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds << " s");
+        CHECK(mostExplained > 5.0e6); // as in the logs (9.1 and 6.3 ms), or this tests nothing
+        CHECK(o.giveUps == 0);
+        CHECK(o.lastState == State::Locked);
+    }
+}
+
 // The other side of it. Reports that slide by more than the hold allows still end it (no_lock), also when the leads explain
 // a part of it in the same direction: no period is taken off then. Where they explain nearly a period, the grid's own
 // bound is there first (budget). 2.5 ms a second: the lock follows that locked, so that
