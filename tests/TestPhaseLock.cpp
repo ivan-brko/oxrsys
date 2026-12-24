@@ -2254,6 +2254,32 @@ TEST_CASE("Phase lock's start-up hold ends for a slide against the leads too", "
     }
 }
 
+// But a wake that moves slowly is followed as it goes, all of it told by the leads: no period is taken off and nothing
+// slid, however far the phase itself went. (Found in review: a guard without this held only for a wake that comes later.)
+TEST_CASE("Phase lock's start-up hold follows a wake that moves slowly, either way", "[phase-lock]")
+{
+    for (int64_t periodNs : {kPeriod72, kPeriod, kPeriod120})
+    {
+        for (const double wakeMs : {-13.0, -10.0, 10.0, 13.0})
+        {
+            for (const double picturesMs : {0.0, 3.0}) // the pictures come that much later within the first second
+            {
+                const auto later = [=](double s) { return wakeMs * 1e6 * std::clamp((s - 0.5) / 3.0, 0.0, 1.0); };
+                const auto lead = [=](double s) { return 24'000'000 - static_cast<int64_t>(later(s)); };
+                const auto phase = [=](double s) {
+                    return 5'700'000 + static_cast<int64_t>(later(s) - picturesMs * 1e6 * std::clamp(s - 0.6, 0.0, 1.0));
+                };
+                Controller controller(Settings{.targetNs = 1'500'000, .targetExtraNs = 2'000'000, .targetFixed = true});
+                const StreamOutcome o = RunStream(controller, periodNs, 20.0, phase, lead);
+                INFO("period " << periodNs << ", wake " << wakeMs << " ms, pictures " << picturesMs << " ms: gave up "
+                               << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds
+                               << " s");
+                CHECK(o.giveUps == 0);
+            }
+        }
+    }
+}
+
 // v3f: a measured run at 61 s (120 Hz): a locked lock saw its reports' median jump by a few ms for a few tenths of a second
 // (the reports came in two groups 6 ms apart, and the median flipped between them), the full gain chased it at maxStep
 // (6.9 ms in 1 s), and the lock went round. When a lock breaks, the grid now moves at the locked loop's pace for
