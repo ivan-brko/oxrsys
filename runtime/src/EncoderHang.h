@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 
 // The Mac's hardware encoder can stop answering for good ("PIPE HANG" in the kernel log). On 23 December 2026 a process ended
@@ -19,6 +22,13 @@
 // rate, no new session by any way, and it does not close the hanging session or its helper either. The application goes on and
 // can save its work; only its end is held back until holdNs after the hang. If the pictures come back after all, the session
 // that is open goes on, but this process opens no other one until it ends: one that was left behind may still be open.
+//
+// There is one place for a session of the hardware encoder in the process (class Place). A session is made, used and closed
+// only by who has it, so that no session can be opened beside another one whose hang comes a moment later. While the place is
+// taken a thread of its own looks every 100 ms. So a hang is told and marked also when no picture comes any more: during the
+// setup, while a session closes, after the headset has gone. This has a price: if macOS loses a picture while the Mac sleeps,
+// that is a hang 2 s after waking, also with no headset there, and the marker stops every start until the Mac is restarted.
+// That is the safe side. The time asleep itself does not count (NowNs).
 namespace oxrsys::encoder_hang
 {
 struct Settings
@@ -46,7 +56,7 @@ public:
         {
             Restart(nowNs);
         }
-        pictures_.insert(++last_);
+        pictures_.insert(++last_); // the setup and the closing of a session count as one picture each
         return last_;
     }
 
@@ -72,7 +82,7 @@ public:
             if (pictures_.empty() && !failed_)
             {
                 hung_ = false;
-                change_ = Change::Over;
+                over_ = true;
             }
         }
     }
@@ -81,7 +91,50 @@ public:
     void OpenNoMore() { openNoMore_ = true; }
     bool OpensNoMore() const { return openNoMore_; }
     // Only for a test program that has several hangs in one process.
-    void ForgetForTesting() { openNoMore_ = false; }
+    void ForgetForTesting()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        openNoMore_ = false;
+        place_ = 0;
+        placeKept_ = false;
+    }
+
+    // Who has the one place for a hardware session (class Place). TakePlace: 0 when somebody has it.
+    uint64_t TakePlace()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (place_ != 0)
+        {
+            return 0;
+        }
+        place_ = ++lastPlace_;
+        return place_;
+    }
+    // True while number may give the place back: it has it, and nothing was left behind.
+    bool MayFreePlace(uint64_t number)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return number != 0 && place_ == number && !placeKept_;
+    }
+    void FreePlace(uint64_t number)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (number != 0 && place_ == number && !placeKept_)
+        {
+            place_ = 0;
+        }
+    }
+    // Something was left behind: whoever has the place has it for good.
+    void KeepPlace()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        placeKept_ = place_ != 0;
+    }
+    bool PlaceTaken()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return place_ != 0;
+    }
 
     // Looks at the time. True when the encoder hangs.
     bool Hung(int64_t nowNs)
@@ -118,11 +171,35 @@ public:
         return hung_ && !pictures_.empty() ? std::max<int64_t>(0, settings_.holdNs - (nowNs - hungAtNs_)) : 0;
     }
 
-    // The last change that nobody has taken yet, once.
+    // For the end of the process: the newest picture, setup or closing so far.
+    uint64_t Newest()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_;
+    }
+    // True while it is open whether the hardware hangs: the place is taken, one of the pictures up to newest is out, and it is
+    // not a hang yet. Ends after 2 s for each of them at the latest.
+    bool Undecided(uint64_t newest, int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
+        return place_ != 0 && !hung_ && !pictures_.empty() && *pictures_.begin() <= newest;
+    }
+    bool Outstanding()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !pictures_.empty();
+    }
+
+    // What nobody has told yet, each once and the hang first: it is told also when it is over by then.
     Change TakeChange()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return std::exchange(change_, Change::None);
+        if (std::exchange(hangToTell_, false))
+        {
+            return Change::Hung;
+        }
+        return std::exchange(over_, false) ? Change::Over : Change::None;
     }
 
 private:
@@ -152,7 +229,8 @@ private:
         openNoMore_ = true;
         failed_ = false;
         hungAtNs_ = nowNs;
-        change_ = Change::Hung;
+        hangToTell_ = true;
+        over_ = false;
     }
 
     const Settings settings_;
@@ -164,7 +242,11 @@ private:
     int64_t hungAtNs_ = 0;
     bool hung_ = false;
     bool failed_ = false;
-    Change change_ = Change::None;
+    bool hangToTell_ = false;
+    bool over_ = false;
+    uint64_t place_ = 0; // who has it
+    uint64_t lastPlace_ = 0;
+    bool placeKept_ = false;
     std::atomic<bool> openNoMore_{false};
 };
 
@@ -250,12 +332,14 @@ inline constexpr const char* kMessage =
 
 // This process' watch. Never destroyed: callbacks may still come while the process ends.
 Watch& ProcessWatch();
-// Nanoseconds that do not go on while the Mac sleeps.
+// Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
 int64_t NowNs();
 // How long the Mac has slept since its start.
 int64_t SleptNs();
 // Watch::Submitted and Watch::Answered of this process' watch, with the log line about a sleep.
 uint64_t PictureIn();
+// Only for tests: called at the start of PictureIn, when the picture is no longer to be stopped and nobody can see it yet.
+std::atomic<void (*)()>& PictureInHookForTesting();
 void PictureOut(uint64_t number, bool encoded);
 // Another value after each start of the Mac; empty when macOS does not tell. Not the time of the start: that value moves when
 // the clock is set.
@@ -266,20 +350,81 @@ std::string BootId();
 // session that was left behind may still be open, and another process would open one beside it.
 std::string MarkerPath(const std::string& directory);
 bool MarkerCounts(const std::string& directory, const std::string& bootId);
+// Written beside the old one and put in its place, so that nobody ever reads half of it.
 void WriteMarker(const std::string& directory, const std::string& bootId);
 
 // Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: one line.
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
 // False when a session must not be opened now: hung, a picture is late, or the marker counts. After a hang in this process, or
-// after LeftBehind, never again true for this watch.
+// after LeftBehind, never again true for this watch. It does not ask whether the place is taken: who has it asks this again.
 bool MayOpenSession(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
 // An encoder session that did not close stays open in memory: one log line, this library stays loaded for its callbacks, and
-// this process opens no other session.
+// this process opens no other session. Before its owner goes on.
 void LeftBehind(Watch& watch);
 // The last try of a destructor: whatever has not drained by now is left behind, hang or not.
 std::atomic<bool>& LastTry();
-// For the end of the process: returns when no picture is in the encoder any more or the time to hold is over.
+// For the end of the process: waits until it is clear whether the hardware hangs, when something is out and the place is taken
+// (up to 2 s). Then returns when no picture is in the encoder any more or the time to hold is over.
 void HoldBeforeEnd(Watch& watch);
+
+// The one place for a session of the hardware encoder, with the thread that looks while it is taken. Any thread.
+class Place
+{
+public:
+    // mayOpen is asked when the place is had; look is called every interval until it is given back, and once more after that
+    // thread has ended. look may take no lock of who gives back.
+    Place(Watch& watch, std::function<bool()> mayOpen, std::function<void()> look,
+          std::chrono::milliseconds interval = std::chrono::milliseconds(100))
+        : watch_(watch), mayOpen_(std::move(mayOpen)), look_(std::move(look)), interval_(interval)
+    {
+    }
+    ~Place() { StopLooking(); }
+
+    // 0: no session may be opened. Otherwise the number for GiveBack.
+    uint64_t Take();
+    // After the session is closed, or when none was made. The thread has ended before the place is free. Without effect with
+    // another number and after LeftBehind: then the place stays taken and the thread goes on looking.
+    void GiveBack(uint64_t number);
+    // Ends the thread and waits for it: at the end of the process, before what it uses is destroyed.
+    void StopLooking();
+
+private:
+    void LookUntilStopped();
+
+    Watch& watch_;
+    const std::function<bool()> mayOpen_;
+    const std::function<void()> look_;
+    const std::chrono::milliseconds interval_;
+    std::mutex threadMutex_; // starting and joining; the thread never takes it
+    std::thread thread_;
+    std::mutex stopMutex_; // not held while anybody joins or looks
+    std::condition_variable stopChanged_;
+    bool stop_ = false;
+};
+
+// Holds this process' place for one encoder.
+class Reservation
+{
+public:
+    Reservation() = default;
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+    ~Reservation() { GiveBack(); }
+
+    bool Take();
+    void GiveBack();
+
+private:
+    uint64_t number_ = 0;
+};
+
+// The library is being unloaded, or the process ends: from now on the thread that looks does not ask the loader for anything,
+// which may be waiting for it. The caller of HoldBeforeEnd keeps the library itself.
+void Ending();
+// For the end of the process, after HoldBeforeEnd: nothing of this file runs on a thread of its own any more.
+void StopWatching();
+// Only for a test program that has several hangs in one process.
+void ForgetForTesting();
 
 // The same for this process' watch and directory.
 const std::string& MarkerDirectory();

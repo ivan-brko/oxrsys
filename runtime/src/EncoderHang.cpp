@@ -8,6 +8,7 @@
 
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <thread>
 
 namespace oxrsys::encoder_hang
@@ -39,6 +41,7 @@ Marker ReadMarker(const std::string& directory)
     return marker;
 }
 
+std::atomic<bool> ending{false};
 
 SleepLog& ProcessSleepLog()
 {
@@ -79,6 +82,12 @@ void KeepLibraryLoaded()
         spdlog::warn("EncoderHang: the runtime could not be kept in memory");
     }
 }
+
+Place& ProcessPlace()
+{
+    static Place* const place = new Place(ProcessWatch(), [] { return MayOpenSession(); }, [] { Hangs(); }); // as ProcessWatch
+    return *place;
+}
 } // namespace
 
 Watch& ProcessWatch()
@@ -98,8 +107,18 @@ int64_t SleptNs()
     return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) - NowNs();
 }
 
+std::atomic<void (*)()>& PictureInHookForTesting()
+{
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
+
 uint64_t PictureIn()
 {
+    if (void (*const hook)() = PictureInHookForTesting())
+    {
+        hook();
+    }
     const uint64_t number = ProcessWatch().Submitted(NowNs());
     ProcessSleepLog().Submitted(number, NowNs(), SleptNs());
     return number;
@@ -140,31 +159,40 @@ void WriteMarker(const std::string& directory, const std::string& bootId)
     }
     std::error_code error;
     std::filesystem::create_directories(directory, error);
-    std::ofstream file(MarkerPath(directory), std::ios::trunc);
+    const std::string path = MarkerPath(directory), fresh = path + "." + std::to_string(getpid());
+    std::ofstream file(fresh, std::ios::trunc);
     file << bootId << ' ' << static_cast<long long>(getpid()) << '\n'
          << kMessage << "\nThis file has no effect after a restart. To stream again without one, delete it; a second hang "
          << "crashed the Mac on 23 December 2026.\n";
-    if (!file.flush())
+    file.close();
+    if (file)
     {
-        spdlog::warn("EncoderHang: could not write {}", MarkerPath(directory));
+        std::filesystem::rename(fresh, path, error);
+    }
+    if (!file || error)
+    {
+        spdlog::warn("EncoderHang: could not write {}", path);
     }
 }
 
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs)
 {
     const bool hung = watch.Hung(nowNs);
-    switch (watch.TakeChange())
+    for (Watch::Change change = watch.TakeChange(); change != Watch::Change::None; change = watch.TakeChange())
     {
-    case Watch::Change::Hung:
-        spdlog::error("EncoderHang: {}", kMessage);
-        WriteMarker(directory, BootId());
-        KeepLibraryLoaded();
-        break;
-    case Watch::Change::Over:
-        spdlog::warn("EncoderHang: the encoder has answered after all; the session that is open goes on");
-        break;
-    case Watch::Change::None:
-        break;
+        if (change == Watch::Change::Hung)
+        {
+            WriteMarker(directory, BootId());
+            spdlog::error("EncoderHang: {}", kMessage);
+            if (!ending)
+            {
+                KeepLibraryLoaded();
+            }
+        }
+        else
+        {
+            spdlog::warn("EncoderHang: the encoder has answered after all; the session that is open goes on");
+        }
     }
     return hung;
 }
@@ -202,6 +230,7 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
 void LeftBehind(Watch& watch)
 {
     watch.OpenNoMore();
+    watch.KeepPlace();
     spdlog::warn("EncoderHang: an encoder session did not close; it is left open in memory until the application ends");
     KeepLibraryLoaded();
 }
@@ -234,6 +263,15 @@ bool Retry::May(Watch& watch, const std::string& directory, const std::string& b
 
 void HoldBeforeEnd(Watch& watch)
 {
+    const uint64_t newest = watch.Newest();
+    while (watch.Undecided(newest, NowNs()))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (watch.Outstanding())
+    {
+        KeepLibraryLoaded(); // for what comes back later than this
+    }
     const int64_t leftNs = watch.HoldLeftNs(NowNs());
     if (leftNs <= 0)
     {
@@ -246,6 +284,104 @@ void HoldBeforeEnd(Watch& watch)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+}
+
+uint64_t Place::Take()
+{
+    // First the place, then the questions: from here on nobody else can open a session whose hang would come after the answer.
+    const uint64_t number = watch_.TakePlace();
+    if (number == 0)
+    {
+        if (mayOpen_()) // otherwise it has said why
+        {
+            spdlog::warn("EncoderHang: no second encoder session: another one of this process is still open");
+        }
+        return 0;
+    }
+    if (!mayOpen_())
+    {
+        watch_.FreePlace(number);
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(threadMutex_);
+    try
+    {
+        thread_ = std::thread([this] { LookUntilStopped(); });
+    }
+    catch (const std::system_error& error)
+    {
+        spdlog::error("EncoderHang: no encoder session, for nothing would watch it: {}", error.what());
+        watch_.FreePlace(number);
+        return 0;
+    }
+    return number;
+}
+
+void Place::GiveBack(uint64_t number)
+{
+    if (!watch_.MayFreePlace(number))
+    {
+        return;
+    }
+    StopLooking();
+    look_(); // a hang that the thread did not get to tell
+    watch_.FreePlace(number);
+}
+
+void Place::StopLooking()
+{
+    std::lock_guard<std::mutex> lock(threadMutex_);
+    if (!thread_.joinable())
+    {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> stopLock(stopMutex_);
+        stop_ = true;
+    }
+    stopChanged_.notify_all();
+    thread_.join();
+    stop_ = false;
+}
+
+void Place::LookUntilStopped()
+{
+    pthread_setname_np("oxrsys encoder watch");
+    std::unique_lock<std::mutex> lock(stopMutex_);
+    while (!stopChanged_.wait_for(lock, interval_, [this] { return stop_; }))
+    {
+        lock.unlock();
+        look_();
+        lock.lock();
+    }
+}
+
+bool Reservation::Take()
+{
+    GiveBack();
+    number_ = ProcessPlace().Take();
+    return number_ != 0;
+}
+
+void Reservation::GiveBack()
+{
+    ProcessPlace().GiveBack(std::exchange(number_, 0));
+}
+
+void Ending()
+{
+    ending = true;
+}
+
+void StopWatching()
+{
+    ProcessPlace().StopLooking();
+}
+
+void ForgetForTesting()
+{
+    ProcessPlace().StopLooking();
+    ProcessWatch().ForgetForTesting();
 }
 
 const std::string& MarkerDirectory()
@@ -263,7 +399,8 @@ bool Hangs()
 
 bool IsLate()
 {
-    return Hangs() || ProcessWatch().Late(NowNs());
+    const bool late = ProcessWatch().Late(NowNs());
+    return Hangs() || late; // in this order: a hang that the first question finds is told by the second
 }
 
 bool MayOpenSession()

@@ -4092,11 +4092,14 @@ extern "C"
     __attribute__((destructor))
     static void CleanupRuntimeOnUnload()
     {
+        oxrsys::encoder_hang::Ending();
         const bool cleaned =
             oxrsys::encoder_hang::TryToEnd([] { return CleanupRuntimeState() == XR_SUCCESS; });
         // Also when the cleanup left a hanging encoder behind: no quick end of the process then (EncoderHang.h).
         oxrsys::encoder_hang::HoldBeforeEnd(oxrsys::encoder_hang::ProcessWatch());
         oxrsys::encoder_hang::Hangs(); // says it if everything came back in the meantime
+        // Static objects, the logger too, are destroyed after this function: the thread that looks ends first.
+        oxrsys::encoder_hang::StopWatching();
         if (!cleaned)
         {
             // Unlike the public destroy entry points, dylib unload cannot offer

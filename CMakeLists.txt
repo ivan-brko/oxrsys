@@ -566,7 +566,7 @@ list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_videotoolbox_encoder_tests)
 add_executable(oxrsys_encoder_hang_tests tests/TestEncoderHangSession.mm)
 target_link_libraries(oxrsys_encoder_hang_tests PRIVATE oxrsys_link_media Catch2::Catch2WithMain "-framework IOKit")
 add_test(NAME oxrsys_encoder_hang_tests COMMAND oxrsys_encoder_hang_tests)
-set_tests_properties(oxrsys_encoder_hang_tests PROPERTIES ENVIRONMENT "${OXRSYS_ISOLATED_TEST_ENV}" TIMEOUT 60)
+set_tests_properties(oxrsys_encoder_hang_tests PROPERTIES ENVIRONMENT "${OXRSYS_ISOLATED_TEST_ENV}" TIMEOUT 180)
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_encoder_hang_tests)
 
 # Packet pacing probe (not a test): a synthetic 90 fps stream packetised like

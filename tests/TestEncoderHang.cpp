@@ -6,9 +6,13 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "EncoderHang.h"
+#include "OneEncoder.h"
+
+#include <spdlog/sinks/ringbuffer_sink.h>
 
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -125,6 +129,47 @@ TEST_CASE("Encoder hang: a process that was stopped for a minute did not see a h
     CHECK_FALSE(HungAfter(watch, now, 5000 * kMs));
 }
 
+TEST_CASE("Encoder hang: the time the Mac sleeps does not count, the 2 s after waking do", "[encoder][hang][sleep]")
+{
+    // Made-up time. The clock of NowNs stands still during 8 hours of sleep; another clock would jump, and that counts at most
+    // one step. The picture that macOS lost meanwhile is a hang 2 s after waking, also when nobody but the watcher looks.
+    const bool jumps = GENERATE(false, true);
+    INFO((jumps ? "the clock jumps" : "the clock stands still"));
+    Watch watch;
+    int64_t now = 1000 * kMs;
+    watch.Submitted(now);
+    REQUIRE_FALSE(HungAfter(watch, now, 100 * kMs));
+    now += jumps ? 8 * 3'600'000 * kMs : 0;
+    CHECK_FALSE(watch.Hung(now));
+    CHECK_FALSE(HungAfter(watch, now, 1200 * kMs));
+    CHECK(HungAfter(watch, now, 800 * kMs));
+}
+
+TEST_CASE("Encoder hang: a hang is told and marked also when its picture is back before anybody told it", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    watch.Answered(picture, now, true); // between the look that found it and the line
+    CHECK_FALSE(Hung(watch, folder.path, now));
+    CHECK(MarkerCounts(folder.path, BootId()));
+    CHECK(watch.TakeChange() == Watch::Change::None); // both are told, each once
+}
+
+TEST_CASE("Encoder hang: a hang and its end are told in this order", "[encoder][hang]")
+{
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    watch.Answered(picture, now, true);
+    CHECK(watch.TakeChange() == Watch::Change::Hung);
+    CHECK(watch.TakeChange() == Watch::Change::Over);
+    CHECK(watch.TakeChange() == Watch::Change::None);
+}
+
 TEST_CASE("Encoder hang: over only when every picture comes back encoded", "[encoder][hang]")
 {
     Watch watch;
@@ -191,6 +236,47 @@ TEST_CASE("Encoder hang: the marker stops the next start until the Mac is restar
 
     std::filesystem::remove(MarkerPath(folder.path)); // the way out that the file itself names
     CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
+}
+
+TEST_CASE("Encoder hang: the marker is there whole or not at all while it is written again", "[encoder][hang]")
+{
+    Folder folder;
+    WriteMarker(folder.path, "boot-a");
+
+    SECTION("read while it is written")
+    {
+        std::atomic<bool> done{false};
+        std::atomic<int> missing{0}, reads{0};
+        std::thread reader([&] {
+            while (!done)
+            {
+                missing += MarkerCounts(folder.path, "boot-a") ? 0 : 1;
+                ++reads;
+            }
+        });
+        for (int i = 0; i < 2000 || reads < 1000; ++i)
+        {
+            WriteMarker(folder.path, "boot-a");
+        }
+        done = true;
+        reader.join();
+        CHECK(missing == 0);
+    }
+    SECTION("it cannot be written: the old one stays")
+    {
+        std::filesystem::create_directories(MarkerPath(folder.path) + "." + std::to_string(getpid())); // in the new one's way
+        WriteMarker(folder.path, "boot-b");
+        CHECK(MarkerCounts(folder.path, "boot-a"));
+    }
+    SECTION("nothing is left beside it")
+    {
+        int files = 0;
+        for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(folder.path))
+        {
+            ++files;
+        }
+        CHECK(files == 1);
+    }
 }
 
 TEST_CASE("Encoder hang: a damaged marker locks nobody out", "[encoder][hang]")
@@ -434,4 +520,178 @@ TEST_CASE("Encoder hang: a destructor tries again, and waits before it gives up"
         HoldBeforeEnd(watch);
         CHECK(NowNs() - started < 200 * kMs);
     }
+}
+
+TEST_CASE("Encoder hang: the end of the process waits until it is clear whether something hangs", "[encoder][hang]")
+{
+    Watch watch({.lateNs = 50 * kMs, .hungNs = 300 * kMs, .holdNs = 300 * kMs});
+
+    SECTION("a setup or a closing that nobody left behind: found to hang, then held")
+    {
+        REQUIRE(watch.TakePlace() != 0);
+        const int64_t started = NowNs();
+        watch.Submitted(started);
+        HoldBeforeEnd(watch);
+        CHECK(watch.OpensNoMore());
+        CHECK(NowNs() - started >= 590 * kMs);
+    }
+    SECTION("left behind: the same")
+    {
+        REQUIRE(watch.TakePlace() != 0);
+        const int64_t started = NowNs();
+        watch.Submitted(started);
+        LeftBehind(watch);
+        HoldBeforeEnd(watch);
+        CHECK(NowNs() - started >= 590 * kMs);
+    }
+    SECTION("it comes back in time: no hold")
+    {
+        REQUIRE(watch.TakePlace() != 0);
+        const uint64_t picture = watch.Submitted(NowNs());
+        std::atomic<bool> back{false};
+        std::thread chip([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            back = true;
+            watch.Answered(picture, NowNs(), true);
+        });
+        HoldBeforeEnd(watch);
+        CHECK(back);
+        CHECK_FALSE(watch.OpensNoMore());
+        chip.join();
+    }
+    SECTION("nobody has the place: does not wait")
+    {
+        const int64_t started = NowNs();
+        watch.Submitted(started);
+        HoldBeforeEnd(watch);
+        CHECK(NowNs() - started < 200 * kMs);
+        CHECK_FALSE(watch.OpensNoMore());
+    }
+}
+
+namespace
+{
+// A watcher whose look stops until it is told to go on. Never destroyed: a fault may leave its thread behind.
+struct SlowLook
+{
+    Folder folder;
+    Watch watch{Settings{.hungNs = 1, .maxStepNs = 10'000 * kMs}};
+    std::atomic<bool> looks{false}, goOn{false};
+    std::atomic<int> count{0};
+    Place place{watch, [] { return true; },
+                [this] {
+                    ++count;
+                    looks = true;
+                    for (int i = 0; i < 5000 && !goOn; ++i)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    Hung(watch, folder.path, NowNs());
+                },
+                std::chrono::milliseconds(1)};
+
+    void WaitForLook()
+    {
+        for (int i = 0; i < 5000 && !looks; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+} // namespace
+
+TEST_CASE("Encoder hang: the place is given back while the watcher tells a hang: first the marker, then the place", "[encoder][hang]")
+{
+    SlowLook& slow = *new SlowLook();
+    const uint64_t number = slow.place.Take();
+    REQUIRE(number != 0);
+    slow.watch.Submitted(NowNs() - 1000 * kMs);
+    slow.WaitForLook();
+    REQUIRE(slow.looks);
+    std::atomic<bool> given{false};
+    std::thread closing([&] {
+        slow.place.GiveBack(number);
+        given = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(given);
+    CHECK(slow.watch.PlaceTaken()); // not free before the watcher has ended
+    slow.goOn = true;
+    closing.join();
+    CHECK(MarkerCounts(slow.folder.path, BootId()));
+    CHECK_FALSE(slow.watch.PlaceTaken());
+    const int count = slow.count;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(slow.count == count); // it does not look any more
+
+    const uint64_t next = slow.place.Take(); // and the place can be had again, with a new watcher
+    CHECK(next != 0);
+    CHECK(slow.place.Take() == 0);
+    slow.place.GiveBack(number); // an old number does not give it back
+    CHECK(slow.watch.PlaceTaken());
+    slow.place.GiveBack(next);
+    CHECK_FALSE(slow.watch.PlaceTaken());
+    std::error_code error;
+    std::filesystem::remove_all(slow.folder.path, error);
+}
+
+TEST_CASE("Encoder hang: at the end of the process the watcher ends, also when something was left behind", "[encoder][hang]")
+{
+    SlowLook& slow = *new SlowLook();
+    const uint64_t number = slow.place.Take();
+    REQUIRE(number != 0);
+    slow.WaitForLook();
+    LeftBehind(slow.watch);
+    std::atomic<bool> stopped{false};
+    std::thread end([&] {
+        slow.place.StopLooking();
+        stopped = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(stopped); // it waits for the look that is under way: the logger must still be there for it
+    slow.goOn = true;
+    end.join();
+    const int count = slow.count;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(slow.count == count);
+    slow.place.GiveBack(number);
+    CHECK(slow.watch.PlaceTaken()); // left behind: never again
+}
+
+TEST_CASE("Encoder hang: the place asks before it is had for good", "[encoder][hang]")
+{
+    Watch watch;
+    bool may = false;
+    Place place(watch, [&] { return may; }, [] {});
+    CHECK(place.Take() == 0);
+    CHECK_FALSE(watch.PlaceTaken()); // a refusal keeps nothing
+    may = true;
+    const uint64_t number = place.Take();
+    CHECK(number != 0);
+    place.GiveBack(number);
+}
+
+TEST_CASE("One encoder: none of the four wishes for a second one is granted, and each says so once", "[encoder][hang]")
+{
+    using oxrsys::one_encoder::Wish;
+    auto lines = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(100);
+    spdlog::default_logger()->sinks().push_back(lines);
+    const Wish wishes[] = {Wish::Renewal, Wish::ResizeInStream, Wish::AlphaInStream, Wish::HelperProcess};
+    const char* const texts[] = {"encoder_renewal has no effect", "the size of the picture stays",
+                                 "passthrough of the application is not available", "helper process is not started"};
+    for (int i = 0; i < 4; ++i)
+    {
+        INFO(texts[i]);
+        for (int asked = 0; asked < 3; ++asked)
+        {
+            CHECK_FALSE(oxrsys::one_encoder::Allowed(wishes[i]));
+        }
+        int told = 0;
+        for (const auto& line : lines->last_raw())
+        {
+            told += std::string(line.payload.data(), line.payload.size()).find(texts[i]) != std::string::npos;
+        }
+        CHECK(told == 1);
+    }
+    spdlog::default_logger()->sinks().pop_back();
 }

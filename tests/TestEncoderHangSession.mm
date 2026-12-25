@@ -48,6 +48,9 @@ struct FakeChip
 {
     enum class Mode { Answers, Keeps, Blocks }; // Blocks: the encode call itself does not come back
 
+    enum class List { Hardware, Software, Error, Null, Empty, OtherCodec }; // what the list of encoders says
+    enum class At { Nowhere, List, Create, Prepare, Property, Query };      // which question of the setup does not come back
+
     struct Session
     {
         VTCompressionOutputCallback callback;
@@ -68,6 +71,43 @@ struct FakeChip
     // Once each: while the runtime asks for the list of encoders, and in the next creation, which then fails.
     std::function<void()> inList, inFailingCreate;
     int created = 0, pictures = 0, properties = 0, completeCalls = 0, closed = 0;
+    std::atomic<List> list{List::Hardware};
+    std::atomic<bool> doesNotSay{false}, saysNothing{false}; // instead of hardware: an error, or no value
+    std::atomic<bool> failsWithSession{false};               // the next creation: an error and a session all the same
+    At blocks = At::Nowhere;
+    bool blockedNow = false;
+    int listCalls = 0, withoutCallback = 0, required = 0, released = 0;
+    int freeWhileClosing = 0; // how often the runtime's place was free while a session was being closed
+
+    // One question of the setup. Stops there until GiveBack when a test wants it.
+    void Pass(At where)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (blocks != where)
+        {
+            return;
+        }
+        blockedNow = true;
+        changed.wait(lock, [&] { return blocks != where; });
+        blockedNow = false;
+    }
+
+    void Block(At where)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        blocks = where;
+    }
+
+    bool Blocked()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return blockedNow;
+    }
+
+    void Closing() // with the lock
+    {
+        freeWhileClosing += encoder_hang::ProcessWatch().PlaceTaken() ? 0 : 1;
+    }
 
     static void Answer(const Picture& picture)
     {
@@ -86,6 +126,7 @@ struct FakeChip
         {
             std::lock_guard<std::mutex> lock(mutex);
             mode = Mode::Answers;
+            blocks = At::Nowhere;
             all.swap(kept);
         }
         for (const Picture& picture : all)
@@ -98,7 +139,7 @@ struct FakeChip
     int Calls()
     {
         std::lock_guard<std::mutex> lock(mutex);
-        return created + pictures + properties + completeCalls + closed;
+        return created + pictures + properties + completeCalls + closed + listCalls;
     }
 
     int Get(int FakeChip::*value)
@@ -158,9 +199,9 @@ struct Stand
 
     GraphicsContext Graphics() const { return GraphicsContext::Metal((void*)device, (void*)queue); }
 
-    bool Start(VideoEncoder& encoder) const
+    bool Start(VideoEncoder& encoder, oxr::protocol::VideoCodec codec = oxr::protocol::VideoCodec::H265) const
     {
-        return encoder.Initialize(128, 64, 60, 1, Graphics(), oxr::protocol::VideoCodec::H265);
+        return encoder.Initialize(128, 64, 60, 1, Graphics(), codec);
     }
 
     FrameImageSource Eye() const
@@ -197,6 +238,29 @@ std::string OwnMarker()
     return encoder_hang::MarkerPath(encoder_hang::MarkerDirectory());
 }
 
+// The hang is told: the thread that looks may have seen it a moment before it has written the marker.
+bool HangTold()
+{
+    return encoder_hang::Hangs() && std::filesystem::exists(OwnMarker());
+}
+
+// The log from here on.
+struct Lines
+{
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000);
+    Lines() { spdlog::default_logger()->sinks().push_back(sink); }
+    ~Lines() { spdlog::default_logger()->sinks().pop_back(); }
+    int With(const std::string& text) const
+    {
+        int count = 0;
+        for (const auto& line : sink->last_raw())
+        {
+            count += std::string(line.payload.data(), line.payload.size()).find(text) != std::string::npos;
+        }
+        return count;
+    }
+};
+
 // This program again, with the same folder: starts one encoder and ends. 0 when that was refused or opened as expected.
 int SecondProcess(const char* expected)
 {
@@ -225,10 +289,15 @@ struct Recover
 {
     ~Recover()
     {
+        encoder_hang::PictureInHookForTesting() = nullptr;
         Chip().hardware = true;
+        Chip().list = FakeChip::List::Hardware;
+        Chip().doesNotSay = Chip().saysNothing = Chip().failsWithSession = false;
+        Chip().inList = nullptr;
+        Chip().inFailingCreate = nullptr;
         Chip().GiveBack();
         WaitFor([] { return !encoder_hang::IsLate(); });
-        encoder_hang::ProcessWatch().ForgetForTesting();
+        encoder_hang::ForgetForTesting();
         std::error_code error;
         std::filesystem::remove(OwnMarker(), error);
     }
@@ -239,19 +308,32 @@ extern "C"
 {
 OSStatus VTCopyVideoEncoderList(CFDictionaryRef, CFArrayRef* list)
 {
+    {
+        std::lock_guard<std::mutex> lock(Chip().mutex);
+        ++Chip().listCalls;
+    }
     if (const auto once = std::exchange(Chip().inList, nullptr))
     {
         once();
     }
-    *list = (CFArrayRef)[@[@{
-        (NSString*)kVTVideoEncoderList_CodecType : @(kCMVideoCodecType_HEVC),
-        (NSString*)kVTVideoEncoderList_IsHardwareAccelerated : @YES,
-    }] retain];
+    Chip().Pass(FakeChip::At::List);
+    const FakeChip::List says = Chip().list;
+    if (says == FakeChip::List::Error || says == FakeChip::List::Null)
+    {
+        *list = nullptr;
+        return says == FakeChip::List::Error ? OSStatus(kVTCouldNotFindVideoEncoderErr) : OSStatus(noErr);
+    }
+    NSArray* const answer = says == FakeChip::List::Empty ? @[] : @[@{
+        (NSString*)kVTVideoEncoderList_CodecType :
+            @(says == FakeChip::List::OtherCodec ? kCMVideoCodecType_JPEG : kCMVideoCodecType_HEVC),
+        (NSString*)kVTVideoEncoderList_IsHardwareAccelerated : @(says != FakeChip::List::Software),
+    }];
+    *list = (CFArrayRef)[answer retain];
     return noErr;
 }
 
-OSStatus VTCompressionSessionCreate(CFAllocatorRef, int32_t, int32_t, CMVideoCodecType, CFDictionaryRef, CFDictionaryRef,
-                                    CFAllocatorRef, VTCompressionOutputCallback callback, void* owner,
+OSStatus VTCompressionSessionCreate(CFAllocatorRef, int32_t, int32_t, CMVideoCodecType, CFDictionaryRef spec,
+                                    CFDictionaryRef, CFAllocatorRef, VTCompressionOutputCallback callback, void* owner,
                                     VTCompressionSessionRef* session)
 {
     if (const auto once = std::exchange(Chip().inFailingCreate, nullptr))
@@ -263,21 +345,36 @@ OSStatus VTCompressionSessionCreate(CFAllocatorRef, int32_t, int32_t, CMVideoCod
         once();
         return kVTCouldNotFindVideoEncoderErr;
     }
-    CFMutableDictionaryRef object = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, nullptr, nullptr);
+    Chip().Pass(FakeChip::At::Create);
+    // Its only value tells when the last reference to the session is gone.
+    CFDictionaryValueCallBacks values = {};
+    values.release = [](CFAllocatorRef, const void*) {
+        std::lock_guard<std::mutex> lock(Chip().mutex);
+        ++Chip().released;
+        Chip().Closing();
+    };
+    CFMutableDictionaryRef object = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, nullptr, &values);
+    CFDictionarySetValue(object, &Chip(), &Chip());
+    NSNumber* const required =
+        ((NSDictionary*)spec)[(NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder];
     std::lock_guard<std::mutex> lock(Chip().mutex);
     ++Chip().created;
+    Chip().withoutCallback += callback == nullptr ? 1 : 0;
+    Chip().required += [required boolValue] ? 1 : 0;
     Chip().sessions[object] = {callback, owner};
     *session = (VTCompressionSessionRef)object;
-    return noErr;
+    return Chip().failsWithSession.exchange(false) ? OSStatus(kVTVideoEncoderMalfunctionErr) : OSStatus(noErr);
 }
 
 OSStatus VTCompressionSessionPrepareToEncodeFrames(VTCompressionSessionRef)
 {
+    Chip().Pass(FakeChip::At::Prepare);
     return noErr;
 }
 
 OSStatus VTSessionSetProperty(VTSessionRef, CFStringRef, CFTypeRef)
 {
+    Chip().Pass(FakeChip::At::Property);
     std::lock_guard<std::mutex> lock(Chip().mutex);
     ++Chip().properties;
     return noErr;
@@ -288,6 +385,16 @@ OSStatus VTSessionCopyProperty(VTSessionRef, CFStringRef key, CFAllocatorRef, vo
     if (!CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder))
     {
         return kVTPropertyNotSupportedErr;
+    }
+    Chip().Pass(FakeChip::At::Query);
+    if (Chip().doesNotSay)
+    {
+        return kVTPropertyNotSupportedErr;
+    }
+    if (Chip().saysNothing)
+    {
+        *static_cast<CFBooleanRef*>(value) = nullptr;
+        return noErr;
     }
     *static_cast<CFBooleanRef*>(value) = (CFBooleanRef)CFRetain(Chip().hardware ? kCFBooleanTrue : kCFBooleanFalse);
     return noErr;
@@ -316,6 +423,7 @@ OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef, CMTime)
     FakeChip& chip = Chip();
     std::unique_lock<std::mutex> lock(chip.mutex);
     ++chip.completeCalls;
+    chip.Closing();
     chip.changed.wait(lock, [&] { return chip.kept.empty() && chip.mode != FakeChip::Mode::Blocks; });
     return noErr;
 }
@@ -324,6 +432,7 @@ void VTCompressionSessionInvalidate(VTCompressionSessionRef)
 {
     std::lock_guard<std::mutex> lock(Chip().mutex);
     ++Chip().closed;
+    Chip().Closing();
 }
 }
 
@@ -345,7 +454,7 @@ TEST_CASE("After a hang the encoder is asked for nothing more, and the applicati
             const int before = Chip().Get(&FakeChip::pictures);
             REQUIRE(stand.Send(*encoder));
             REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-            REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+            REQUIRE(WaitFor(HangTold));
             CHECK(std::filesystem::exists(OwnMarker()));
 
             const int calls = Chip().Calls();
@@ -422,8 +531,7 @@ TEST_CASE("An idle encoder whose session does not close is left behind too, and 
         CHECK(encoder_hang::TryToEnd([&] { return encoder_hang::DrainOrLeave(encoder, 500ms); }));
         CHECK(encoder == nullptr);
         CHECK(encoder_hang::NowNs() - started < 3'000'000'000); // seen as a hang, not by the last try
-        CHECK(encoder_hang::Hangs());
-        CHECK(std::filesystem::exists(OwnMarker()));
+        CHECK(WaitFor(HangTold, 200ms));
         CHECK(encoder_hang::ProcessWatch().HoldLeftNs(encoder_hang::NowNs()) > 200'000'000'000); // the process' end waits
         Chip().GiveBack();
         // The closing goes on by itself. The marker stays: only a restart of the Mac or a person ends its effect.
@@ -447,7 +555,7 @@ TEST_CASE("The last owner of a hanging encoder can let go of it", "[encoder][han
         const int before = Chip().Get(&FakeChip::pictures);
         REQUIRE(stand.Send(*encoder));
         REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        REQUIRE(WaitFor(HangTold));
         const int calls = Chip().Calls();
 
         auto dropped = std::make_shared<std::atomic<bool>>(false);
@@ -490,34 +598,34 @@ TEST_CASE("A late picture holds up the end of its session, and the session ends 
     }
 }
 
-TEST_CASE("A new encoder that is dropped unused during a hang does not hold up the application or end it", "[encoder][hang]")
+TEST_CASE("A new encoder that is dropped unused while the hardware blocks does not hold up the application or end it", "[encoder][hang]")
 {
     @autoreleasepool
     {
         Recover recover;
         Stand stand;
-        auto current = encoder_hang::MakeDroppable<VideoEncoder>();
-        REQUIRE(stand.Start(*current));
-        // Its session is open before the hang, as in a change of size, and closing it blocks too: the stand-in's CompleteFrames
-        // waits for every picture in the encoder.
-        auto renewed = encoder_hang::MakeDroppable<VideoEncoder>();
-        REQUIRE(stand.Start(*renewed));
-        Chip().Set(FakeChip::Mode::Keeps);
-        const int before = Chip().Get(&FakeChip::pictures);
-        REQUIRE(stand.Send(*current));
-        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Blocks); // no picture is in it: only its closing does not come back
+        const int closed = Chip().Get(&FakeChip::closed);
 
         // On a thread of its own: without the repair it does not come back in time.
         auto dropped = std::make_shared<std::atomic<bool>>(false);
-        std::thread([dropped, encoder = std::move(renewed)]() mutable {
+        std::thread([dropped, encoder = std::move(encoder)]() mutable {
             encoder.reset();
             dropped->store(true);
         }).detach();
-        CHECK(WaitFor([&] { return dropped->load(); }, 2000ms));
-        CHECK(encoder_hang::DrainOrLeave(current, 500ms));
+        CHECK(WaitFor([&] { return dropped->load(); }, 1500ms));
+        CHECK(encoder_hang::ProcessWatch().OpensNoMore()); // from this moment, before anybody knows of a hang
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+        CHECK(WaitFor([] { return std::filesystem::exists(OwnMarker()); })); // nobody asks: the thread that looks tells it
+
+        // The closing comes back after all. The place stays taken.
         Chip().GiveBack();
-        CHECK(WaitFor([&] { return dropped->load(); }));
+        CHECK(WaitFor([&] { return dropped->load() && Chip().Get(&FakeChip::closed) == closed + 1; }));
+        CHECK(WaitFor([] { return !encoder_hang::IsLate(); }));
+        std::this_thread::sleep_for(100ms);
+        CHECK(encoder_hang::ProcessWatch().PlaceTaken());
         [stand.queue release];
     }
 }
@@ -534,8 +642,9 @@ TEST_CASE("Pictures that ask for a new session during a hang do not fill the log
         const int before = Chip().Get(&FakeChip::pictures);
         REQUIRE(stand.Send(*current));
         REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        REQUIRE(WaitFor(HangTold));
 
+        std::this_thread::sleep_for(100ms); // the line about the hang follows the marker
         auto lines = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000);
         spdlog::default_logger()->sinks().push_back(lines);
         const int calls = Chip().Calls();
@@ -587,7 +696,7 @@ TEST_CASE("After a hang the connection is lost, the pictures come back late, and
         const int before = Chip().Get(&FakeChip::pictures);
         REQUIRE(stand.Send(*encoder));
         REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        REQUIRE(WaitFor(HangTold));
         const int closedBefore = Chip().Get(&FakeChip::closed);
         CHECK(encoder_hang::DrainOrLeave(encoder, 500ms)); // as HandleClientDisconnect
         CHECK(encoder == nullptr);
@@ -620,7 +729,7 @@ TEST_CASE("After a hang that was only slow the session that is open goes on, and
         const int before = Chip().Get(&FakeChip::pictures), created = Chip().Get(&FakeChip::created);
         REQUIRE(stand.Send(encoder));
         REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
-        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        REQUIRE(WaitFor(HangTold));
         Chip().GiveBack();
         REQUIRE(WaitFor([&] { return *stand.answers == 1; }));
         REQUIRE(WaitFor([] { return !encoder_hang::IsLate(); }));
@@ -639,6 +748,12 @@ TEST_CASE("After a hang that was only slow the session that is open goes on, and
         }
         CHECK(Chip().Get(&FakeChip::created) == created);
         CHECK(encoder.Shutdown());
+        // The place is free and the marker is gone: only the memory of the hang is left to stop it, before anything is asked.
+        CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+        const int calls = Chip().Calls();
+        VideoEncoder afterwards;
+        CHECK_FALSE(stand.Start(afterwards));
+        CHECK(Chip().Calls() == calls);
         [stand.queue release];
     }
 }
@@ -669,6 +784,8 @@ TEST_CASE("After an encoder was left behind without a hang, this process opens n
             REQUIRE(WaitFor([&] { return *stand.answers == 1; }));
             CHECK_FALSE(encoder_hang::IsLate());
             CHECK_FALSE(std::filesystem::exists(OwnMarker())); // it never was a hang
+            CHECK(encoder_hang::ProcessWatch().OpensNoMore());
+            CHECK(encoder_hang::ProcessWatch().PlaceTaken());
             VideoEncoder next;
             CHECK_FALSE(stand.Start(next));
             CHECK(Chip().Get(&FakeChip::created) == created);
@@ -695,13 +812,14 @@ TEST_CASE("A headset that disconnects and connects again gets a new encoder ever
             CHECK(encoder == nullptr);
             CHECK(Chip().Get(&FakeChip::created) == created + connection);
             CHECK(Chip().Get(&FakeChip::closed) == closed + connection); // closed before the next one opens
+            CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
         }
         CHECK_FALSE(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
     }
 }
 
-TEST_CASE("A picture of another encoder that becomes late while an encoder starts stops its session", "[encoder][hang]")
+TEST_CASE("A setup that is late already asks for no other session, nor does the next codec with the same encoder", "[encoder][hang]")
 {
     @autoreleasepool
     {
@@ -710,26 +828,28 @@ TEST_CASE("A picture of another encoder that becomes late while an encoder start
             for (const bool relaxed : {false, true})
             {
                 INFO((late ? "late" : "in time") << (relaxed ? ", between the required and the relaxed session"
-                                                             : ", between the first question and the session"));
+                                                             : ", between the list and the session"));
                 Recover recover;
                 Stand stand;
-                encoder_hang::Watch& watch = encoder_hang::ProcessWatch();
-                uint64_t picture = 0;
-                const auto submit = [&] { picture = watch.Submitted(encoder_hang::NowNs() - (late ? 600'000'000 : 0)); };
-                (relaxed ? Chip().inFailingCreate : Chip().inList) = submit;
+                const auto wait = [late] { std::this_thread::sleep_for(late ? 650ms : 0ms); };
+                (relaxed ? Chip().inFailingCreate : Chip().inList) = wait;
                 const int created = Chip().Get(&FakeChip::created);
                 VideoEncoder encoder;
                 CHECK(stand.Start(encoder) == !late);
-                CHECK(picture != 0);
-                CHECK(Chip().Get(&FakeChip::created) == created + (relaxed ? 1 : 0) + (late ? 0 : 1));
-                Chip().inList = nullptr;
-                Chip().inFailingCreate = nullptr;
-                watch.Answered(picture, encoder_hang::NowNs(), true);
+                const int expected = created + (relaxed ? 1 : 0) + (late ? 0 : 1);
+                CHECK(Chip().Get(&FakeChip::created) == expected);
                 CHECK(encoder.Shutdown());
-                if (late) // it was no hang and nothing was left behind
+                CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+                CHECK_FALSE(std::filesystem::exists(OwnMarker())); // it was no hang
+                CHECK_FALSE(encoder_hang::ProcessWatch().OpensNoMore());
+                if (late)
                 {
-                    CHECK(stand.Start(encoder));
-                    CHECK(encoder.Shutdown());
+                    // As the loop over the codecs when a headset connects.
+                    CHECK_FALSE(stand.Start(encoder, oxr::protocol::VideoCodec::H264));
+                    CHECK(Chip().Get(&FakeChip::created) == expected);
+                    VideoEncoder next; // the next connection
+                    CHECK(stand.Start(next));
+                    CHECK(next.Shutdown());
                 }
                 [stand.queue release];
             }
@@ -770,8 +890,9 @@ TEST_CASE("An encoder that becomes slow is renewed only with encoder_renewal; wi
                 if (encoder.ObserveStallWatchdog(metrics)) // the server renews the encoder when this is true
                 {
                     ++asked;
+                    // Not beside this one: the server does not even try (OneEncoder.h), and the place refuses it.
                     VideoEncoder renewed;
-                    CHECK(renewed.InitializeFrom(encoder.GetSessionSettings(), stand.Graphics()));
+                    CHECK_FALSE(renewed.InitializeFrom(encoder.GetSessionSettings(), stand.Graphics()));
                     CHECK(renewed.Shutdown());
                 }
             }
@@ -786,7 +907,7 @@ TEST_CASE("An encoder that becomes slow is renewed only with encoder_renewal; wi
             CHECK(trips == 1);
             CHECK(off == (renewal ? 0 : 1));
             CHECK(asked == (renewal ? 1 : 0));
-            CHECK(Chip().Get(&FakeChip::created) == created + 2 + (renewal ? 1 : 0));
+            CHECK(Chip().Get(&FakeChip::created) == created + 2);
             CHECK(encoder.Shutdown());
             [stand.queue release];
         }
@@ -861,6 +982,339 @@ TEST_CASE("A software session that keeps a picture until it is asked for it is c
         end.join();
         CHECK(closed);
         CHECK(*stand.answers == 1);
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("Two encoders at the same moment: one gets the place, and the other one's refusal does not touch it", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        const int created = Chip().Get(&FakeChip::created);
+        std::atomic<bool> inList{false}, goOn{false};
+        Chip().inList = [&] {
+            inList = true;
+            WaitFor([&] { return goOn.load(); });
+        };
+        VideoEncoder first, second;
+        bool started = false;
+        std::thread connect([&] {
+            @autoreleasepool
+            {
+                started = stand.Start(first);
+            }
+        });
+        REQUIRE(WaitFor([&] { return inList.load(); }));
+        CHECK_FALSE(stand.Start(second)); // the first one has no session yet
+        CHECK(Chip().Get(&FakeChip::created) == created);
+        CHECK(second.Shutdown());
+        goOn = true;
+        connect.join();
+        CHECK(started);
+        CHECK(Chip().Get(&FakeChip::created) == created + 1);
+
+        for (int picture = 1; picture <= 3; ++picture)
+        {
+            CHECK_FALSE(stand.Start(second));
+            CHECK(stand.Send(first));
+            CHECK(WaitFor([&] { return *stand.answers == picture; }));
+        }
+        CHECK(Chip().Get(&FakeChip::created) == created + 1);
+        CHECK_FALSE(encoder_hang::ProcessWatch().OpensNoMore());
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+        CHECK(first.Shutdown());
+        CHECK(stand.Start(second)); // nothing of the refusals is left
+        CHECK(second.Shutdown());
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("The place comes back only after the session is gone, and a hang in the closing stops the next one", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        const int freeWhileClosing = Chip().Get(&FakeChip::freeWhileClosing), released = Chip().Get(&FakeChip::released);
+        VideoEncoder encoder;
+        REQUIRE(stand.Start(encoder));
+        CHECK(encoder_hang::ProcessWatch().PlaceTaken());
+        REQUIRE(encoder.Shutdown());
+        CHECK(Chip().Get(&FakeChip::released) == released + 1);
+        CHECK(Chip().Get(&FakeChip::freeWhileClosing) == freeWhileClosing);
+        CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+
+        // A closing that takes more than 2 s and then comes back, with nobody leaving the encoder behind.
+        REQUIRE(stand.Start(encoder));
+        Chip().Set(FakeChip::Mode::Blocks);
+        std::atomic<bool> closed{false};
+        std::thread end([&] { closed = encoder.Shutdown(8s); });
+        CHECK(WaitFor([] { return std::filesystem::exists(OwnMarker()); }));
+        CHECK(encoder_hang::ProcessWatch().PlaceTaken());
+        Chip().GiveBack();
+        end.join();
+        CHECK(closed);
+        CHECK(Chip().Get(&FakeChip::freeWhileClosing) == freeWhileClosing);
+        CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+        // The next one was only waiting for that. It is refused before it asks for the list.
+        std::filesystem::remove(OwnMarker());
+        const int calls = Chip().Calls();
+        VideoEncoder next;
+        CHECK_FALSE(stand.Start(next));
+        CHECK(Chip().Calls() == calls);
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("A list of encoders that says nothing opens no session to find out: the hardware is asked for first", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        using List = FakeChip::List;
+        for (const List list : {List::Error, List::Null, List::Empty, List::OtherCodec, List::Hardware, List::Software})
+        {
+            INFO("list " << static_cast<int>(list));
+            Recover recover;
+            Stand stand;
+            Chip().list = list;
+            const int created = Chip().Get(&FakeChip::created), required = Chip().Get(&FakeChip::required);
+            Lines lines;
+            VideoEncoder encoder;
+            CHECK(stand.Start(encoder));
+            CHECK(Chip().Get(&FakeChip::withoutCallback) == 0);
+            CHECK(Chip().Get(&FakeChip::created) == created + 1);
+            CHECK(Chip().Get(&FakeChip::required) == required + (list == List::Software ? 0 : 1));
+            const bool known = list == List::Hardware || list == List::Software;
+            CHECK(lines.With("in-process hardware encoder: UNKNOWN") == (known ? 0 : 1));
+            CHECK(lines.With("encoder setup took") == 1);
+            CHECK(encoder.Shutdown());
+            [stand.queue release];
+        }
+    }
+}
+
+TEST_CASE("A session that does not say whether it is hardware is watched and closed as hardware", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        for (const bool error : {true, false})
+        {
+            for (const bool relaxed : {false, true})
+            {
+                INFO((error ? "error" : "no value") << (relaxed ? ", relaxed session" : ", required session"));
+                Recover recover;
+                Stand stand;
+                (error ? Chip().doesNotSay : Chip().saysNothing) = true;
+                if (relaxed)
+                {
+                    Chip().inFailingCreate = [] {};
+                }
+                Lines lines;
+                VideoEncoder encoder;
+                REQUIRE(stand.Start(encoder));
+                CHECK(encoder.InProcessSessionUsesHardware());
+                CHECK(lines.With("session is UNKNOWN") == 1);
+                CHECK(lines.With("is hardware-accelerated") == 0);
+                CHECK(lines.With("SOFTWARE") == 0);
+                Chip().Set(FakeChip::Mode::Keeps);
+                const int before = Chip().Get(&FakeChip::pictures);
+                REQUIRE(stand.Send(encoder));
+                REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+                const int completeCalls = Chip().Get(&FakeChip::completeCalls), closed = Chip().Get(&FakeChip::closed);
+                CHECK_FALSE(encoder.Shutdown(100ms));
+                CHECK(WaitFor([] { return std::filesystem::exists(OwnMarker()); }));
+                CHECK_FALSE(encoder.Shutdown(100ms));
+                CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls);
+                CHECK(Chip().Get(&FakeChip::closed) == closed);
+                Chip().GiveBack();
+                CHECK(encoder.Shutdown(5s));
+                [stand.queue release];
+            }
+        }
+    }
+}
+
+TEST_CASE("A setup that hangs is told while it hangs, and its session is closed again when it comes back", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        using At = FakeChip::At;
+        for (const At where : {At::List, At::Create, At::Property, At::Prepare, At::Query})
+        {
+            INFO("blocked at " << static_cast<int>(where));
+            Recover recover;
+            Stand stand;
+            Chip().Block(where);
+            const int created = Chip().Get(&FakeChip::created), closed = Chip().Get(&FakeChip::closed);
+            const int freeWhileClosing = Chip().Get(&FakeChip::freeWhileClosing);
+            VideoEncoder encoder;
+            std::atomic<bool> started{true};
+            std::thread connect([&] {
+                @autoreleasepool
+                {
+                    started = stand.Start(encoder);
+                }
+            });
+            CHECK(WaitFor([] { return Chip().Blocked(); }));
+            CHECK(WaitFor([] { return std::filesystem::exists(OwnMarker()); })); // nobody but the watcher asks
+            CHECK(Chip().Blocked());
+            CHECK(encoder_hang::ProcessWatch().HoldLeftNs(encoder_hang::NowNs()) > 200'000'000'000);
+            Chip().GiveBack();
+            connect.join();
+            CHECK_FALSE(started);
+            CHECK_FALSE(encoder.IsInitialized());
+            CHECK_FALSE(stand.Send(encoder));
+            CHECK(encoder.Shutdown());
+            const int sessions = where == At::List ? 0 : 1;
+            CHECK(Chip().Get(&FakeChip::created) == created + sessions);
+            CHECK(Chip().Get(&FakeChip::closed) == closed + sessions);
+            CHECK(Chip().Get(&FakeChip::freeWhileClosing) == freeWhileClosing);
+            CHECK(std::filesystem::exists(OwnMarker()));
+            CHECK(encoder_hang::ProcessWatch().OpensNoMore());
+            [stand.queue release];
+        }
+    }
+}
+
+TEST_CASE("A setup that fails gives the place back, before and after its session is made", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        const int created = Chip().Get(&FakeChip::created), closed = Chip().Get(&FakeChip::closed);
+        VideoEncoder encoder;
+
+        CHECK_FALSE(encoder.Initialize(128, 64, 60, 1, GraphicsContext{}, oxr::protocol::VideoCodec::H265)); // no device
+        CHECK(Chip().Get(&FakeChip::created) == created);
+        CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+        {
+            VideoEncoder other;
+            CHECK(stand.Start(other));
+            CHECK(other.Shutdown());
+        }
+
+        Chip().failsWithSession = true; // an error, but there is a session
+        CHECK_FALSE(stand.Start(encoder));
+        CHECK(Chip().Get(&FakeChip::created) == created + 2); // no relaxed one beside it
+        CHECK(Chip().Get(&FakeChip::closed) == closed + 2);
+        CHECK_FALSE(encoder_hang::ProcessWatch().PlaceTaken());
+        CHECK(stand.Start(encoder));
+        CHECK(encoder.Shutdown());
+        CHECK_FALSE(encoder_hang::ProcessWatch().OpensNoMore());
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("A picture that nobody asks for any more is told as a hang all the same", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        for (const bool leftBehind : {false, true})
+        {
+            INFO((leftBehind ? "the headset has gone and the encoder is left behind" : "the application makes no other picture"));
+            Recover recover;
+            Stand stand;
+            auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+            REQUIRE(stand.Start(*encoder));
+            Chip().Set(FakeChip::Mode::Keeps);
+            const int before = Chip().Get(&FakeChip::pictures);
+            REQUIRE(stand.Send(*encoder));
+            REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+            if (leftBehind)
+            {
+                encoder.reset();
+            }
+            CHECK(WaitFor([] { return std::filesystem::exists(OwnMarker()); }, 3000ms));
+            Chip().GiveBack();
+            CHECK(WaitFor([&] { return *stand.answers == 1; }));
+            [stand.queue release];
+        }
+    }
+}
+
+TEST_CASE("The helper process is not started, whatever encoder_helper says", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        setenv("OXRSYS_ENCODER_HELPER_PATH", "/nonexistent/oxrsys-encoder-helper", 1); // so that no fault starts a real one
+        for (const char* setting : {"true", "auto"})
+        {
+            INFO("encoder_helper = " << setting);
+            Recover recover;
+            Stand stand;
+            VideoEncoder first;
+            REQUIRE(stand.Start(first));
+            VideoEncoder::SessionSettings settings = first.GetSessionSettings();
+            CHECK(first.Shutdown());
+            settings.config.encoderHelperMode = setting;
+            Chip().list = FakeChip::List::Software; // with "auto" this is what asks for the helper, as under Rosetta
+            Lines lines;
+            VideoEncoder encoder;
+            CHECK(encoder.InitializeFrom(settings, stand.Graphics()));
+            CHECK(encoder.EncoderHelperPid() == -1);
+            CHECK(lines.With("in-process encode path") == 1);
+            CHECK(lines.With("out-of-process") == 0);
+            CHECK(lines.With("hardware helper unavailable") == 0);
+            CHECK(encoder.Shutdown());
+            [stand.queue release];
+        }
+        unsetenv("OXRSYS_ENCODER_HELPER_PATH");
+    }
+}
+
+namespace
+{
+std::atomic<bool> gPictureStops{false}, gPictureGoesOn{false};
+}
+
+TEST_CASE("A picture on its way into the session holds up the closing before anybody can see it", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        VideoEncoder encoder;
+        REQUIRE(stand.Start(encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int pictures = Chip().Get(&FakeChip::pictures);
+        const int completeCalls = Chip().Get(&FakeChip::completeCalls), closed = Chip().Get(&FakeChip::closed);
+
+        SECTION("the picture is first")
+        {
+            gPictureStops = gPictureGoesOn = false;
+            encoder_hang::PictureInHookForTesting() = [] {
+                gPictureStops = true;
+                WaitFor([] { return gPictureGoesOn.load(); });
+            };
+            REQUIRE(stand.Send(encoder));
+            REQUIRE(WaitFor([] { return gPictureStops.load(); }));
+            CHECK_FALSE(encoder.Shutdown(100ms));
+            encoder_hang::PictureInHookForTesting() = nullptr;
+            gPictureGoesOn = true;
+            REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == pictures + 1; }));
+            CHECK_FALSE(encoder.Shutdown(100ms));
+            CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls);
+            CHECK(Chip().Get(&FakeChip::closed) == closed);
+            Chip().GiveBack();
+            CHECK(encoder.Shutdown(5s));
+            CHECK(*stand.answers == 1);
+        }
+        SECTION("the closing is first")
+        {
+            Chip().Set(FakeChip::Mode::Blocks);
+            std::atomic<bool> done{false};
+            std::thread end([&] { done = encoder.Shutdown(1s); });
+            REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::completeCalls) == completeCalls + 1; }));
+            CHECK_FALSE(stand.Send(encoder));
+            CHECK(Chip().Get(&FakeChip::pictures) == pictures);
+            Chip().GiveBack();
+            end.join();
+            CHECK(done);
+        }
+        CHECK(Chip().Get(&FakeChip::closed) == closed + 1);
         [stand.queue release];
     }
 }
