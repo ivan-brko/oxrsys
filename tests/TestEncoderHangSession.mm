@@ -626,7 +626,14 @@ TEST_CASE("After a hang that was only slow the session that is open goes on, and
         REQUIRE(WaitFor([] { return !encoder_hang::IsLate(); }));
         CHECK(stand.Send(encoder));
         CHECK(WaitFor([&] { return *stand.answers == 2; }));
+        for (const bool marker : {true, false}) // the marker alone must not be what stops it: a person may delete it
         {
+            INFO((marker ? "with the marker" : "the marker is deleted"));
+            CHECK(std::filesystem::exists(OwnMarker()));
+            if (!marker)
+            {
+                std::filesystem::remove(OwnMarker());
+            }
             VideoEncoder another;
             CHECK_FALSE(another.InitializeFrom(encoder.GetSessionSettings(), stand.Graphics()));
         }
