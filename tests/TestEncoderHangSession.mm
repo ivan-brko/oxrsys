@@ -62,6 +62,7 @@ struct FakeChip
     std::mutex mutex;
     std::condition_variable changed;
     Mode mode = Mode::Answers;
+    std::atomic<bool> hardware{true}; // what new sessions say of themselves
     std::map<const void*, Session> sessions;
     std::vector<Picture> kept;
     // Once each: while the runtime asks for the list of encoders, and in the next creation, which then fails.
@@ -224,6 +225,7 @@ struct Recover
 {
     ~Recover()
     {
+        Chip().hardware = true;
         Chip().GiveBack();
         WaitFor([] { return !encoder_hang::IsLate(); });
         encoder_hang::ProcessWatch().ForgetForTesting();
@@ -287,7 +289,7 @@ OSStatus VTSessionCopyProperty(VTSessionRef, CFStringRef key, CFAllocatorRef, vo
     {
         return kVTPropertyNotSupportedErr;
     }
-    *static_cast<CFBooleanRef*>(value) = (CFBooleanRef)CFRetain(kCFBooleanTrue);
+    *static_cast<CFBooleanRef*>(value) = (CFBooleanRef)CFRetain(Chip().hardware ? kCFBooleanTrue : kCFBooleanFalse);
     return noErr;
 }
 
@@ -781,6 +783,78 @@ TEST_CASE("An encoder that becomes slow is renewed only with encoder_renewal; wi
             CHECK(encoder.Shutdown());
             [stand.queue release];
         }
+    }
+}
+
+TEST_CASE("A headset that goes away with a picture in the encoder: its session is asked for nothing until the picture is out",
+          "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(*encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        const int completeCalls = Chip().Get(&FakeChip::completeCalls), closed = Chip().Get(&FakeChip::closed);
+        std::this_thread::sleep_for(100ms);
+        REQUIRE_FALSE(encoder_hang::IsLate());
+
+        CHECK_FALSE(encoder->Shutdown(200ms));
+        CHECK_FALSE(encoder_hang::IsLate()); // that was before the picture was late
+        CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls);
+        CHECK(Chip().Get(&FakeChip::closed) == closed);
+
+        SECTION("the picture comes back while it waits: closed once")
+        {
+            std::thread chip([] {
+                std::this_thread::sleep_for(50ms);
+                Chip().GiveBack();
+            });
+            CHECK(encoder->Shutdown(5s));
+            chip.join();
+            CHECK(*stand.answers == 1);
+            CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls + 1);
+            CHECK(Chip().Get(&FakeChip::closed) == closed + 1);
+            CHECK(encoder_hang::ProcessWatch().OpensNoMore() == false);
+        }
+        SECTION("it does not come back: left behind after 2 s")
+        {
+            CHECK(encoder_hang::TryToEnd([&] { return encoder_hang::DrainOrLeave(encoder, 500ms); }));
+            CHECK(encoder == nullptr);
+            CHECK(encoder_hang::Hangs());
+            CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls);
+            CHECK(Chip().Get(&FakeChip::closed) == closed);
+        }
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("A software session that keeps a picture until it is asked for it is closed as before", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        Chip().hardware = false;
+        VideoEncoder encoder;
+        REQUIRE(stand.Start(encoder));
+        REQUIRE_FALSE(encoder.InProcessSessionUsesHardware());
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures), completeCalls = Chip().Get(&FakeChip::completeCalls);
+        REQUIRE(stand.Send(encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        std::atomic<bool> closed{false};
+        std::thread end([&] { closed = encoder.Shutdown(5s); });
+        CHECK(WaitFor([&] { return Chip().Get(&FakeChip::completeCalls) == completeCalls + 1; }, 2000ms));
+        Chip().GiveBack();
+        end.join();
+        CHECK(closed);
+        CHECK(*stand.answers == 1);
+        [stand.queue release];
     }
 }
 

@@ -2001,8 +2001,10 @@ bool VideoEncoder::PicturesInHelper()
 
 bool VideoEncoder::PicturesInSession()
 {
+    // Whoever has the session's lock may be about to hand a picture over. After shuttingDown_ nobody else does.
+    std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::try_to_lock);
     std::lock_guard<std::mutex> lock(inProcessContextMutex_);
-    return !inProcessContexts_.empty();
+    return inProcessSessionHardware_ && (!sessionLock.owns_lock() || !inProcessContexts_.empty());
 }
 
 bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
@@ -2069,13 +2071,13 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
     // Metal/VideoToolbox callback context.
     callbackDrain_.Stop();
     // Wait for the helper's pictures: stopping it kills it, and that must not happen while the hardware hangs. For the same
-    // reason nothing asks this process' session to complete or end while a picture is late in it.
-    while (!EncoderHangs() && Clock::now() < deadline &&
-           (PicturesInHelper() || (PicturesInSession() && EncoderIsLate())))
+    // reason nothing asks this process' session to complete or end while a picture is in it, also one that is not late yet: it
+    // may be the one that never comes back. A software session may keep pictures until it is asked, and cannot hang.
+    while (!EncoderHangs() && Clock::now() < deadline && (PicturesInHelper() || PicturesInSession()))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    if (PicturesInHelper() || (PicturesInSession() && EncoderIsLate()))
+    if (PicturesInHelper() || PicturesInSession())
     {
         spdlog::warn("VideoEncoder: not closed, the encoder has not given back every picture");
         return false;
