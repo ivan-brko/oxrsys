@@ -41,8 +41,6 @@ Marker ReadMarker(const std::string& directory)
     return marker;
 }
 
-std::atomic<bool> ending{false};
-
 SleepLog& ProcessSleepLog()
 {
     static SleepLog* const log = new SleepLog(); // as ProcessWatch
@@ -70,6 +68,10 @@ void Write(const std::optional<SleepLog::Line>& line)
 // The session calls back into this code, also after the application has unloaded it.
 void KeepLibraryLoaded()
 {
+    if (void (*const hook)() = LoaderHookForTesting())
+    {
+        hook();
+    }
     Dl_info library = {};
     if (dladdr(reinterpret_cast<const void*>(&KeepLibraryLoaded), &library) == 0 || library.dli_fname == nullptr ||
         library.dli_fbase == nullptr ||
@@ -108,6 +110,18 @@ int64_t SleptNs()
 }
 
 std::atomic<void (*)()>& PictureInHookForTesting()
+{
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
+
+std::atomic<void (*)()>& ClosingHookForTesting()
+{
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
+
+std::atomic<void (*)()>& LoaderHookForTesting()
 {
     static std::atomic<void (*)()> hook{nullptr};
     return hook;
@@ -159,7 +173,9 @@ void WriteMarker(const std::string& directory, const std::string& bootId)
     }
     std::error_code error;
     std::filesystem::create_directories(directory, error);
-    const std::string path = MarkerPath(directory), fresh = path + "." + std::to_string(getpid());
+    static std::atomic<unsigned> writes{0}; // each has a file of its own: two reporters must not rename each other's
+    const std::string path = MarkerPath(directory);
+    const std::string fresh = path + "." + std::to_string(getpid()) + "." + std::to_string(++writes);
     std::ofstream file(fresh, std::ios::trunc);
     file << bootId << ' ' << static_cast<long long>(getpid()) << '\n'
          << kMessage << "\nThis file has no effect after a restart. To stream again without one, delete it; a second hang "
@@ -172,6 +188,7 @@ void WriteMarker(const std::string& directory, const std::string& bootId)
     if (!file || error)
     {
         spdlog::warn("EncoderHang: could not write {}", path);
+        std::filesystem::remove(fresh, error);
     }
 }
 
@@ -184,10 +201,6 @@ bool Hung(Watch& watch, const std::string& directory, int64_t nowNs)
         {
             WriteMarker(directory, BootId());
             spdlog::error("EncoderHang: {}", kMessage);
-            if (!ending)
-            {
-                KeepLibraryLoaded();
-            }
         }
         else
         {
@@ -366,11 +379,6 @@ bool Reservation::Take()
 void Reservation::GiveBack()
 {
     ProcessPlace().GiveBack(std::exchange(number_, 0));
-}
-
-void Ending()
-{
-    ending = true;
 }
 
 void StopWatching()

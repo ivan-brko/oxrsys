@@ -4092,7 +4092,6 @@ extern "C"
     __attribute__((destructor))
     static void CleanupRuntimeOnUnload()
     {
-        oxrsys::encoder_hang::Ending();
         const bool cleaned =
             oxrsys::encoder_hang::TryToEnd([] { return CleanupRuntimeState() == XR_SUCCESS; });
         // Also when the cleanup left a hanging encoder behind: no quick end of the process then (EncoderHang.h).

@@ -264,8 +264,10 @@ TEST_CASE("Encoder hang: the marker is there whole or not at all while it is wri
     }
     SECTION("it cannot be written: the old one stays")
     {
-        std::filesystem::create_directories(MarkerPath(folder.path) + "." + std::to_string(getpid())); // in the new one's way
+        using std::filesystem::perms;
+        std::filesystem::permissions(folder.path, perms::owner_read | perms::owner_exec); // no new file in it
         WriteMarker(folder.path, "boot-b");
+        std::filesystem::permissions(folder.path, perms::owner_all);
         CHECK(MarkerCounts(folder.path, "boot-a"));
     }
     SECTION("nothing is left beside it")
@@ -626,7 +628,7 @@ TEST_CASE("Encoder hang: the place is given back while the watcher tells a hang:
 
     const uint64_t next = slow.place.Take(); // and the place can be had again, with a new watcher
     CHECK(next != 0);
-    CHECK(slow.place.Take() == 0);
+    CHECK(slow.watch.TakePlace() == 0);
     slow.place.GiveBack(number); // an old number does not give it back
     CHECK(slow.watch.PlaceTaken());
     slow.place.GiveBack(next);
@@ -656,6 +658,87 @@ TEST_CASE("Encoder hang: at the end of the process the watcher ends, also when s
     CHECK(slow.count == count);
     slow.place.GiveBack(number);
     CHECK(slow.watch.PlaceTaken()); // left behind: never again
+}
+
+TEST_CASE("Encoder hang: the place is had by one only", "[encoder][hang]")
+{
+    Watch watch; // without a thread: only the numbers
+    const uint64_t first = watch.TakePlace();
+    CHECK(first != 0);
+    CHECK(watch.TakePlace() == 0);
+    CHECK(watch.MayFreePlace(first)); // the refusal did not touch it
+    watch.FreePlace(first);
+    const uint64_t second = watch.TakePlace();
+    CHECK(second != 0);
+    CHECK(second != first);
+}
+
+TEST_CASE("Encoder hang: a hang that the watcher did not get to tell is told before the place is free", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch({.hungNs = 1, .maxStepNs = 10'000 * kMs});
+    bool takenThen = false;
+    Place place(watch, [] { return true; },
+                [&] {
+                    takenThen = watch.PlaceTaken();
+                    Hung(watch, folder.path, NowNs());
+                },
+                std::chrono::hours(1)); // it never comes to a look of its own
+    const uint64_t number = place.Take();
+    REQUIRE(number != 0);
+    const uint64_t closing = watch.Submitted(NowNs() - 1000 * kMs);
+    REQUIRE(watch.Hung(NowNs()));
+    watch.Answered(closing, NowNs(), true);
+    REQUIRE_FALSE(MarkerCounts(folder.path, BootId()));
+    place.GiveBack(number);
+    CHECK(MarkerCounts(folder.path, BootId()));
+    CHECK(takenThen);
+    CHECK_FALSE(watch.PlaceTaken());
+}
+
+namespace
+{
+std::atomic<int> gLoaderCalls{0};
+std::atomic<bool> gLoaderElsewhere{false};
+std::thread::id gThisThread;
+} // namespace
+
+TEST_CASE("Encoder hang: the watcher never asks the loader; who leaves something behind and the end of the process do", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch({.hungNs = 1, .maxStepNs = 10'000 * kMs, .holdNs = 1});
+    gThisThread = std::this_thread::get_id();
+    gLoaderCalls = 0;
+    gLoaderElsewhere = false;
+    LoaderHookForTesting() = [] {
+        ++gLoaderCalls;
+        gLoaderElsewhere = gLoaderElsewhere || std::this_thread::get_id() != gThisThread;
+    };
+    {
+        Place place(watch, [] { return true; }, [&] { Hung(watch, folder.path, NowNs()); }, std::chrono::milliseconds(1));
+        REQUIRE(place.Take() != 0);
+        watch.Submitted(NowNs() - 1000 * kMs);
+        for (int i = 0; i < 5000 && !MarkerCounts(folder.path, BootId()); ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(MarkerCounts(folder.path, BootId()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // what follows the marker
+        CHECK(gLoaderCalls == 0);
+
+        SECTION("the end of the process")
+        {
+            HoldBeforeEnd(watch);
+            CHECK(gLoaderCalls == 1);
+        }
+        SECTION("left behind")
+        {
+            LeftBehind(watch);
+            CHECK(gLoaderCalls == 1);
+        }
+    }
+    CHECK_FALSE(gLoaderElsewhere);
+    LoaderHookForTesting() = nullptr;
 }
 
 TEST_CASE("Encoder hang: the place asks before it is had for good", "[encoder][hang]")

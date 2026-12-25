@@ -290,6 +290,7 @@ struct Recover
     ~Recover()
     {
         encoder_hang::PictureInHookForTesting() = nullptr;
+        encoder_hang::ClosingHookForTesting() = nullptr;
         Chip().hardware = true;
         Chip().list = FakeChip::List::Hardware;
         Chip().doesNotSay = Chip().saysNothing = Chip().failsWithSession = false;
@@ -1315,6 +1316,40 @@ TEST_CASE("A picture on its way into the session holds up the closing before any
             CHECK(done);
         }
         CHECK(Chip().Get(&FakeChip::closed) == closed + 1);
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("The end of the process waits for a closing that has not begun yet", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        const int completeCalls = Chip().Get(&FakeChip::completeCalls), closed = Chip().Get(&FakeChip::closed);
+        gPictureStops = gPictureGoesOn = false;
+        encoder_hang::ClosingHookForTesting() = [] { // the thread that closes is held before it takes the session
+            gPictureStops = true;
+            WaitFor([] { return gPictureGoesOn.load(); });
+        };
+        encoder.reset(); // 0.5 s, then its owner goes on without it
+        REQUIRE(gPictureStops);
+        CHECK(encoder_hang::ProcessWatch().OpensNoMore());
+        CHECK(Chip().Get(&FakeChip::completeCalls) == completeCalls);
+        std::atomic<bool> ended{false};
+        std::thread end([&] {
+            encoder_hang::HoldBeforeEnd(encoder_hang::ProcessWatch());
+            ended = true;
+        });
+        std::this_thread::sleep_for(200ms);
+        CHECK_FALSE(ended);
+        CHECK_FALSE(encoder_hang::Hangs()); // not decided yet
+        gPictureGoesOn = true;
+        end.join();
+        CHECK(WaitFor([&] { return Chip().Get(&FakeChip::closed) == closed + 1; }));
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
     }
 }

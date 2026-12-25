@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -2116,7 +2117,16 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         {
             sessionShutdownStarted_ = true;
             sessionShutdownComplete_ = false;
-            shutdownThread_ = std::thread([this] {
+            // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a picture
+            // without an answer: after 2 s a hang, and the encoder is left behind. It counts from here, before the thread runs,
+            // so that the end of the process never sees a moment in which a closing is on its way and nothing is out.
+            oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
+            const uint64_t closing = inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
+            const auto close = [this, closing, &watch] {
+                if (void (*const hook)() = oxrsys::encoder_hang::ClosingHookForTesting())
+                {
+                    hook();
+                }
                 // CompleteFrames can block in VideoToolbox. Keep it off the
                 // OpenXR teardown thread and expose only a bounded retryable
                 // wait to xrDestroySwapchain/xrDestroySession. Taking the
@@ -2131,16 +2141,11 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                 }
                 if (compressionSession != nullptr)
                 {
-                    // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a
-                    // picture without an answer: after 2 s a hang, and the encoder is left behind.
-                    oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
-                    const uint64_t closing =
-                        inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
                     VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
                     VTCompressionSessionInvalidate(compressionSession);
                     CFRelease(compressionSession);
-                    watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
                 }
+                watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
                 // Only now: the session is gone, or there was none. Tells a hang that this was.
                 place_.GiveBack();
                 ReclaimInProcessFrames("VideoToolbox session invalidated");
@@ -2149,7 +2154,19 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                     sessionShutdownComplete_ = true;
                 }
                 shutdownCondition_.notify_all();
-            });
+            };
+            try
+            {
+                shutdownThread_ = std::thread(close);
+            }
+            catch (const std::system_error& error)
+            {
+                // Nothing was closed: the session and the place stay as they are, and the next Shutdown tries again.
+                watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
+                sessionShutdownStarted_ = false;
+                spdlog::error("VideoEncoder: not closed, no thread for it: {}", error.what());
+                return false;
+            }
         }
     }
 

@@ -340,6 +340,9 @@ int64_t SleptNs();
 uint64_t PictureIn();
 // Only for tests: called at the start of PictureIn, when the picture is no longer to be stopped and nobody can see it yet.
 std::atomic<void (*)()>& PictureInHookForTesting();
+// Only for tests: called by the thread that closes a session, before it takes it; and before each question to the loader.
+std::atomic<void (*)()>& ClosingHookForTesting();
+std::atomic<void (*)()>& LoaderHookForTesting();
 void PictureOut(uint64_t number, bool encoded);
 // Another value after each start of the Mac; empty when macOS does not tell. Not the time of the start: that value moves when
 // the clock is set.
@@ -353,7 +356,9 @@ bool MarkerCounts(const std::string& directory, const std::string& bootId);
 // Written beside the old one and put in its place, so that nobody ever reads half of it.
 void WriteMarker(const std::string& directory, const std::string& bootId);
 
-// Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: one line.
+// Watch::Hung, and when that is new: the marker and one error line. When it is over: one line. It does not keep the library in
+// memory: the thread that looks calls this, and it must not wait for a loader that waits for its end. LeftBehind and
+// HoldBeforeEnd do that.
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
 // False when a session must not be opened now: hung, a picture is late, or the marker counts. After a hang in this process, or
 // after LeftBehind, never again true for this watch. It does not ask whether the place is taken: who has it asks this again.
@@ -364,7 +369,8 @@ void LeftBehind(Watch& watch);
 // The last try of a destructor: whatever has not drained by now is left behind, hang or not.
 std::atomic<bool>& LastTry();
 // For the end of the process: waits until it is clear whether the hardware hangs, when something is out and the place is taken
-// (up to 2 s). Then returns when no picture is in the encoder any more or the time to hold is over.
+// (up to 2 s). Then returns when no picture is in the encoder any more or the time to hold is over. While something is out the
+// library stays in memory.
 void HoldBeforeEnd(Watch& watch);
 
 // The one place for a session of the hardware encoder, with the thread that looks while it is taken. Any thread.
@@ -418,9 +424,6 @@ private:
     uint64_t number_ = 0;
 };
 
-// The library is being unloaded, or the process ends: from now on the thread that looks does not ask the loader for anything,
-// which may be waiting for it. The caller of HoldBeforeEnd keeps the library itself.
-void Ending();
 // For the end of the process, after HoldBeforeEnd: nothing of this file runs on a thread of its own any more.
 void StopWatching();
 // Only for a test program that has several hangs in one process.
