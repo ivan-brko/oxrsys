@@ -30,11 +30,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace oxrsys;
@@ -62,6 +64,8 @@ struct FakeChip
     Mode mode = Mode::Answers;
     std::map<const void*, Session> sessions;
     std::vector<Picture> kept;
+    // Once each: while the runtime asks for the list of encoders, and in the next creation, which then fails.
+    std::function<void()> inList, inFailingCreate;
     int created = 0, pictures = 0, properties = 0, completeCalls = 0, closed = 0;
 
     static void Answer(const Picture& picture)
@@ -233,6 +237,10 @@ extern "C"
 {
 OSStatus VTCopyVideoEncoderList(CFDictionaryRef, CFArrayRef* list)
 {
+    if (const auto once = std::exchange(Chip().inList, nullptr))
+    {
+        once();
+    }
     *list = (CFArrayRef)[@[@{
         (NSString*)kVTVideoEncoderList_CodecType : @(kCMVideoCodecType_HEVC),
         (NSString*)kVTVideoEncoderList_IsHardwareAccelerated : @YES,
@@ -244,6 +252,15 @@ OSStatus VTCompressionSessionCreate(CFAllocatorRef, int32_t, int32_t, CMVideoCod
                                     CFAllocatorRef, VTCompressionOutputCallback callback, void* owner,
                                     VTCompressionSessionRef* session)
 {
+    if (const auto once = std::exchange(Chip().inFailingCreate, nullptr))
+    {
+        {
+            std::lock_guard<std::mutex> lock(Chip().mutex);
+            ++Chip().created;
+        }
+        once();
+        return kVTCouldNotFindVideoEncoderErr;
+    }
     CFMutableDictionaryRef object = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, nullptr, nullptr);
     std::lock_guard<std::mutex> lock(Chip().mutex);
     ++Chip().created;
@@ -672,6 +689,42 @@ TEST_CASE("A headset that disconnects and connects again gets a new encoder ever
         }
         CHECK_FALSE(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
+    }
+}
+
+TEST_CASE("A picture of another encoder that becomes late while an encoder starts stops its session", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        for (const bool late : {false, true})
+        {
+            for (const bool relaxed : {false, true})
+            {
+                INFO((late ? "late" : "in time") << (relaxed ? ", between the required and the relaxed session"
+                                                             : ", between the first question and the session"));
+                Recover recover;
+                Stand stand;
+                encoder_hang::Watch& watch = encoder_hang::ProcessWatch();
+                uint64_t picture = 0;
+                const auto submit = [&] { picture = watch.Submitted(encoder_hang::NowNs() - (late ? 600'000'000 : 0)); };
+                (relaxed ? Chip().inFailingCreate : Chip().inList) = submit;
+                const int created = Chip().Get(&FakeChip::created);
+                VideoEncoder encoder;
+                CHECK(stand.Start(encoder) == !late);
+                CHECK(picture != 0);
+                CHECK(Chip().Get(&FakeChip::created) == created + (relaxed ? 1 : 0) + (late ? 0 : 1));
+                Chip().inList = nullptr;
+                Chip().inFailingCreate = nullptr;
+                watch.Answered(picture, encoder_hang::NowNs(), true);
+                CHECK(encoder.Shutdown());
+                if (late) // it was no hang and nothing was left behind
+                {
+                    CHECK(stand.Start(encoder));
+                    CHECK(encoder.Shutdown());
+                }
+                [stand.queue release];
+            }
+        }
     }
 }
 

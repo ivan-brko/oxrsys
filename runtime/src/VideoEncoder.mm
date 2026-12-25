@@ -1270,8 +1270,23 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             hardwareInProcess ? @YES : @NO,
     };
 
+    // Asked at the start of Initialize; asked again directly before each session, for a picture of another encoder may have
+    // become late meanwhile.
+    const auto mayOpen = [&] {
+        if (forceSoftware || oxrsys::encoder_hang::MayOpenSession())
+        {
+            return true;
+        }
+        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder stopped answering while this one was prepared");
+        return false;
+    };
     VTCompressionSessionRef compressionSession = nullptr;
     bool usedRelaxedHardwareFallback = false;
+    if (!mayOpen())
+    {
+        Shutdown();
+        return false;
+    }
     OSStatus status = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         width,
@@ -1285,6 +1300,11 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         &compressionSession);
     if (status != noErr && hardwareInProcess)
     {
+        if (!mayOpen())
+        {
+            Shutdown();
+            return false;
+        }
         usedRelaxedHardwareFallback = true;
         // The query promised a hardware encoder and the create still refused it.
         // Retry without the requirement rather than failing the session: a slow
