@@ -229,6 +229,35 @@ TEST_CASE("Encoder hang: a hang writes the marker, its end removes it, but not t
     CHECK(MarkerCounts(folder.path, BootId()) == other);
 }
 
+TEST_CASE("Encoder hang: after a hang this process opens no session any more, also when the pictures come back", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    CHECK_FALSE(watch.OpensNoMore());
+    REQUIRE(HungAfter(watch, now, 2000 * kMs));
+    REQUIRE(watch.OpensNoMore());
+    watch.Answered(picture, now, true);
+    CHECK_FALSE(Hung(watch, folder.path, now)); // the session that is open goes on
+    CHECK_FALSE(watch.Late(now));
+    std::filesystem::remove(MarkerPath(folder.path)); // not because of the file
+    now += 600'000 * kMs;
+    CHECK_FALSE(MayOpenSession(watch, folder.path, BootId(), now));
+}
+
+TEST_CASE("Encoder hang: a helper that ends with a late picture in it closes the encoder for this process", "[encoder][hang]")
+{
+    Folder folder;
+    Watch watch;
+    int64_t now = 0;
+    const uint64_t picture = watch.Submitted(now);
+    HungAfter(watch, now, 600 * kMs);
+    watch.HelperEnded(now);
+    watch.Answered(picture, now, false);
+    CHECK_FALSE(MayOpenSession(watch, folder.path, "boot-a", now));
+}
+
 TEST_CASE("Encoder hang: no new session while a picture is late", "[encoder][hang]")
 {
     Folder folder;
@@ -338,11 +367,13 @@ TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not de
         CHECK(slot == nullptr);
         CHECK(closed == 1);
         CHECK(destroyed == 1);
+        CHECK(MayOpenSession(watch, folder.path, BootId(), NowNs()));
     }
     SECTION("not drained, no hang: kept for another try")
     {
         CHECK_FALSE(DrainOrLeave(slot, std::chrono::seconds(0), watch, folder.path));
         CHECK(slot != nullptr);
+        CHECK(MayOpenSession(watch, folder.path, BootId(), NowNs()));
     }
     SECTION("hang")
     {
@@ -360,6 +391,8 @@ TEST_CASE("Encoder hang: a hanging encoder is left behind, not closed and not de
         CHECK(released == 1);
         CHECK(destroyed == 0);
         CHECK_FALSE(MarkerCounts(folder.path, BootId())); // that was no hang
+        CHECK_FALSE(watch.Late(NowNs()));
+        CHECK_FALSE(MayOpenSession(watch, folder.path, BootId(), NowNs())); // but its session may still be open
     }
     SECTION("empty slot")
     {

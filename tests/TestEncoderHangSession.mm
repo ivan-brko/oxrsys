@@ -191,6 +191,9 @@ struct Recover
     {
         Chip().GiveBack();
         WaitFor([] { return !encoder_hang::IsLate(); });
+        encoder_hang::ProcessWatch().ForgetForTesting();
+        std::error_code error;
+        std::filesystem::remove(OwnMarker(), error);
     }
 };
 } // namespace
@@ -319,9 +322,12 @@ TEST_CASE("After a hang the encoder is asked for nothing more, and the applicati
             CHECK(WaitFor([&] { return *stand.answers == 1; }));
             CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
             CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+            // The encoder that was left behind may still be open: no other one is opened, whatever the marker says.
+            std::filesystem::remove(OwnMarker());
+            const int createdAfter = Chip().Get(&FakeChip::created);
             VideoEncoder next;
-            CHECK(stand.Start(next));
-            CHECK(next.Shutdown());
+            CHECK_FALSE(stand.Start(next));
+            CHECK(Chip().Get(&FakeChip::created) == createdAfter);
             [stand.queue release];
         }
     }
@@ -513,6 +519,124 @@ TEST_CASE("The marker of another run stops a new session until it is deleted", "
         std::filesystem::remove(OwnMarker());
         CHECK(stand.Start(encoder));
         CHECK(encoder.Shutdown());
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("After a hang the connection is lost, the pictures come back late, and the headset connects again: refused",
+          "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        const int createdBefore = Chip().Get(&FakeChip::created);
+        auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+        REQUIRE(stand.Start(*encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures);
+        REQUIRE(stand.Send(*encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        const int closedBefore = Chip().Get(&FakeChip::closed);
+        CHECK(encoder_hang::DrainOrLeave(encoder, 500ms)); // as HandleClientDisconnect
+        CHECK(encoder == nullptr);
+        Chip().GiveBack();
+        REQUIRE(WaitFor([&] { return *stand.answers == 1; }));
+        REQUIRE(WaitFor([] { return !encoder_hang::IsLate(); }));
+
+        for (int connection = 0; connection < 3; ++connection) // the headset asks again and again
+        {
+            auto next = encoder_hang::MakeDroppable<VideoEncoder>();
+            CHECK_FALSE(stand.Start(*next));
+        }
+        CHECK(Chip().Get(&FakeChip::created) == createdBefore + 1);
+        CHECK(Chip().Get(&FakeChip::closed) == closedBefore); // the first one is still open: two would have been
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("After a hang that was only slow the session that is open goes on, and no other one is opened", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        VideoEncoder encoder;
+        REQUIRE(stand.Start(encoder));
+        Chip().Set(FakeChip::Mode::Keeps);
+        const int before = Chip().Get(&FakeChip::pictures), created = Chip().Get(&FakeChip::created);
+        REQUIRE(stand.Send(encoder));
+        REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+        REQUIRE(WaitFor([] { return encoder_hang::Hangs(); }));
+        Chip().GiveBack();
+        REQUIRE(WaitFor([&] { return *stand.answers == 1; }));
+        REQUIRE(WaitFor([] { return !encoder_hang::IsLate(); }));
+        CHECK(stand.Send(encoder));
+        CHECK(WaitFor([&] { return *stand.answers == 2; }));
+        {
+            VideoEncoder another;
+            CHECK_FALSE(another.InitializeFrom(encoder.GetSessionSettings(), stand.Graphics()));
+        }
+        CHECK(Chip().Get(&FakeChip::created) == created);
+        CHECK(encoder.Shutdown());
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("After an encoder was left behind without a hang, this process opens no other one", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        for (const bool destructor : {true, false})
+        {
+            INFO((destructor ? "by the last try of a destructor" : "by its last owner"));
+            Recover recover;
+            Stand stand;
+            auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+            REQUIRE(stand.Start(*encoder));
+            Chip().Set(FakeChip::Mode::Keeps);
+            const int before = Chip().Get(&FakeChip::pictures), created = Chip().Get(&FakeChip::created);
+            REQUIRE(stand.Send(*encoder));
+            REQUIRE(WaitFor([&] { return Chip().Get(&FakeChip::pictures) == before + 1; }));
+            if (destructor)
+            {
+                encoder_hang::LastTry() = true; // as TryToEnd does after its eighth try
+                CHECK(encoder_hang::DrainOrLeave(encoder, 50ms));
+                encoder_hang::LastTry() = false;
+            }
+            encoder.reset(); // without the destructor's try: waits 0.5 s and leaves it
+            Chip().GiveBack();
+            REQUIRE(WaitFor([&] { return *stand.answers == 1; }));
+            CHECK_FALSE(encoder_hang::IsLate());
+            CHECK_FALSE(std::filesystem::exists(OwnMarker())); // it never was a hang
+            VideoEncoder next;
+            CHECK_FALSE(stand.Start(next));
+            CHECK(Chip().Get(&FakeChip::created) == created);
+            [stand.queue release];
+        }
+    }
+}
+
+TEST_CASE("A headset that disconnects and connects again gets a new encoder every time", "[encoder][hang]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Stand stand;
+        const int created = Chip().Get(&FakeChip::created), closed = Chip().Get(&FakeChip::closed);
+        for (int connection = 1; connection <= 6; ++connection)
+        {
+            auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
+            REQUIRE(stand.Start(*encoder));
+            REQUIRE(stand.Send(*encoder));
+            REQUIRE(WaitFor([&] { return *stand.answers == connection; }));
+            CHECK(encoder_hang::DrainOrLeave(encoder, 500ms));
+            CHECK(encoder == nullptr);
+            CHECK(Chip().Get(&FakeChip::created) == created + connection);
+            CHECK(Chip().Get(&FakeChip::closed) == closed + connection); // closed before the next one opens
+        }
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
     }
 }

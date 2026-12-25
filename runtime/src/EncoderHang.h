@@ -17,7 +17,8 @@
 // about 5 s after such a hang and 7 s later the kernel panicked in the encoder's driver; another one that stayed almost
 // 4 minutes and ended then did no harm. So after a hang the runtime asks the encoder for nothing more: no picture, no new
 // rate, no new session by any way, and it does not close the hanging session or its helper either. The application goes on and
-// can save its work; only its end is held back until holdNs after the hang.
+// can save its work; only its end is held back until holdNs after the hang. If the pictures come back after all, the session
+// that is open goes on, but this process opens no other one until it ends: one that was left behind may still be open.
 namespace oxrsys::encoder_hang
 {
 struct Settings
@@ -75,6 +76,12 @@ public:
             }
         }
     }
+
+    // From now on this process opens no session any more (MayOpenSession). A hang says it by itself.
+    void OpenNoMore() { openNoMore_ = true; }
+    bool OpensNoMore() const { return openNoMore_; }
+    // Only for a test program that has several hangs in one process.
+    void ForgetForTesting() { openNoMore_ = false; }
 
     // Looks at the time. True when the encoder hangs.
     bool Hung(int64_t nowNs)
@@ -142,6 +149,7 @@ private:
     void SetHung(int64_t nowNs)
     {
         hung_ = true;
+        openNoMore_ = true;
         failed_ = false;
         hungAtNs_ = nowNs;
         change_ = Change::Hung;
@@ -157,6 +165,7 @@ private:
     bool hung_ = false;
     bool failed_ = false;
     Change change_ = Change::None;
+    std::atomic<bool> openNoMore_{false};
 };
 
 // Only for the log: does macOS give back the pictures that were in the encoder when the Mac went to sleep? Not known, and a lost
@@ -263,10 +272,12 @@ void RemoveMarker(const std::string& directory);
 // Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: the
 // marker goes.
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
-// False when a session must not be opened now: hung, a picture is late, or the marker counts.
+// False when a session must not be opened now: hung, a picture is late, or the marker counts. After a hang in this process, or
+// after LeftBehind, never again true for this watch.
 bool MayOpenSession(Watch& watch, const std::string& directory, const std::string& bootId, int64_t nowNs);
-// An encoder session that did not close stays open in memory: one log line, and this library stays loaded for its callbacks.
-void LeftBehind();
+// An encoder session that did not close stays open in memory: one log line, this library stays loaded for its callbacks, and
+// this process opens no other session.
+void LeftBehind(Watch& watch);
 // The last try of a destructor: whatever has not drained by now is left behind, hang or not.
 std::atomic<bool>& LastTry();
 // For the end of the process: returns when no picture is in the encoder any more or the time to hold is over.
@@ -316,7 +327,7 @@ bool DrainOrLeave(std::shared_ptr<Encoder>& slot, std::chrono::nanoseconds timeo
     {
         return false;
     }
-    LeftBehind();
+    LeftBehind(watch);
     slot->ReleaseFrameSources(); // the application may destroy its swapchains
     static_cast<void>(new std::shared_ptr<Encoder>(std::move(slot))); // never deleted
     slot.reset();
@@ -340,7 +351,7 @@ std::shared_ptr<Encoder> MakeDroppable()
             delete encoder;
             return;
         }
-        LeftBehind();
+        LeftBehind(ProcessWatch());
         encoder->ReleaseFrameSources();
     });
 }

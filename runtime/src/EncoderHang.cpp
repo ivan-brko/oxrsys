@@ -170,7 +170,7 @@ bool Hung(Watch& watch, const std::string& directory, int64_t nowNs)
         KeepLibraryLoaded();
         break;
     case Watch::Change::Over:
-        spdlog::warn("EncoderHang: the encoder has answered after all; streaming can go on");
+        spdlog::warn("EncoderHang: the encoder has answered after all; the session that is open goes on");
         RemoveMarker(directory);
         break;
     case Watch::Change::None:
@@ -183,6 +183,16 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
 {
     if (Hung(watch, directory, nowNs) || watch.Late(nowNs))
     {
+        return false;
+    }
+    if (watch.OpensNoMore())
+    {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+        {
+            spdlog::error("EncoderHang: no new encoder session in this process any more: the encoder had stopped answering, or "
+                          "a session was left open. Restart the application.");
+        }
         return false;
     }
     if (MarkerCounts(directory, bootId))
@@ -199,8 +209,9 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
     return true;
 }
 
-void LeftBehind()
+void LeftBehind(Watch& watch)
 {
+    watch.OpenNoMore();
     spdlog::warn("EncoderHang: an encoder session did not close; it is left open in memory until the application ends");
     KeepLibraryLoaded();
 }
