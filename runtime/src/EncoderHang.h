@@ -262,15 +262,13 @@ void PictureOut(uint64_t number, bool encoded);
 std::string BootId();
 
 // The marker file in directory: another process of this start of the Mac saw a hang. Without effect after a restart, when the
-// file cannot be read, or when somebody deletes it.
+// file cannot be read, or when somebody deletes it. The runtime never takes it away, also when the pictures come back: the
+// session that was left behind may still be open, and another process would open one beside it.
 std::string MarkerPath(const std::string& directory);
 bool MarkerCounts(const std::string& directory, const std::string& bootId);
 void WriteMarker(const std::string& directory, const std::string& bootId);
-// Only this process' own.
-void RemoveMarker(const std::string& directory);
 
-// Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: the
-// marker goes.
+// Watch::Hung, and when that is new: one error line, the marker, and the library stays in memory. When it is over: one line.
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs);
 // False when a session must not be opened now: hung, a picture is late, or the marker counts. After a hang in this process, or
 // after LeftBehind, never again true for this watch.

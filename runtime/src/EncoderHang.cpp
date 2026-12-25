@@ -150,15 +150,6 @@ void WriteMarker(const std::string& directory, const std::string& bootId)
     }
 }
 
-void RemoveMarker(const std::string& directory)
-{
-    if (ReadMarker(directory).processId == static_cast<long long>(getpid()))
-    {
-        std::error_code error;
-        std::filesystem::remove(MarkerPath(directory), error);
-    }
-}
-
 bool Hung(Watch& watch, const std::string& directory, int64_t nowNs)
 {
     const bool hung = watch.Hung(nowNs);
@@ -171,7 +162,6 @@ bool Hung(Watch& watch, const std::string& directory, int64_t nowNs)
         break;
     case Watch::Change::Over:
         spdlog::warn("EncoderHang: the encoder has answered after all; the session that is open goes on");
-        RemoveMarker(directory);
         break;
     case Watch::Change::None:
         break;

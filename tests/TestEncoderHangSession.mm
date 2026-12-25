@@ -17,6 +17,10 @@
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -113,6 +117,10 @@ FakeChip& Chip()
 
 // Before the runtime reads its folder: the marker of these tests must never be the person's.
 const std::string kHome = [] {
+    if (getenv("OXRSYS_HANG_SECOND") != nullptr)
+    {
+        return std::string(getenv("HOME")); // SecondProcess
+    }
     const std::string home =
         (std::filesystem::temp_directory_path() / ("oxrsys-hang-home-" + std::to_string(getpid()))).string();
     std::filesystem::create_directories(home + "/Library/Application Support/OXRSys");
@@ -182,6 +190,29 @@ struct Stand
 std::string OwnMarker()
 {
     return encoder_hang::MarkerPath(encoder_hang::MarkerDirectory());
+}
+
+// This program again, with the same folder: starts one encoder and ends. 0 when that was refused or opened as expected.
+int SecondProcess(const char* expected)
+{
+    char path[4096] = {};
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0)
+    {
+        return -1;
+    }
+    setenv("OXRSYS_HANG_SECOND", expected, 1);
+    char name[] = "What a second process of the same start of the Mac gets";
+    char* arguments[] = {path, name, nullptr};
+    pid_t child = 0;
+    const int error = posix_spawn(&child, path, nullptr, nullptr, arguments, *_NSGetEnviron());
+    unsetenv("OXRSYS_HANG_SECOND");
+    int status = 0;
+    if (error != 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status))
+    {
+        return -1;
+    }
+    return WEXITSTATUS(status);
 }
 
 // Whatever a test did: the next one starts with an encoder that answers.
@@ -321,7 +352,7 @@ TEST_CASE("After a hang the encoder is asked for nothing more, and the applicati
             Chip().GiveBack();
             CHECK(WaitFor([&] { return *stand.answers == 1; }));
             CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
-            CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+            CHECK(std::filesystem::exists(OwnMarker()));
             // The encoder that was left behind may still be open: no other one is opened, whatever the marker says.
             std::filesystem::remove(OwnMarker());
             const int createdAfter = Chip().Get(&FakeChip::created);
@@ -376,10 +407,10 @@ TEST_CASE("An idle encoder whose session does not close is left behind too, and 
         CHECK(std::filesystem::exists(OwnMarker()));
         CHECK(encoder_hang::ProcessWatch().HoldLeftNs(encoder_hang::NowNs()) > 200'000'000'000); // the process' end waits
         Chip().GiveBack();
-        // The marker goes although nobody asks for the encoder any more. No Hangs() before this: it would take it away itself.
-        CHECK(WaitFor([] { return !std::filesystem::exists(OwnMarker()); }));
-        CHECK_FALSE(encoder_hang::Hangs());
-        CHECK(Chip().Get(&FakeChip::closed) == closedBefore + 1);
+        // The closing goes on by itself. The marker stays: only a restart of the Mac or a person ends its effect.
+        CHECK(WaitFor([&] { return Chip().Get(&FakeChip::closed) == closedBefore + 1; }));
+        CHECK(WaitFor([] { return !encoder_hang::Hangs(); }));
+        CHECK(std::filesystem::exists(OwnMarker()));
         [stand.queue release];
     }
 }
@@ -552,6 +583,8 @@ TEST_CASE("After a hang the connection is lost, the pictures come back late, and
         }
         CHECK(Chip().Get(&FakeChip::created) == createdBefore + 1);
         CHECK(Chip().Get(&FakeChip::closed) == closedBefore); // the first one is still open: two would have been
+        CHECK(std::filesystem::exists(OwnMarker()));
+        CHECK(SecondProcess("refused") == 0);
         [stand.queue release];
     }
 }
@@ -625,6 +658,7 @@ TEST_CASE("A headset that disconnects and connects again gets a new encoder ever
         Recover recover;
         Stand stand;
         const int created = Chip().Get(&FakeChip::created), closed = Chip().Get(&FakeChip::closed);
+        CHECK(SecondProcess("opened") == 0);
         for (int connection = 1; connection <= 6; ++connection)
         {
             auto encoder = encoder_hang::MakeDroppable<VideoEncoder>();
@@ -637,6 +671,22 @@ TEST_CASE("A headset that disconnects and connects again gets a new encoder ever
             CHECK(Chip().Get(&FakeChip::closed) == closed + connection); // closed before the next one opens
         }
         CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+        [stand.queue release];
+    }
+}
+
+TEST_CASE("What a second process of the same start of the Mac gets", "[.second-process]")
+{
+    @autoreleasepool
+    {
+        const char* expected = getenv("OXRSYS_HANG_SECOND");
+        REQUIRE(expected != nullptr); // only from SecondProcess
+        Stand stand;
+        VideoEncoder encoder;
+        const bool opened = std::string(expected) == "opened";
+        CHECK(stand.Start(encoder) == opened);
+        CHECK(Chip().Get(&FakeChip::created) == (opened ? 1 : 0));
+        CHECK(encoder.Shutdown());
         [stand.queue release];
     }
 }

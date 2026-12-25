@@ -208,7 +208,7 @@ TEST_CASE("Encoder hang: a damaged marker locks nobody out", "[encoder][hang]")
     CHECK(MayOpenSession(watch, folder.path, "boot-a", 0));
 }
 
-TEST_CASE("Encoder hang: a hang writes the marker, its end removes it, but not that of another process", "[encoder][hang]")
+TEST_CASE("Encoder hang: a hang writes the marker, and its end leaves it there", "[encoder][hang]")
 {
     Folder folder;
     Watch watch;
@@ -219,14 +219,12 @@ TEST_CASE("Encoder hang: a hang writes the marker, its end removes it, but not t
     CHECK(MarkerCounts(folder.path, BootId()));
     CHECK_FALSE(MayOpenSession(watch, folder.path, BootId(), now));
 
-    const bool other = GENERATE(false, true);
-    if (other)
-    {
-        folder.Put(BootId() + " 1\n");
-    }
     watch.Answered(picture, now, true);
     CHECK_FALSE(Hung(watch, folder.path, now));
-    CHECK(MarkerCounts(folder.path, BootId()) == other);
+    CHECK(MarkerCounts(folder.path, BootId())); // a session of this process may still be open
+    Watch another; // as another process has it
+    CHECK_FALSE(MayOpenSession(another, folder.path, BootId(), now));
+    CHECK(MayOpenSession(another, folder.path, "after the next start of the Mac", now));
 }
 
 TEST_CASE("Encoder hang: after a hang this process opens no session any more, also when the pictures come back", "[encoder][hang]")
