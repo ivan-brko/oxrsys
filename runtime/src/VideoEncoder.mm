@@ -1330,8 +1330,9 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
 
     // encoder_realtime = "unset" leaves RealTime unset: set to true, the hardware encoder slows down from
     // about 10 to 28 ms per frame about 3 x ExpectedFrameRate frames after the start. Never false: that
-    // stalls when the CPU is busy. Unset, a watchdog renews the session if it slows down anyway.
+    // stalls when the CPU is busy. Unset, a watchdog sees when it slows down anyway, and renews the session with encoder_renewal.
     realTimeUnset_ = initialConfig.encoderRealtime == "unset";
+    renewal_ = initialConfig.encoderRenewal;
     {
         std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
         stallWatchdog_ = oxrsys::encoder_watchdog::StallWatchdog();
@@ -3301,11 +3302,12 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
     if (trip)
     {
         spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms or failed (early {:.2f} "
-                     "ms); last {}",
+                     "ms); last {}{}",
                      stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(),
-                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs));
+                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs),
+                     renewal_ ? "" : "; the session would be renewed now, but encoder_renewal is off");
     }
-    return trip;
+    return trip && renewal_;
 }
 
 void VideoEncoder::RearmStallWatchdog()

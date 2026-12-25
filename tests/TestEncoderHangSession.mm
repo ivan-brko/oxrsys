@@ -728,6 +728,62 @@ TEST_CASE("A picture of another encoder that becomes late while an encoder start
     }
 }
 
+TEST_CASE("An encoder that becomes slow is renewed only with encoder_renewal; without it the log says so once", "[encoder][watchdog]")
+{
+    @autoreleasepool
+    {
+        for (const bool renewal : {false, true})
+        {
+            INFO("encoder_renewal = " << renewal);
+            Recover recover;
+            Stand stand;
+            const int created = Chip().Get(&FakeChip::created);
+            VideoEncoder first;
+            REQUIRE(stand.Start(first));
+            VideoEncoder::SessionSettings settings = first.GetSessionSettings();
+            CHECK(first.Shutdown());
+            settings.config.encoderRealtime = "unset";
+            CHECK_FALSE(settings.config.encoderRenewal); // nobody has to switch it off
+            settings.config.encoderRenewal = renewal;
+            VideoEncoder encoder;
+            REQUIRE(encoder.InitializeFrom(settings, stand.Graphics()));
+            REQUIRE(encoder.RealTimeUnset());
+
+            auto lines = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000);
+            spdlog::default_logger()->sinks().push_back(lines);
+            int asked = 0;
+            // 90 pictures a second in made-up time: 3 s fast, then 12 s slow.
+            for (int picture = 0; picture < 15 * 90; ++picture)
+            {
+                VideoEncoder::FrameMetrics metrics;
+                metrics.encodeDoneNs = 1'000'000'000 + picture * 11'111'111ll;
+                metrics.callbackLatencyMs = picture < 3 * 90 ? 7.0 : 20.0;
+                if (encoder.ObserveStallWatchdog(metrics)) // the server renews the encoder when this is true
+                {
+                    ++asked;
+                    VideoEncoder renewed;
+                    CHECK(renewed.InitializeFrom(encoder.GetSessionSettings(), stand.Graphics()));
+                    CHECK(renewed.Shutdown());
+                }
+            }
+            spdlog::default_logger()->sinks().pop_back();
+            int trips = 0, off = 0;
+            for (const auto& line : lines->last_raw())
+            {
+                const std::string text(line.payload.data(), line.payload.size());
+                trips += text.find("80 % of the frames of 2 s above") != std::string::npos;
+                off += text.find("encoder_renewal is off") != std::string::npos;
+            }
+            CHECK(trips == 1);
+            CHECK(off == (renewal ? 0 : 1));
+            CHECK(asked == (renewal ? 1 : 0));
+            CHECK(Chip().Get(&FakeChip::created) == created + 2 + (renewal ? 1 : 0));
+            CHECK(encoder.Shutdown());
+            [stand.queue release];
+        }
+    }
+}
+
 TEST_CASE("What a second process of the same start of the Mac gets", "[.second-process]")
 {
     @autoreleasepool

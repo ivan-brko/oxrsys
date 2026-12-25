@@ -1029,6 +1029,18 @@ TEST_CASE("Config encoder_realtime is true by default, takes unset, and never fa
     }
 }
 
+TEST_CASE("Config encoder_renewal is off by default", "[config]")
+{
+    CHECK_FALSE(ConfigValues{}.encoderRenewal);
+    const auto renewal = [](const std::string& line) {
+        std::istringstream input("[streaming]\nencoder_realtime = \"unset\"\n" + line);
+        return ParseConfigToml(input).encoderRenewal;
+    };
+    CHECK_FALSE(renewal("")); // as in every package before this setting
+    CHECK(renewal("encoder_renewal = true\n"));
+    CHECK_FALSE(renewal("encoder_renewal = false\n"));
+}
+
 TEST_CASE("Config encoder_input is bgra by default and takes only bgra or nv12", "[config]")
 {
     CHECK(ConfigValues{}.encoderInput == "bgra");

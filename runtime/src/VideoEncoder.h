@@ -223,7 +223,7 @@ public:
 
     // encoder_realtime = "unset" (EncoderStallWatchdog.h): the owner passes every frame this encoder finished.
     // Returns true once, when the callback time has stayed above twice its early level for 2 s and the
-    // session should be renewed. Always false with RealTime set.
+    // session should be renewed. Always false with RealTime set, and without encoder_renewal: then the log says it, once per session.
     bool ObserveStallWatchdog(const FrameMetrics& metrics);
     // The renewal did not happen: keep watching this session.
     void RearmStallWatchdog();
@@ -329,6 +329,7 @@ private:
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
     bool realTimeUnset_ = false; // encoder_realtime = "unset", read once in Initialize
+    bool renewal_ = false;       // encoder_renewal, read once in Initialize
     bool nv12Input_ = false;     // encoder_input = "nv12" granted (VideoInputFormat.h), decided in Initialize
     std::atomic<float> sharpening_{0.0f};  // SetSharpening
     float sharpeningLogged_ = 0.0f;        // the value the log last named (encode thread)
