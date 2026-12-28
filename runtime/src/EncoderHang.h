@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,7 +47,8 @@ class Watch
 public:
     enum class Change { None, Hung, Over };
 
-    explicit Watch(const Settings& settings = {}) : settings_(settings) {}
+    explicit Watch(const Settings& settings = {}, int64_t (*slept)() = nullptr)
+        : settings_(settings), slept_(slept) {}
 
     // Seal and Admit share a lock. A granted submit can still publish its callback ticket
     // after Seal, while the independent call ticket covers the handoff through return.
@@ -58,11 +60,32 @@ public:
     uint64_t Admit(int64_t nowNs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return sealed_ ? 0 : Register(nowNs);
+        if (sealed_)
+        {
+            return 0;
+        }
+        Look(nowNs);
+        calls_.try_emplace(++last_);
+        return last_;
+    }
+    // Admission lasts through return, but only time spent in the driver is charged.
+    // The setup remembers a late list/create across local work and the retry gate.
+    void Timing(uint64_t number, int64_t nowNs, bool running, bool newOperation = false)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
+        auto& call = calls_.at(number);
+        if (newOperation)
+        {
+            call.elapsed = 0;
+        }
+        call.running = running;
+        call.last = nowNs;
     }
     uint64_t Submitted(int64_t nowNs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        Look(nowNs);
         return Register(nowNs);
     }
 
@@ -73,7 +96,7 @@ private:
         {
             Restart(nowNs);
         }
-        pictures_.insert(++last_); // the setup and the closing of a session count as one picture each
+        pictures_.insert(++last_);
         return last_;
     }
 
@@ -83,21 +106,25 @@ public:
     void Answered(uint64_t number, int64_t nowNs, bool encoded)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto found = pictures_.find(number);
-        if (found == pictures_.end())
+        Look(nowNs);
+        if (!calls_.erase(number))
         {
-            return;
-        }
-        const bool oldest = found == pictures_.begin();
-        pictures_.erase(found);
-        if (oldest)
-        {
-            Restart(nowNs);
+            const auto found = pictures_.find(number);
+            if (found == pictures_.end())
+            {
+                return;
+            }
+            const bool oldest = found == pictures_.begin();
+            pictures_.erase(found);
+            if (oldest)
+            {
+                Restart(nowNs);
+            }
         }
         if (hung_)
         {
             failed_ = failed_ || !encoded;
-            if (pictures_.empty() && !failed_)
+            if (pictures_.empty() && calls_.empty() && !failed_)
             {
                 hung_ = false;
                 over_ = true;
@@ -187,7 +214,8 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Look(nowNs);
-        return hung_ || (!pictures_.empty() && waitedNs_ >= settings_.lateNs);
+        return hung_ || (!pictures_.empty() && waitedNs_ >= settings_.lateNs) ||
+               std::any_of(calls_.begin(), calls_.end(), [](const auto& entry) { return entry.second.late; });
     }
 
     // The helper process ended. If a picture was late then, the encoder may hang although nobody waits any more.
@@ -206,7 +234,7 @@ public:
     int64_t HoldLeftNs(int64_t nowNs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return hung_ && !pictures_.empty() ? std::max<int64_t>(0, settings_.holdNs - (nowNs - hungAtNs_)) : 0;
+        return hung_ && (!pictures_.empty() || !calls_.empty()) ? std::max<int64_t>(0, settings_.holdNs - (nowNs - hungAtNs_)) : 0;
     }
 
     // Observe all work, including answers published by calls admitted before Seal.
@@ -214,12 +242,12 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Look(nowNs);
-        return place_ != 0 && !hung_ && !pictures_.empty();
+        return !hung_ && (!calls_.empty() || (place_ != 0 && !pictures_.empty()));
     }
     bool Outstanding()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return !pictures_.empty();
+        return !pictures_.empty() || !calls_.empty();
     }
 
     // What nobody has told yet, each once and the hang first: it is told also when it is over by then.
@@ -242,6 +270,39 @@ private:
 
     void Look(int64_t nowNs)
     {
+        if (slept_)
+        {
+            const int64_t slept = slept_();
+            // The delta of the two raw clocks is stable while awake. Allow for sampling skew.
+            if (lastSleep_ && slept - *lastSleep_ >= 1'000'000)
+            {
+                Restart(nowNs);
+                for (auto& [id, call] : calls_)
+                {
+                    call.last = nowNs;
+                    call.elapsed = call.total = 0;
+                    call.late = false;
+                }
+            }
+            lastSleep_ = std::max(lastSleep_.value_or(slept), slept);
+        }
+        for (auto& [id, call] : calls_)
+        {
+            if (!call.running)
+            {
+                continue;
+            }
+            const auto delta = std::clamp<int64_t>(nowNs - call.last, 0, settings_.maxStepNs);
+            call.elapsed += delta;
+            call.total += delta;
+            call.last = std::max(call.last, nowNs);
+            // Setup's late budget spans all driver work. A hang needs one unanswered operation.
+            call.late |= call.total >= settings_.lateNs;
+            if (!hung_ && call.elapsed >= settings_.hungNs)
+            {
+                SetHung(nowNs);
+            }
+        }
         if (pictures_.empty())
         {
             return;
@@ -264,7 +325,18 @@ private:
         over_ = false;
     }
 
+    struct Operation
+    {
+        int64_t last = 0;
+        int64_t elapsed = 0;
+        int64_t total = 0;
+        bool running = false;
+        bool late = false;
+    };
+    std::map<uint64_t, Operation> calls_;
     const Settings settings_;
+    int64_t (*const slept_)();
+    std::optional<int64_t> lastSleep_;
     std::mutex mutex_;
     std::set<uint64_t> pictures_; // the oldest first
     uint64_t last_ = 0;
@@ -378,6 +450,59 @@ std::atomic<void (*)(Worker)>& LaunchHookForTesting();
 std::atomic<uint64_t (*)(int)>& ClockHookForTesting();
 // Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
 int64_t NowNs();
+// Arguments are evaluated before timing begins. Pause the caller for local processing
+// when the driver delivers a callback on its own stack.
+class Driver
+{
+public:
+    Driver(Watch& watch, uint64_t number) : watch_(watch), number_(number) {}
+
+    template<class Function, class... Args>
+    decltype(auto) operator()(Function function, Args&&... args) const
+    {
+        Scope scope(*this);
+        return function(std::forward<Args>(args)...);
+    }
+
+    class Callback
+    {
+    public:
+        Callback() : caller_(std::exchange(current_, nullptr))
+        {
+            if (caller_) caller_->Timing(false);
+        }
+        ~Callback()
+        {
+            if (caller_) caller_->Timing(true);
+            current_ = caller_;
+        }
+    private:
+        const Driver* caller_;
+    };
+
+private:
+    struct Scope
+    {
+        explicit Scope(const Driver& driver) : previous(std::exchange(current_, &driver))
+        {
+            driver.Timing(true, true);
+        }
+        ~Scope()
+        {
+            current_->Timing(false);
+            current_ = previous;
+        }
+        const Driver* previous;
+    };
+    void Timing(bool running, bool start = false) const
+    {
+        if (number_) watch_.Timing(number_, NowNs(), running, start);
+    }
+    inline static thread_local const Driver* current_ = nullptr;
+    Watch& watch_;
+    uint64_t number_;
+};
+
 // Separate from callback lifetime. A synchronous answer cannot retire its caller.
 class Call
 {
@@ -387,6 +512,7 @@ public:
     Call& operator=(const Call&) = delete;
     ~Call() { Finish(); }
     explicit operator bool() const { return number_ != 0; }
+    Driver Device() const { return Driver(watch_, number_); }
     void Finish()
     {
         if (number_)

@@ -929,3 +929,97 @@ TEST_CASE("The actual watch clock excludes sleep", "[guests4]")
     CHECK(SleptNs() == 10000);
     ClockHookForTesting() = nullptr;
 }
+
+namespace
+{
+int64_t awake, asleep;
+struct GuestClock
+{
+    GuestClock()
+    {
+        awake = asleep = 0;
+        ClockHookForTesting() = [](int clock) -> uint64_t {
+            return awake + (clock == CLOCK_MONOTONIC_RAW ? asleep : 0);
+        };
+    }
+    ~GuestClock() { ClockHookForTesting() = nullptr; }
+    void Advance(Watch& watch, int ticks)
+    {
+        while (ticks-- > 0)
+        {
+            awake += 100 * kMs;
+            watch.Hung(NowNs());
+        }
+    }
+};
+}
+
+TEST_CASE("Only driver work can hang an admitted call", "[guests5]")
+{
+    GuestClock clock;
+    Watch watch({}, SleptNs);
+    REQUIRE(watch.TakePlace());
+    Call call(watch);
+    clock.Advance(watch, 25); // worker queue, marker read or log
+    CHECK(watch.Outstanding());
+    CHECK_FALSE(watch.Late(NowNs()));
+    for (int i = 0; i < 10; ++i)
+    {
+        call.Device()([&] { clock.Advance(watch, 3); });
+        clock.Advance(watch, 21);
+    }
+    CHECK(watch.Late(NowNs())); // cumulative driver time exceeded the setup budget
+    CHECK_FALSE(watch.Hung(NowNs())); // every individual call returned
+    call.Finish();
+    Call submit(watch);
+    submit.Device()([&] {
+        const auto picture = watch.Submitted(NowNs());
+        clock.Advance(watch, 2);
+        {
+            Driver::Callback callback;
+            watch.Answered(picture, NowNs(), true);
+            clock.Advance(watch, 25); // copying on the synchronous callback stack
+            CHECK_FALSE(watch.Late(NowNs()));
+            CHECK(watch.Undecided(NowNs()));
+        }
+        clock.Advance(watch, 17); // driver still has not returned
+        CHECK_FALSE(watch.Hung(NowNs()));
+        awake += 100 * kMs; // threshold between watcher polls, caught on return
+    });
+    CHECK(watch.OpensNoMore());
+    CHECK(watch.TakeChange() == Watch::Change::Hung);
+    CHECK(watch.HoldLeftNs(NowNs()) > 0);
+    submit.Finish();
+    CHECK_FALSE(watch.Outstanding());
+    CHECK(watch.TakeChange() == Watch::Change::Over);
+}
+
+TEST_CASE("A sleep restarts the full wait for both promises and calls", "[guests5]")
+{
+    const int before = GENERATE(0, 14, 19);
+    const bool submit = GENERATE(false, true);
+    GuestClock clock;
+    Watch watch({}, SleptNs);
+    auto stall = [&] {
+        clock.Advance(watch, before);
+        asleep += 8LL * 3600 * 1000 * kMs;
+        CHECK_FALSE(watch.Hung(NowNs()));
+        CHECK_FALSE(watch.Late(NowNs()));
+        clock.Advance(watch, 19);
+        CHECK_FALSE(watch.Hung(NowNs()));
+        clock.Advance(watch, 1);
+        CHECK(watch.Hung(NowNs()));
+        CHECK(watch.TakeChange() == Watch::Change::Hung);
+    };
+    if (submit)
+    {
+        Call call(watch);
+        call.Device()(stall);
+    }
+    else
+    {
+        const auto picture = watch.Submitted(NowNs());
+        stall();
+        watch.Answered(picture, NowNs(), true);
+    }
+}

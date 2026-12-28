@@ -331,7 +331,7 @@ private:
     bool inProcessSessionHardware_ = false; // true also when VideoToolbox does not say
     bool SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
                oxr::protocol::VideoCodec codec);
-    // The setup counts as one picture for EncoderHang.h. False: the encoder hung in it, also when it has answered since.
+    // Admission spans all setup operations. False: the encoder hung in it, also when it has answered since.
     bool EndSetup();
     oxrsys::encoder_hang::Reservation place_; // from Initialize until its session is closed
     uint64_t setupNumber_ = 0;

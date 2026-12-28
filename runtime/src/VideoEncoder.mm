@@ -364,10 +364,10 @@ enum class Hardware
 // the architecture: VTCopyVideoEncoderList reports, per codec, whether a
 // hardware encoder is visible here. If the list cannot be had, nothing is
 // opened to find out: the session itself then asks for the hardware first.
-Hardware HardwareEncoderInProcess(CMVideoCodecType codecType)
+Hardware HardwareEncoderInProcess(const oxrsys::encoder_hang::Driver& deviceCall, CMVideoCodecType codecType)
 {
     CFArrayRef encoderList = nullptr;
-    if (VTCopyVideoEncoderList(nullptr, &encoderList) != noErr || encoderList == nullptr)
+    if (deviceCall(VTCopyVideoEncoderList, nullptr, &encoderList) != noErr || encoderList == nullptr)
     {
         return Hardware::Unknown;
     }
@@ -393,10 +393,10 @@ Hardware HardwareEncoderInProcess(CMVideoCodecType codecType)
     return answer;
 }
 
-Hardware SessionHardware(VTCompressionSessionRef session)
+Hardware SessionHardware(const oxrsys::encoder_hang::Driver& deviceCall, VTCompressionSessionRef session)
 {
     CFBooleanRef hardwareRef = nullptr;
-    if (VTSessionCopyProperty(session,
+    if (deviceCall(VTSessionCopyProperty, session,
                               kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
                               kCFAllocatorDefault, &hardwareRef) != noErr ||
         hardwareRef == nullptr)
@@ -848,6 +848,7 @@ struct VideoEncoder::CompressionCallbackBridge
                          VTEncodeInfoFlags infoFlags,
                          CMSampleBufferRef sampleBuffer)
     {
+        oxrsys::encoder_hang::Driver::Callback localWork;
         auto* encoder = static_cast<VideoEncoder*>(outputCallbackRefCon);
         if (encoder == nullptr)
         {
@@ -861,7 +862,13 @@ struct VideoEncoder::CompressionCallbackBridge
             return;
         }
 
-        if (status != noErr || sampleBuffer == nullptr || (infoFlags & kVTEncodeInfo_FrameDropped))
+        const bool dropped = status != noErr || sampleBuffer == nullptr || (infoFlags & kVTEncodeInfo_FrameDropped);
+        // Keep the callback lease until FinalizeEncodeFrame, but the encoder already answered.
+        if (context->hangNumber)
+        {
+            oxrsys::encoder_hang::PictureOut(std::exchange(context->hangNumber, 0), !dropped);
+        }
+        if (dropped)
         {
             FinalizeEncodeFrame(context, true);
             return;
@@ -1263,7 +1270,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     // Tests can pin the in-process session to the software encoder, the one a
     // Rosetta host falls back to when the helper dies, on any machine.
     const bool forceSoftware = forceSoftwareForTesting_;
-    // From here to EndSetup the setup is a picture for the watch: the first and every other question to VideoToolbox can block.
+    // Keep admission through setup. Time individual questions, excluding the code between them.
     if (!forceSoftware)
     {
         setupStartedNs_ = oxrsys::encoder_hang::NowNs();
@@ -1273,7 +1280,8 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
             return false;
         }
     }
-    const Hardware listed = forceSoftware ? Hardware::No : HardwareEncoderInProcess(VideoToolboxCodecType(codec_));
+    const oxrsys::encoder_hang::Driver deviceCall(oxrsys::encoder_hang::ProcessWatch(), setupNumber_);
+    const Hardware listed = forceSoftware ? Hardware::No : HardwareEncoderInProcess(deviceCall, VideoToolboxCodecType(codec_));
     const bool hardwareInProcess = listed != Hardware::No;
     {
         oxrsys::encoder::EncodePathInputs pathInputs;
@@ -1316,13 +1324,13 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
         {
             return true;
         }
-        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder stopped answering while this one was prepared");
+        spdlog::error("VideoEncoder: no new encoder session: setup late or admission refused");
         return false;
     };
     // Whatever VideoToolbox hands out is in videoToolbox_.session from then on, also after an error: Shutdown closes it.
     const auto open = [&](NSDictionary* spec) {
         VTCompressionSessionRef session = nullptr;
-        const OSStatus status = VTCompressionSessionCreate(
+        const OSStatus status = deviceCall(VTCompressionSessionCreate,
             kCFAllocatorDefault, width, frameHeight_, VideoToolboxCodecType(codec_), (__bridge CFDictionaryRef)spec, nullptr,
             kCFAllocatorDefault, &VideoEncoder::CompressionCallbackBridge::Callback, this, &session);
         std::lock_guard<std::timed_mutex> sessionLock(videoToolboxSessionMutex_);
@@ -1372,10 +1380,10 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     }
     if (!realTimeUnset_)
     {
-        VTSessionSetProperty(compressionSession,
+        deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     }
-    VTSessionSetProperty(compressionSession,
+    deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 
     // Define one deterministic SDR color contract for every encoded stream. VideoToolbox embeds
@@ -1396,13 +1404,13 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     const bool inProcessHardwareAllowed =
         !forceSoftware &&
         hardwareInProcess &&
-        (!usedRelaxedHardwareFallback || SessionHardware(compressionSession) != Hardware::No);
+        (!usedRelaxedHardwareFallback || SessionHardware(deviceCall, compressionSession) != Hardware::No);
     bool inProcessTenBit = false;
     if (requestedTenBit && !inProcessHardwareAllowed)
     {
         // In-process software HEVC Main10 is ~72% slower than 8-bit Main (33.6 ms vs 19.5 ms
         // under Rosetta), so software fallback sessions always downgrade to 8-bit Main.
-        VTSessionSetProperty(compressionSession,
+        deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_ProfileLevel,
             VideoToolboxProfileLevel(codec_, false));
         if (encodePath_.useHelper)
@@ -1416,7 +1424,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     }
     else
     {
-        const OSStatus profileStatus = VTSessionSetProperty(compressionSession,
+        const OSStatus profileStatus = deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_ProfileLevel,
             VideoToolboxProfileLevel(codec_, requestedTenBit));
         if (requestedTenBit)
@@ -1428,7 +1436,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
             }
             else
             {
-                VTSessionSetProperty(compressionSession,
+                deviceCall(VTSessionSetProperty, compressionSession,
                     kVTCompressionPropertyKey_ProfileLevel,
                     VideoToolboxProfileLevel(codec_, false));
                 spdlog::warn("VideoEncoder: HEVC Main10 profile unavailable ({}); falling back to 8-bit Main",
@@ -1438,13 +1446,13 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     }
     if (preset == "speed")
     {
-        VTSessionSetProperty(compressionSession,
+        deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
         spdlog::info("VideoEncoder: Using 'speed' preset (prioritize speed)");
     }
     else if (preset == "quality")
     {
-        VTSessionSetProperty(compressionSession,
+        deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
         spdlog::info("VideoEncoder: Using 'quality' preset");
     }
@@ -1462,13 +1470,13 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     }
     int avgBitrate = rate.bitrateMbps * 1000000;
     CFNumberRef bitrateRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
-    VTSessionSetProperty(compressionSession,
+    deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_AverageBitRate, bitrateRef);
     CFRelease(bitrateRef);
 
     double peakBytesPerSecond = (double)(rate.bitrateMbps * 1000000) * 1.5 / 8.0;
     NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
-    VTSessionSetProperty(compressionSession,
+    deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
 
     // encoder_min_qp: a floor under the quantiser, against single large pictures. The rate control above keeps an average
@@ -1489,7 +1497,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     {
         const int minQp = rate.minQp;
         CFNumberRef minQpRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minQp);
-        const OSStatus minQpStatus = VTSessionSetProperty(compressionSession,
+        const OSStatus minQpStatus = deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_MinAllowedFrameQP, minQpRef);
         CFRelease(minQpRef);
         if (minQpStatus != noErr)
@@ -1508,7 +1516,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
         oxrsys::encoder_keyframes::LimitsFor(keyframeIntervalSec, fps);
     const int keyframeInterval = keyframeLimits.pictures;
     CFNumberRef intervalRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &keyframeInterval);
-    const OSStatus intervalStatus = VTSessionSetProperty(compressionSession,
+    const OSStatus intervalStatus = deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_MaxKeyFrameInterval, intervalRef);
     CFRelease(intervalRef);
     if (keyframeIntervalSec == 0)
@@ -1519,19 +1527,19 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
 
     const double keyframeDuration = keyframeLimits.seconds;
     CFNumberRef durationRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &keyframeDuration);
-    VTSessionSetProperty(compressionSession,
+    deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, durationRef);
     CFRelease(durationRef);
 
     int expectedFps = std::max(fps, 1u);
     CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &expectedFps);
-    VTSessionSetProperty(compressionSession,
+    deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
     CFRelease(fpsRef);
 
     int maxFrameDelay = 0;
     CFNumberRef delayRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxFrameDelay);
-    const OSStatus maxFrameDelayStatus = VTSessionSetProperty(compressionSession,
+    const OSStatus maxFrameDelayStatus = deviceCall(VTSessionSetProperty, compressionSession,
         kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
     CFRelease(delayRef);
     if (maxFrameDelayStatus != noErr)
@@ -1542,12 +1550,12 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
                      maxFrameDelayStatus);
     }
 
-    OSStatus prepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+    OSStatus prepareStatus = deviceCall(VTCompressionSessionPrepareToEncodeFrames, compressionSession);
     if (prepareStatus != noErr && inProcessTenBit)
     {
         spdlog::warn("VideoEncoder: HEVC Main10 failed to prepare ({}); downgrading to 8-bit Main",
                      prepareStatus);
-        const OSStatus downgradeStatus = VTSessionSetProperty(compressionSession,
+        const OSStatus downgradeStatus = deviceCall(VTSessionSetProperty, compressionSession,
             kVTCompressionPropertyKey_ProfileLevel,
             VideoToolboxProfileLevel(codec_, false));
         if (downgradeStatus != noErr)
@@ -1558,7 +1566,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
         else
         {
             inProcessTenBit = false;
-            const OSStatus reprepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+            const OSStatus reprepareStatus = deviceCall(VTCompressionSessionPrepareToEncodeFrames, compressionSession);
             if (reprepareStatus != noErr)
             {
                 spdlog::warn("VideoEncoder: failed to re-prepare downgraded 8-bit Main HEVC session ({})",
@@ -1571,13 +1579,13 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     // RequireHardware=NO meant a Rosetta host ran the software HEVC encoder with
     // nothing in the log to say so; a line here makes that impossible.
     {
-        const Hardware sessionHardware = SessionHardware(compressionSession);
+        const Hardware sessionHardware = SessionHardware(deviceCall, compressionSession);
         const bool sessionUsesHardware = sessionHardware != Hardware::No;
         inProcessSessionHardware_ = sessionUsesHardware;
         if (inProcessTenBit && !sessionUsesHardware)
         {
             spdlog::warn("VideoEncoder: HEVC Main10 session fell back to software; downgrading to 8-bit Main");
-            const OSStatus downgradeStatus = VTSessionSetProperty(compressionSession,
+            const OSStatus downgradeStatus = deviceCall(VTSessionSetProperty, compressionSession,
                 kVTCompressionPropertyKey_ProfileLevel,
                 VideoToolboxProfileLevel(codec_, false));
             if (downgradeStatus != noErr)
@@ -1589,7 +1597,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
             {
                 inProcessTenBit = false;
                 const OSStatus reprepareStatus =
-                    VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+                    deviceCall(VTCompressionSessionPrepareToEncodeFrames, compressionSession);
                 if (reprepareStatus != noErr)
                 {
                     spdlog::warn("VideoEncoder: failed to re-prepare downgraded 8-bit Main HEVC session ({})",
@@ -2136,9 +2144,7 @@ bool VideoEncoder::ShutdownLocked(std::chrono::nanoseconds timeout)
         {
             sessionShutdownStarted_ = true;
             sessionShutdownComplete_ = false;
-            // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a picture
-            // without an answer: after 2 s a hang, and the encoder is left behind. It counts from here, before the thread runs,
-            // so that the end of the process never sees a moment in which a closing is on its way and nothing is out.
+            // Register before launching, time only the driver's work on the worker.
             oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
             const uint64_t closing = watch.Admit(oxrsys::encoder_hang::NowNs());
             if (!closing)
@@ -2165,9 +2171,10 @@ bool VideoEncoder::ShutdownLocked(std::chrono::nanoseconds timeout)
                 }
                 if (compressionSession != nullptr)
                 {
-                    VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
-                    VTCompressionSessionInvalidate(compressionSession);
-                    CFRelease(compressionSession);
+                    const oxrsys::encoder_hang::Driver deviceCall(watch, closing);
+                    deviceCall(VTCompressionSessionCompleteFrames, compressionSession, kCMTimeInvalid);
+                    deviceCall(VTCompressionSessionInvalidate, compressionSession);
+                    deviceCall(CFRelease, compressionSession);
                 }
                 watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
                 // Only now: the session is gone, or there was none. Tells a hang that this was.
@@ -2365,8 +2372,8 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
         {
             return true;
         }
-        VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
-        CFRelease(compressionSession);
+        flush.Device()(VTCompressionSessionCompleteFrames, compressionSession, kCMTimeInvalid);
+        flush.Device()(CFRelease, compressionSession);
         flush.Finish();
 
         if (inFlightFrameCount_.load() == 0)
@@ -3140,7 +3147,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                     this->inProcessContexts_[cookie] = context;
                 }
 
-                status = VTCompressionSessionEncodeFrame(
+                status = submit.Device()(VTCompressionSessionEncodeFrame,
                     compressionSession,
                     videoRangeBuffer != nullptr ? videoRangeBuffer : pixelBuffer,
                     presentationTime,
@@ -3457,7 +3464,7 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
             int avgBitrate = encoderMbps * 1000000;
             CFNumberRef bitrateRef =
                 CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
-            status = VTSessionSetProperty(
+            status = change.Device()(VTSessionSetProperty,
                 compressionSession, kVTCompressionPropertyKey_AverageBitRate, bitrateRef);
             CFRelease(bitrateRef);
 
@@ -3465,7 +3472,7 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
             {
                 double peakBytesPerSecond = (double)(encoderMbps * 1000000) * 1.5 / 8.0;
                 NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
-                VTSessionSetProperty(compressionSession,
+                change.Device()(VTSessionSetProperty, compressionSession,
                     kVTCompressionPropertyKey_DataRateLimits,
                     (__bridge CFArrayRef)dataRateLimits);
 

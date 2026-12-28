@@ -98,7 +98,7 @@ Place& ProcessPlace()
 
 Watch& ProcessWatch()
 {
-    static Watch* const watch = new Watch();
+    static Watch* const watch = new Watch({}, SleptNs);
     return *watch;
 }
 
@@ -128,7 +128,8 @@ int64_t NowNs()
 int64_t SleptNs()
 {
     // The first of the two clocks goes on while the Mac sleeps.
-    return ReadClock(CLOCK_MONOTONIC_RAW) - NowNs();
+    const int64_t continuous = ReadClock(CLOCK_MONOTONIC_RAW);
+    return continuous - NowNs();
 }
 
 std::atomic<void (*)()>& PictureInHookForTesting()
