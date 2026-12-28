@@ -102,15 +102,33 @@ Watch& ProcessWatch()
     return *watch;
 }
 
+std::atomic<void (*)(Worker)>& LaunchHookForTesting()
+{
+    static std::atomic<void (*)(Worker)> hook{nullptr};
+    return hook;
+}
+
+std::atomic<uint64_t (*)(int)>& ClockHookForTesting()
+{
+    static std::atomic<uint64_t (*)(int)> hook{nullptr};
+    return hook;
+}
+
+static int64_t ReadClock(clockid_t clock)
+{
+    const auto hook = ClockHookForTesting().load();
+    return static_cast<int64_t>(hook ? hook(clock) : clock_gettime_nsec_np(clock));
+}
+
 int64_t NowNs()
 {
-    return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    return ReadClock(CLOCK_UPTIME_RAW);
 }
 
 int64_t SleptNs()
 {
     // The first of the two clocks goes on while the Mac sleeps.
-    return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) - NowNs();
+    return ReadClock(CLOCK_MONOTONIC_RAW) - NowNs();
 }
 
 std::atomic<void (*)()>& PictureInHookForTesting()
@@ -342,18 +360,19 @@ bool Place::LockDevice()
 
 void Place::Release(uint64_t number)
 {
-    if (watch_.MayFreePlace(number))
+    if (watch_.FreePlace(number) && device_ >= 0)
     {
-        if (device_ >= 0)
-        {
-            close(std::exchange(device_, -1));
-        }
-        watch_.FreePlace(number);
+        close(std::exchange(device_, -1));
     }
 }
 
 uint64_t Place::Take()
 {
+    std::unique_lock<std::mutex> lock(threadMutex_, std::try_to_lock);
+    if (!lock)
+    {
+        return 0;
+    }
     // First the place, then the questions: from here on nobody else can open a session whose hang would come after the answer.
     const uint64_t number = watch_.TakePlace();
     if (number == 0)
@@ -369,9 +388,12 @@ uint64_t Place::Take()
         Release(number);
         return 0;
     }
-    std::lock_guard<std::mutex> lock(threadMutex_);
     try
     {
+        if (const auto hook = LaunchHookForTesting().load())
+        {
+            hook(Worker::Watcher);
+        }
         thread_ = std::thread([this] { LookUntilStopped(); });
     }
     catch (const std::system_error& error)
@@ -383,13 +405,29 @@ uint64_t Place::Take()
     return number;
 }
 
+std::atomic<void (*)(Place&, uint64_t)>& Place::ReturnHookForTesting()
+{
+    static std::atomic<void (*)(Place&, uint64_t)> hook{nullptr};
+    return hook;
+}
+
 void Place::GiveBack(uint64_t number)
 {
+    if (!number)
+    {
+        return;
+    }
+    if (const auto hook = ReturnHookForTesting().exchange(nullptr))
+    {
+        hook(*this, number);
+    }
+    // Validate under the same lock as start and join. A delayed duplicate cannot join a successor.
+    std::lock_guard<std::mutex> lock(threadMutex_);
     if (!watch_.MayFreePlace(number))
     {
         return;
     }
-    StopLooking();
+    JoinLocked();
     look_(); // a hang that the thread did not get to tell
     Release(number);
 }
@@ -397,6 +435,12 @@ void Place::GiveBack(uint64_t number)
 void Place::StopLooking()
 {
     std::lock_guard<std::mutex> lock(threadMutex_);
+    watch_.Seal();
+    JoinLocked();
+}
+
+void Place::JoinLocked()
+{
     if (!thread_.joinable())
     {
         return;
@@ -431,7 +475,7 @@ bool Reservation::Take()
 
 void Reservation::GiveBack()
 {
-    ProcessPlace().GiveBack(std::exchange(number_, 0));
+    ProcessPlace().GiveBack(number_.exchange(0));
 }
 
 void StopWatching()
@@ -446,7 +490,8 @@ void ForgetForTesting()
 
 void Place::ResetForTesting()
 {
-    StopLooking();
+    std::lock_guard<std::mutex> lock(threadMutex_);
+    JoinLocked();
     if (device_ >= 0)
     {
         close(std::exchange(device_, -1));

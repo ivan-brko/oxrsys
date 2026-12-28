@@ -1979,7 +1979,8 @@ void StreamingServer::EncodeThread()
                     Recorder::Get().Finish(labToken, lab::FrameOutcome::SendDropped);
                     return;
                 }
-                if (encoder->ObserveStallWatchdog(metrics))
+                if (encoder->ObserveStallWatchdog(metrics) &&
+                    oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::Renewal))
                 {
                     server->encoderRenewRequest_.Request(encoder->Generation());
                 }

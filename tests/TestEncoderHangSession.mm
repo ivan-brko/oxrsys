@@ -1393,3 +1393,26 @@ TEST_CASE("Two late lists refuse a third before enumeration", "[guests1]")
         [stand.queue release];
     }
 }
+
+TEST_CASE("Close thread failure is retryable and two shutdowns cannot join together", "[guests4]")
+{
+    Recover recover;
+    VideoEncoder encoder; // no device or initialization required
+    encoder_hang::LaunchHookForTesting() = [](encoder_hang::Worker worker) {
+        if (worker == encoder_hang::Worker::Close)
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    };
+    const bool first = encoder.Shutdown();
+    encoder_hang::LaunchHookForTesting() = nullptr;
+    CHECK_FALSE(first);
+    CHECK_FALSE(encoder_hang::ProcessWatch().Outstanding());
+    static std::atomic<VideoEncoder*> owner{};
+    static std::atomic<bool> second{};
+    owner = &encoder;
+    second = true;
+    encoder_hang::ClosingHookForTesting() = [] { second = owner.load()->Shutdown(); };
+    CHECK(encoder.Shutdown());
+    encoder_hang::ClosingHookForTesting() = nullptr;
+    CHECK_FALSE(second.load());
+    owner = nullptr;
+}

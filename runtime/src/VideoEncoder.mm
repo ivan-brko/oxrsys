@@ -942,9 +942,16 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                                uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
                                oxr::protocol::VideoCodec codec)
 {
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    return lock && InitializeLocked(width, height, fps, bitrateMbps, graphicsContext, codec);
+}
+
+bool VideoEncoder::InitializeLocked(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrateMbps,
+                                    const GraphicsContext& graphicsContext, oxr::protocol::VideoCodec codec)
+{
     @autoreleasepool
     {
-    if (!Shutdown())
+    if (!ShutdownLocked(std::chrono::milliseconds(500)))
     {
         spdlog::error("VideoEncoder: Previous encoder generation did not drain");
         return false;
@@ -987,7 +994,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     {
         setupFailedLate_ = setupLate_;
         initialized_ = false;
-        Shutdown();
+        ShutdownLocked(std::chrono::milliseconds(500));
         return false;
     }
     return true;
@@ -2092,6 +2099,12 @@ bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void*
 
 bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
 {
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    return lock && ShutdownLocked(timeout);
+}
+
+bool VideoEncoder::ShutdownLocked(std::chrono::nanoseconds timeout)
+{
     const auto deadline = Clock::now() + timeout;
     shuttingDown_.store(true);
     initialized_.store(false, std::memory_order_release);
@@ -2168,6 +2181,10 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
             };
             try
             {
+                if (const auto hook = oxrsys::encoder_hang::LaunchHookForTesting().load())
+                {
+                    hook(oxrsys::encoder_hang::Worker::Close);
+                }
                 shutdownThread_ = std::thread(close);
             }
             catch (const std::system_error& error)
@@ -3313,12 +3330,17 @@ VideoEncoder::SessionSettings VideoEncoder::GetSessionSettings() const
 
 bool VideoEncoder::InitializeFrom(const SessionSettings& settings, const GraphicsContext& graphicsContext)
 {
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    if (!lock)
+    {
+        return false;
+    }
     foveationSettings_ = settings.foveation;
     tenBit_ = settings.tenBit;
     packedAlpha_ = settings.packedAlpha;
     forceSoftwareForTesting_ = settings.forceSoftwareForTesting;
     pinnedConfig_ = settings.config;
-    return Initialize(settings.width, settings.height, settings.fps, settings.bitrateMbps, graphicsContext,
+    return InitializeLocked(settings.width, settings.height, settings.fps, settings.bitrateMbps, graphicsContext,
                       settings.codec);
 }
 

@@ -878,3 +878,54 @@ TEST_CASE("The device lock survives a retained owner and dies with the process",
     place.GiveBack(next);
     CHECK(std::filesystem::exists(folder.path + "/encoder.lock"));
 }
+
+TEST_CASE("A duplicate return never stops the next watcher", "[guests4]")
+{
+    Watch watch;
+    std::atomic<int> looks{0};
+    Place place(watch, [] { return true; }, [&] { ++looks; }, std::chrono::hours(1));
+    const auto first = place.Take();
+    REQUIRE(first != 0);
+    static uint64_t next;
+    next = 0;
+    Place::ReturnHookForTesting() = [](Place& owner, uint64_t number) {
+        owner.GiveBack(number);
+        next = owner.Take();
+    };
+    place.GiveBack(first); // another return and a new take happen inside the old return
+    REQUIRE(next != 0);
+    CHECK(looks == 1);
+    CHECK(watch.MayFreePlace(next));
+    place.GiveBack(next);
+    CHECK(looks == 2);
+    place.StopLooking();
+    CHECK(place.Take() == 0);
+}
+
+TEST_CASE("A failed watcher start returns both locks", "[guests4]")
+{
+    Folder folder;
+    Watch watch;
+    Place place(watch, [] { return true; }, [] {}, std::chrono::hours(1), folder.path);
+    LaunchHookForTesting() = [](Worker worker) {
+        if (worker == Worker::Watcher)
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    };
+    const auto failed = place.Take();
+    LaunchHookForTesting() = nullptr;
+    CHECK(failed == 0);
+    CHECK_FALSE(watch.PlaceTaken());
+    const auto next = place.Take();
+    REQUIRE(next != 0);
+    place.GiveBack(next);
+}
+
+TEST_CASE("The actual watch clock excludes sleep", "[guests4]")
+{
+    ClockHookForTesting() = [](int clock) -> uint64_t {
+        return clock == CLOCK_UPTIME_RAW ? 42 : clock == CLOCK_MONOTONIC_RAW ? 10042 : 0;
+    };
+    CHECK(NowNs() == 42);
+    CHECK(SleptNs() == 10000);
+    ClockHookForTesting() = nullptr;
+}

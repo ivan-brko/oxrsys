@@ -425,6 +425,10 @@ private:
     bool LockSession(std::unique_lock<std::timed_mutex>& lock);
     bool PicturesInHelper();
     bool PicturesInSession();
+    // Only the owner of the transition may join the close worker or start a new generation.
+    std::mutex lifecycleMutex_;
+    bool InitializeLocked(uint32_t, uint32_t, uint32_t, uint32_t, const GraphicsContext&, oxr::protocol::VideoCodec);
+    bool ShutdownLocked(std::chrono::nanoseconds);
     std::mutex shutdownMutex_;
     std::condition_variable shutdownCondition_;
     std::thread shutdownThread_;

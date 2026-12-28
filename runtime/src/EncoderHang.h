@@ -152,13 +152,15 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return number != 0 && place_ == number && !placeKept_;
     }
-    void FreePlace(uint64_t number)
+    bool FreePlace(uint64_t number)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (number != 0 && place_ == number && !placeKept_)
         {
             place_ = 0;
+            return true;
         }
+        return false;
     }
     // Something was left behind: whoever has the place has it for good.
     void KeepPlace()
@@ -370,6 +372,10 @@ inline const char* Refusal(const Watch& watch = ProcessWatch())
 {
     return watch.LateStop() ? kLateMessage : kMessage;
 }
+// Test seams at the two OS boundaries. Throwing system_error exercises the actual rollback.
+enum class Worker { Watcher, Close };
+std::atomic<void (*)(Worker)>& LaunchHookForTesting();
+std::atomic<uint64_t (*)(int)>& ClockHookForTesting();
 // Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
 int64_t NowNs();
 // Separate from callback lifetime. A synchronous answer cannot retire its caller.
@@ -452,11 +458,14 @@ public:
     // After the session is closed, or when none was made. The thread has ended before the place is free. Without effect with
     // another number and after LeftBehind: then the place stays taken and the thread goes on looking.
     void GiveBack(uint64_t number);
+    // Pause before the join lock to exercise a competing return and immediate reuse.
+    static std::atomic<void (*)(Place&, uint64_t)>& ReturnHookForTesting();
     // Ends the thread and waits for it: at the end of the process, before what it uses is destroyed.
     void StopLooking();
     void ResetForTesting();
 
 private:
+    void JoinLocked();
     void LookUntilStopped();
     bool LockDevice();
     void Release(uint64_t number);
@@ -487,7 +496,7 @@ public:
     void GiveBack();
 
 private:
-    uint64_t number_ = 0;
+    std::atomic<uint64_t> number_{0};
 };
 
 // For the end of the process, after HoldBeforeEnd: nothing of this file runs on a thread of its own any more.
