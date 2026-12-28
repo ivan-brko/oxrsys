@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Config.h"
+#include "EncoderHang.h"
 #include "LinkHomeScene.h"
 #include "LinkServer.h"
 #include "RuntimeStatus.h"
@@ -159,6 +160,9 @@ int Run(const char* path, pid_t parent)
         }
     }
     const bool stopped = server.Stop();
+    // As the runtime does when it is unloaded (EntryPoint.cpp).
+    oxrsys::encoder_hang::HoldBeforeEnd(oxrsys::encoder_hang::ProcessWatch());
+    oxrsys::encoder_hang::StopWatching();
     RuntimeStatus::ClearApplicationName();
     return ok && stopped ? 0 : 1;
 }

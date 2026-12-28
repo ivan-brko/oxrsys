@@ -531,6 +531,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.encoderRealtime = value;
             }
         }
+        else if (key == "encoder_renewal")
+        {
+            values.encoderRenewal = ParseBool(value);
+        }
         else if (key == "encoder_input")
         {
             value = ParseString(value);

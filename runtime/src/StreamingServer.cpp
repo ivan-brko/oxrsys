@@ -2,6 +2,7 @@
 
 #include "StreamingServer.h"
 #include "EncoderHang.h"
+#include "OneEncoder.h"
 #include "CompositionLayerAlpha.h"
 #include "Config.h"
 #include "PeerToPeerBridge.h"
@@ -678,6 +679,10 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         return false;
     }
     RuntimeStatus::SetLastError(EncoderMustRest() ? oxrsys::encoder_hang::kMessage : "");
+    if (config.encoderRenewal)
+    {
+        static_cast<void>(oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::Renewal)); // the log says so at the start
+    }
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&
@@ -1804,6 +1809,7 @@ void StreamingServer::EncodeThread()
                     clientSupportsMixedRealityAlpha_.load(),
                     true) &&
                 IsGraphicsContextValid(graphicsContext_) &&
+                oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::AlphaInStream) &&
                 packedAlphaRetry.May())
             {
                 packedAlphaRetry.Failed(); // unless it works, the next picture does not try again
@@ -3583,7 +3589,8 @@ void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
     if (sessionConfig.abrMode != oxrsys::streaming_abr::Mode::Full ||
         !oxrsys::streaming_reconfigure::AllowsLiveReconfigure(
             reliableControlTransport, clientSupportsStreamReconfigure_.load()) ||
-        state_.load() != State::Connected)
+        state_.load() != State::Connected ||
+        !oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::ResizeInStream))
     {
         return;
     }
@@ -4194,6 +4201,10 @@ void StreamingServer::ClearVideoSendQueue()
 
 void StreamingServer::RenewEncoder(uint64_t requestedGeneration)
 {
+    if (!oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::Renewal))
+    {
+        return; // the slow encoder goes on
+    }
     // The watchdog of the current encoder found most of its frames of the last 2 s well above its early
     // callback time (encoder_realtime = "unset", EncoderStallWatchdog.h). A new session with the same settings starts
     // fast again. This runs on the encode thread between two frames: the old encoder drains before the new

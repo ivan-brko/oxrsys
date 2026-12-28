@@ -74,9 +74,13 @@ video_codec = "h265"
 encoder_preset = "balanced"
 
 # kVTCompressionPropertyKey_RealTime of the encoder session: "true" (default) sets it; "unset" leaves it
-# unset, and the session is renewed (with a keyframe) when 80 % of its frames of 2 s take longer than
-# max(1.5 x its early encode time, early + 4 ms). It is never set to false.
+# unset, and the log says when 80 % of its frames of 2 s take longer than max(1.5 x its early encode time, early + 4 ms).
+# It is never set to false.
 encoder_realtime = "true"
+
+# Has no effect in this runtime. That renewal opens a second encoder session before it closes the slow one, and only one
+# session of the Mac's encoder is open at a time. With either value the log only says that the session is slow.
+encoder_renewal = false
 
 # Pixel format the encoder is fed: "bgra" (default) lets VideoToolbox convert to 4:2:0 itself; "nv12" has the
 # GPU copy write BT.709 video-range 4:2:0 directly (about 1.2 ms less encode time at 2272x1264 on an M3 Pro).
@@ -191,6 +195,7 @@ send_pacing_keyframe_ms = 0
 # codec and profile that were negotiated. If it cannot start or does not get the
 # hardware encoder, the runtime logs where it broke and transparently keeps using
 # the in-process encoder.
+# In this runtime the helper is never started, whatever stands here: only one session of the Mac's encoder is open at a time.
 encoder_helper = "auto"
 # Path to the helper binary. Empty = look for "oxrsys-encoder-helper" next to the
 # runtime dylib (also overridable at runtime via $OXRSYS_ENCODER_HELPER_PATH).
@@ -236,7 +241,8 @@ client_reprojection = "pose"
 
 # Adaptive bitrate mode: "off", "bitrate", or "full".
 # "bitrate" adapts video bitrate only. "full" also steps encode resolution down toward
-# dynamic_resolution_min_scale on reliable USB ADB TCP when foveated encoding is off.
+# dynamic_resolution_min_scale on reliable USB ADB TCP when foveated encoding is off. In this runtime the resolution stays
+# as it is, because the change opens a second encoder session.
 abr_mode = "bitrate"
 
 # Manual floor height calibration in meters (-1.0 to 1.0) for STAGE and LOCAL_FLOOR spaces.

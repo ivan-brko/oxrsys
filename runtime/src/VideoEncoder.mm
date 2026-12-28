@@ -8,6 +8,7 @@
 #import "EncoderRateLimit.h"
 #import "EncoderKeyframes.h"
 #import "EncoderSessionColor.h"
+#import "OneEncoder.h"
 #import "OverlayCompositor.h"
 #import "VideoTextureFormat.h"
 #import "VideoCopyShader.h"
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -345,88 +347,65 @@ CMVideoCodecType VideoToolboxCodecType(oxr::protocol::VideoCodec codec)
     }
 }
 
+// What VideoToolbox says about the hardware encoder. Unknown counts as hardware everywhere: a session that nobody watches must be
+// one that surely is software.
+enum class Hardware
+{
+    No,
+    Yes,
+    Unknown
+};
+
 // Does THIS process actually get a hardware encoder for `codecType`?
 //
 // The answer is not a property of the machine: VideoToolbox grants an x86_64
 // (Rosetta) process the hardware H.264 encoder but not the hardware HEVC one,
 // and that grant is Apple's to change. So ask VideoToolbox rather than reading
 // the architecture: VTCopyVideoEncoderList reports, per codec, whether a
-// hardware encoder is visible here. If the list cannot be had, fall back to the
-// definitive test — try to create a RequireHardware=YES session and see.
-bool ProbeHardwareSession(CMVideoCodecType codecType, uint32_t width, uint32_t height)
-{
-    NSDictionary* spec = @{
-        (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
-        (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
-    };
-    VTCompressionSessionRef probe = nullptr;
-    const OSStatus status = VTCompressionSessionCreate(
-        kCFAllocatorDefault, (int32_t)std::max(width, 16u), (int32_t)std::max(height, 16u),
-        codecType, (__bridge CFDictionaryRef)spec, nullptr, kCFAllocatorDefault, nullptr, nullptr,
-        &probe);
-    if (status != noErr || probe == nullptr)
-    {
-        spdlog::info("VideoEncoder: RequireHardware=YES probe failed ({}) - no hardware encoder in "
-                     "this process",
-                     status);
-        return false;
-    }
-    VTCompressionSessionInvalidate(probe);
-    CFRelease(probe);
-    return true;
-}
-
-bool HardwareEncoderAvailableInProcess(CMVideoCodecType codecType, uint32_t width, uint32_t height)
+// hardware encoder is visible here. If the list cannot be had, nothing is
+// opened to find out: the session itself then asks for the hardware first.
+Hardware HardwareEncoderInProcess(CMVideoCodecType codecType)
 {
     CFArrayRef encoderList = nullptr;
-    if (VTCopyVideoEncoderList(nullptr, &encoderList) == noErr && encoderList != nullptr)
+    if (VTCopyVideoEncoderList(nullptr, &encoderList) != noErr || encoderList == nullptr)
     {
-        bool sawCodec = false;
-        bool hardware = false;
-        const CFIndex count = CFArrayGetCount(encoderList);
-        for (CFIndex i = 0; i < count; i++)
-        {
-            NSDictionary* entry = (__bridge NSDictionary*)(CFDictionaryRef)CFArrayGetValueAtIndex(
-                encoderList, i);
-            NSNumber* entryCodec = entry[(NSString*)kVTVideoEncoderList_CodecType];
-            if (entryCodec == nil || (CMVideoCodecType)[entryCodec intValue] != codecType)
-            {
-                continue;
-            }
-            sawCodec = true;
-            NSNumber* isHardware = entry[(NSString*)kVTVideoEncoderList_IsHardwareAccelerated];
-            if (isHardware != nil && [isHardware boolValue])
-            {
-                hardware = true;
-                break;
-            }
-        }
-        CFRelease(encoderList);
-        if (sawCodec)
-        {
-            return hardware;
-        }
+        return Hardware::Unknown;
     }
-    return ProbeHardwareSession(codecType, width, height);
+    Hardware answer = Hardware::Unknown;
+    const CFIndex count = CFArrayGetCount(encoderList);
+    for (CFIndex i = 0; i < count; i++)
+    {
+        NSDictionary* entry = (__bridge NSDictionary*)(CFDictionaryRef)CFArrayGetValueAtIndex(encoderList, i);
+        NSNumber* entryCodec = entry[(NSString*)kVTVideoEncoderList_CodecType];
+        if (entryCodec == nil || (CMVideoCodecType)[entryCodec intValue] != codecType)
+        {
+            continue;
+        }
+        NSNumber* isHardware = entry[(NSString*)kVTVideoEncoderList_IsHardwareAccelerated];
+        if (isHardware != nil && [isHardware boolValue])
+        {
+            answer = Hardware::Yes;
+            break;
+        }
+        answer = Hardware::No;
+    }
+    CFRelease(encoderList);
+    return answer;
 }
 
-bool QuerySessionUsesHardware(VTCompressionSessionRef session)
+Hardware SessionHardware(VTCompressionSessionRef session)
 {
-    if (session == nullptr)
-    {
-        return false;
-    }
     CFBooleanRef hardwareRef = nullptr;
     if (VTSessionCopyProperty(session,
                               kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                              kCFAllocatorDefault, &hardwareRef) == noErr &&
-        hardwareRef != nullptr)
+                              kCFAllocatorDefault, &hardwareRef) != noErr ||
+        hardwareRef == nullptr)
     {
-        const bool usesHardware = CFBooleanGetValue(hardwareRef);
-        CFRelease(hardwareRef);
-        return usesHardware;
+        return Hardware::Unknown;
     }
-    return false;
+    const bool usesHardware = CFBooleanGetValue(hardwareRef);
+    CFRelease(hardwareRef);
+    return usesHardware ? Hardware::Yes : Hardware::No;
 }
 
 CFStringRef VideoToolboxProfileLevel(oxr::protocol::VideoCodec codec, bool tenBit)
@@ -970,10 +949,16 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         spdlog::error("VideoEncoder: Previous encoder generation did not drain");
         return false;
     }
-    // Before anything asks VideoToolbox: no session of any kind beside a hanging one.
-    if (!forceSoftwareForTesting_ && !oxrsys::encoder_hang::MayOpenSession())
+    if (codec == oxr::protocol::VideoCodec::AV1)
     {
-        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder does not answer");
+        spdlog::error("VideoEncoder: AV1 is not implemented in the VideoToolbox path");
+        return false;
+    }
+    if (setupFailedLate_)
+    {
+        // As between the two attempts below. A caller that tries the next codec with the same encoder must not get a session
+        // from hardware that took so long for the last one.
+        spdlog::error("VideoEncoder: no other try with this encoder: the Mac's encoder answered its last setup too late");
         return false;
     }
     if (!callbackDrain_.Reset())
@@ -986,13 +971,53 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         sessionShutdownComplete_ = true;
         resourcesDestroyed_ = false;
     }
-
-    if (codec == oxr::protocol::VideoCodec::AV1)
+    // Before anything asks VideoToolbox: no session of any kind beside another one or after a hang. Shutdown gives the place
+    // back, on whatever way it comes to that.
+    if (!forceSoftwareForTesting_ && !place_.Take())
     {
-        spdlog::error("VideoEncoder: AV1 is not implemented in the VideoToolbox path");
+        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder does not answer, or another session is open");
         return false;
     }
+    setupInTime_ = true;
+    setupLate_ = false;
+    inProcessSessionHardware_ = !forceSoftwareForTesting_; // until VideoToolbox says otherwise, also for closing
+    const bool ready = SetUp(width, height, fps, bitrateMbps, graphicsContext, codec);
+    if (!EndSetup() || !ready)
+    {
+        setupFailedLate_ = setupLate_;
+        initialized_ = false;
+        Shutdown();
+        return false;
+    }
+    return true;
+    }
+}
 
+bool VideoEncoder::EndSetup()
+{
+    if (setupNumber_ == 0)
+    {
+        return setupInTime_;
+    }
+    oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
+    const int64_t nowNs = oxrsys::encoder_hang::NowNs();
+    const bool late = watch.Late(nowNs);
+    watch.Answered(std::exchange(setupNumber_, 0), nowNs, true);
+    spdlog::info("VideoEncoder: encoder setup took {:.0f} ms", (nowNs - setupStartedNs_) / 1e6);
+    // The hang may have been over before anybody looked; the lock for this process stays, and it counts for this session too.
+    setupInTime_ = !watch.OpensNoMore();
+    if (!setupInTime_)
+    {
+        spdlog::error("VideoEncoder: the Mac's encoder stopped answering during the setup; the session is closed again");
+    }
+    setupLate_ = late;
+    return setupInTime_;
+}
+
+// What Initialize does while it has the place. Every way out leads through EndSetup and, after a failure, Shutdown.
+bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrateMbps,
+                         const GraphicsContext& graphicsContext, oxr::protocol::VideoCodec codec)
+{
     width_ = width;
     height_ = height;
     frameHeight_ = packedAlpha_ ? height + oxr::protocol::PackedAlphaRows(height) : height;
@@ -1013,7 +1038,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     inFlightFrameCount_.store(0);
     frameNumberCounter_.store(0);
     frameCount_ = 0;
-    inProcessSessionHardware_ = false;
     inProcessTenBitActive_.store(false, std::memory_order_release);
     helperTenBitActive_.store(false, std::memory_order_release);
 
@@ -1044,7 +1068,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         videoToolbox_.copyPipeline == nullptr || videoToolbox_.copySampler == nullptr)
     {
         spdlog::error("VideoEncoder: Required Metal copy resources are unavailable");
-        Shutdown();
         return false;
     }
     if (nv12Input_)
@@ -1053,7 +1076,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         if (videoToolbox_.nv12CopyPipeline == nullptr)
         {
             spdlog::error("VideoEncoder: encoder_input = \"nv12\" but the NV12 copy shader is unavailable");
-            Shutdown();
             return false;
         }
     }
@@ -1083,7 +1105,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         if (videoToolbox_.foveationPipeline == nullptr || videoToolbox_.foveationSampler == nullptr)
         {
             spdlog::error("VideoEncoder: Foveated encoding was negotiated but the shader is unavailable");
-            Shutdown();
             return false;
         }
     }
@@ -1093,7 +1114,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         if (videoToolbox_.alphaPackPipeline == nullptr)
         {
             spdlog::error("VideoEncoder: Packed alpha was negotiated but the shader is unavailable");
-            Shutdown();
             return false;
         }
         spdlog::info("VideoEncoder: packing eye alpha into {} rows below the {}x{} eyes", frameHeight_ - height_, width_, height_);
@@ -1130,7 +1150,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     if (cvResult != kCVReturnSuccess)
     {
         spdlog::error("VideoEncoder: Failed to create pixel buffer pool: {}", cvResult);
-        Shutdown();
         return false;
     }
     videoToolbox_.pixelBufferPool = pool;
@@ -1163,7 +1182,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         if (cvResult != kCVReturnSuccess || pixelBuffer == nullptr)
         {
             spdlog::error("VideoEncoder: Failed to preallocate pixel buffer slot {}", i);
-            Shutdown();
             return false;
         }
 
@@ -1183,7 +1201,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         {
             spdlog::error("VideoEncoder: Failed to create Metal texture for slot {}", i);
             CVPixelBufferRelease(pixelBuffer);
-            Shutdown();
             return false;
         }
 
@@ -1198,7 +1215,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                 spdlog::error("VideoEncoder: Failed to create the NV12 chroma texture for slot {}", i);
                 CFRelease(cvMetalTexture);
                 CVPixelBufferRelease(pixelBuffer);
-                Shutdown();
                 return false;
             }
             // What the kernel writes: BT.709, video range, chroma at the centre of each 2x2 block. With
@@ -1226,7 +1242,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             if (slots_[i].foveatedScratchTexture == nullptr)
             {
                 spdlog::error("VideoEncoder: Failed to create foveated compute scratch texture for slot {}", i);
-                Shutdown();
                 return false;
             }
         }
@@ -1239,9 +1254,14 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // Tests can pin the in-process session to the software encoder, the one a
     // Rosetta host falls back to when the helper dies, on any machine.
     const bool forceSoftware = forceSoftwareForTesting_;
-    const bool hardwareInProcess =
-        !forceSoftware &&
-        HardwareEncoderAvailableInProcess(VideoToolboxCodecType(codec_), width, frameHeight_);
+    // From here to EndSetup the setup is a picture for the watch: the first and every other question to VideoToolbox can block.
+    if (!forceSoftware)
+    {
+        setupStartedNs_ = oxrsys::encoder_hang::NowNs();
+        setupNumber_ = oxrsys::encoder_hang::ProcessWatch().Submitted(setupStartedNs_);
+    }
+    const Hardware listed = forceSoftware ? Hardware::No : HardwareEncoderInProcess(VideoToolboxCodecType(codec_));
+    const bool hardwareInProcess = listed != Hardware::No;
     {
         oxrsys::encoder::EncodePathInputs pathInputs;
         pathInputs.codec = codec_;
@@ -1251,11 +1271,17 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             forceSoftware ? oxrsys::encoder::HelperOverride::ForceInProcess
                           : oxrsys::encoder::ParseHelperOverride(initialConfig.encoderHelperMode);
         encodePath_ = oxrsys::encoder::ChooseEncodePath(pathInputs);
+        if (encodePath_.useHelper && !oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::HelperProcess))
+        {
+            encodePath_.useHelper = false;
+        }
         spdlog::info("VideoEncoder: {} encode path for {} - {} (in-process hardware encoder: {})",
                      encodePath_.useHelper ? "out-of-process native-arm64 helper" : "in-process",
                      VideoCodecName(codec_),
                      oxrsys::encoder::DescribeEncodePathReason(encodePath_.reason),
-                     hardwareInProcess ? "yes" : "no");
+                     listed == Hardware::Unknown ? "UNKNOWN, the list of encoders does not say"
+                     : listed == Hardware::Yes   ? "yes"
+                                                 : "no");
     }
 
     // RequireHardware is an assertion, not a wish: we only demand it when the
@@ -1270,48 +1296,62 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             hardwareInProcess ? @YES : @NO,
     };
 
-    VTCompressionSessionRef compressionSession = nullptr;
+    // Place::Take has asked this; asked again directly before each session, because this setup itself may be late by now: a list
+    // or a first attempt that took 0.5 s is not followed by another question to the hardware.
+    const auto mayOpen = [&] {
+        if (forceSoftware || oxrsys::encoder_hang::MayOpenSession())
+        {
+            return true;
+        }
+        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder stopped answering while this one was prepared");
+        return false;
+    };
+    // Whatever VideoToolbox hands out is in videoToolbox_.session from then on, also after an error: Shutdown closes it.
+    const auto open = [&](NSDictionary* spec) {
+        VTCompressionSessionRef session = nullptr;
+        const OSStatus status = VTCompressionSessionCreate(
+            kCFAllocatorDefault, width, frameHeight_, VideoToolboxCodecType(codec_), (__bridge CFDictionaryRef)spec, nullptr,
+            kCFAllocatorDefault, &VideoEncoder::CompressionCallbackBridge::Callback, this, &session);
+        std::lock_guard<std::timed_mutex> sessionLock(videoToolboxSessionMutex_);
+        videoToolbox_.session = session;
+        return status;
+    };
     bool usedRelaxedHardwareFallback = false;
-    OSStatus status = VTCompressionSessionCreate(
-        kCFAllocatorDefault,
-        width,
-        frameHeight_,
-        VideoToolboxCodecType(codec_),
-        (__bridge CFDictionaryRef)encoderSpec,
-        nullptr,
-        kCFAllocatorDefault,
-        &VideoEncoder::CompressionCallbackBridge::Callback,
-        this,
-        &compressionSession);
-    if (status != noErr && hardwareInProcess)
+    if (!mayOpen())
     {
+        return false;
+    }
+    OSStatus status = open(encoderSpec);
+    if (status != noErr && hardwareInProcess && videoToolbox_.session == nullptr)
+    {
+        if (!mayOpen())
+        {
+            return false;
+        }
         usedRelaxedHardwareFallback = true;
         // The query promised a hardware encoder and the create still refused it.
         // Retry without the requirement rather than failing the session: a slow
         // encoder beats no video. Loudly, because it should not happen.
         spdlog::warn("VideoEncoder: hardware-required compression session failed ({}) although a "
-                     "hardware {} encoder was reported - retrying without the requirement",
-                     status, VideoCodecName(codec_));
-        NSDictionary* relaxedSpec = @{
+                     "hardware {} encoder was {} - retrying without the requirement",
+                     status, VideoCodecName(codec_), listed == Hardware::Yes ? "reported" : "not ruled out");
+        status = open(@{
             (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
             (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @NO,
-        };
-        status = VTCompressionSessionCreate(
-            kCFAllocatorDefault, width, frameHeight_, VideoToolboxCodecType(codec_),
-            (__bridge CFDictionaryRef)relaxedSpec, nullptr, kCFAllocatorDefault,
-            &VideoEncoder::CompressionCallbackBridge::Callback, this, &compressionSession);
+        });
     }
-    if (status != noErr)
+    VTCompressionSessionRef compressionSession = (VTCompressionSessionRef)videoToolbox_.session;
+    if (status != noErr || compressionSession == nullptr)
     {
         spdlog::error("VideoEncoder: Failed to create compression session: {}", status);
-        Shutdown();
         return false;
     }
 
     // encoder_realtime = "unset" leaves RealTime unset: set to true, the hardware encoder slows down from
     // about 10 to 28 ms per frame about 3 x ExpectedFrameRate frames after the start. Never false: that
-    // stalls when the CPU is busy. Unset, a watchdog renews the session if it slows down anyway.
+    // stalls when the CPU is busy. Unset, a watchdog sees when it slows down anyway, and renews the session with encoder_renewal.
     realTimeUnset_ = initialConfig.encoderRealtime == "unset";
+    renewal_ = initialConfig.encoderRenewal;
     {
         std::lock_guard<std::mutex> lock(stallWatchdogMutex_);
         stallWatchdog_ = oxrsys::encoder_watchdog::StallWatchdog();
@@ -1343,7 +1383,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     const bool inProcessHardwareAllowed =
         !forceSoftware &&
         hardwareInProcess &&
-        (!usedRelaxedHardwareFallback || QuerySessionUsesHardware(compressionSession));
+        (!usedRelaxedHardwareFallback || SessionHardware(compressionSession) != Hardware::No);
     bool inProcessTenBit = false;
     if (requestedTenBit && !inProcessHardwareAllowed)
     {
@@ -1513,16 +1553,13 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             }
         }
     }
-    {
-        std::lock_guard<std::timed_mutex> sessionLock(videoToolboxSessionMutex_);
-        videoToolbox_.session = compressionSession;
-    }
 
     // Say out loud what this session actually is. The old unconditional
     // RequireHardware=NO meant a Rosetta host ran the software HEVC encoder with
     // nothing in the log to say so; a line here makes that impossible.
     {
-        const bool sessionUsesHardware = QuerySessionUsesHardware(compressionSession);
+        const Hardware sessionHardware = SessionHardware(compressionSession);
+        const bool sessionUsesHardware = sessionHardware != Hardware::No;
         inProcessSessionHardware_ = sessionUsesHardware;
         if (inProcessTenBit && !sessionUsesHardware)
         {
@@ -1548,7 +1585,13 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
             }
         }
         inProcessTenBitActive_.store(inProcessTenBit, std::memory_order_release);
-        if (sessionUsesHardware)
+        if (sessionHardware == Hardware::Unknown)
+        {
+            spdlog::warn("VideoEncoder: in-process {} session is UNKNOWN: VideoToolbox does not say whether it uses the "
+                         "hardware; it is watched as if it did",
+                         VideoCodecName(codec_));
+        }
+        else if (sessionUsesHardware)
         {
             spdlog::info("VideoEncoder: in-process {} session is hardware-accelerated",
                          VideoCodecName(codec_));
@@ -1592,6 +1635,10 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                      VideoCodecName(codec_));
     }
 
+    if (!EndSetup())
+    {
+        return false;
+    }
     initialized_ = true;
 
     spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={}, "
@@ -1599,7 +1646,6 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                   VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset,
                   realTimeUnset_ ? "unset, stall watchdog on" : "true", nv12Input_ ? "nv12" : "bgra");
     return true;
-    }
 }
 
 bool VideoEncoder::CreateVideoRangeConversion(uint32_t width, uint32_t height)
@@ -1980,8 +2026,10 @@ bool VideoEncoder::PicturesInHelper()
 
 bool VideoEncoder::PicturesInSession()
 {
+    // Whoever has the session's lock may be about to hand a picture over. After shuttingDown_ nobody else does.
+    std::unique_lock<std::timed_mutex> sessionLock(videoToolboxSessionMutex_, std::try_to_lock);
     std::lock_guard<std::mutex> lock(inProcessContextMutex_);
-    return !inProcessContexts_.empty();
+    return inProcessSessionHardware_ && (!sessionLock.owns_lock() || !inProcessContexts_.empty());
 }
 
 bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
@@ -2048,13 +2096,13 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
     // Metal/VideoToolbox callback context.
     callbackDrain_.Stop();
     // Wait for the helper's pictures: stopping it kills it, and that must not happen while the hardware hangs. For the same
-    // reason nothing asks this process' session to complete or end while a picture is late in it.
-    while (!EncoderHangs() && Clock::now() < deadline &&
-           (PicturesInHelper() || (PicturesInSession() && EncoderIsLate())))
+    // reason nothing asks this process' session to complete or end while a picture is in it, also one that is not late yet: it
+    // may be the one that never comes back. A software session may keep pictures until it is asked, and cannot hang.
+    while (!EncoderHangs() && Clock::now() < deadline && (PicturesInHelper() || PicturesInSession()))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    if (PicturesInHelper() || (PicturesInSession() && EncoderIsLate()))
+    if (PicturesInHelper() || PicturesInSession())
     {
         spdlog::warn("VideoEncoder: not closed, the encoder has not given back every picture");
         return false;
@@ -2069,7 +2117,16 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         {
             sessionShutdownStarted_ = true;
             sessionShutdownComplete_ = false;
-            shutdownThread_ = std::thread([this] {
+            // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a picture
+            // without an answer: after 2 s a hang, and the encoder is left behind. It counts from here, before the thread runs,
+            // so that the end of the process never sees a moment in which a closing is on its way and nothing is out.
+            oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
+            const uint64_t closing = inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
+            const auto close = [this, closing, &watch] {
+                if (void (*const hook)() = oxrsys::encoder_hang::ClosingHookForTesting())
+                {
+                    hook();
+                }
                 // CompleteFrames can block in VideoToolbox. Keep it off the
                 // OpenXR teardown thread and expose only a bounded retryable
                 // wait to xrDestroySwapchain/xrDestroySession. Taking the
@@ -2084,24 +2141,32 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                 }
                 if (compressionSession != nullptr)
                 {
-                    // Closing can block when the hardware hangs, also with no picture in this session. For the watch it is a
-                    // picture without an answer: after 2 s a hang, and the encoder is left behind.
-                    oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
-                    const uint64_t closing =
-                        inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
                     VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
                     VTCompressionSessionInvalidate(compressionSession);
                     CFRelease(compressionSession);
-                    watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
-                    EncoderHangs(); // takes the marker away if that was a hang: nobody else may ask again
                 }
+                watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
+                // Only now: the session is gone, or there was none. Tells a hang that this was.
+                place_.GiveBack();
                 ReclaimInProcessFrames("VideoToolbox session invalidated");
                 {
                     std::lock_guard<std::mutex> completionLock(shutdownMutex_);
                     sessionShutdownComplete_ = true;
                 }
                 shutdownCondition_.notify_all();
-            });
+            };
+            try
+            {
+                shutdownThread_ = std::thread(close);
+            }
+            catch (const std::system_error& error)
+            {
+                // Nothing was closed: the session and the place stay as they are, and the next Shutdown tries again.
+                watch.Answered(closing, oxrsys::encoder_hang::NowNs(), true);
+                sessionShutdownStarted_ = false;
+                spdlog::error("VideoEncoder: not closed, no thread for it: {}", error.what());
+                return false;
+            }
         }
     }
 
@@ -3281,11 +3346,12 @@ bool VideoEncoder::ObserveStallWatchdog(const FrameMetrics& metrics)
     if (trip)
     {
         spdlog::warn("VideoEncoder: stall watchdog: 80 % of the frames of 2 s above {:.2f} ms or failed (early {:.2f} "
-                     "ms); last {}",
+                     "ms); last {}{}",
                      stallWatchdog_.ThresholdMs(), stallWatchdog_.BaselineMs(),
-                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs));
+                     metrics.frameDropped ? std::string("failed") : fmt::format("{:.2f} ms", metrics.callbackLatencyMs),
+                     renewal_ ? "" : "; the session would be renewed now, but encoder_renewal is off");
     }
-    return trip;
+    return trip && renewal_;
 }
 
 void VideoEncoder::RearmStallWatchdog()

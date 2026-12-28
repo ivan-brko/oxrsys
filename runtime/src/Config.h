@@ -32,6 +32,9 @@ struct ConfigValues
     // and helper); "unset" leaves it unset, and a watchdog renews the session when 80 % of its frames of 2 s
     // are above max(1.5 x early level, early + 4 ms) (EncoderStallWatchdog.h). Never false: that stalls a busy Mac.
     std::string encoderRealtime = "true";
+    // encoder_renewal: with encoder_realtime = "unset", whether that watchdog may renew the session. A renewal opens a second
+    // session before it closes the first one. false (default): it only writes to the log that it would have done it.
+    bool encoderRenewal = false;
     // encoder_input: the pixel format the encoder session is fed. "bgra" (default) lets VideoToolbox convert
     // the BGRA surface to 4:2:0 itself; "nv12" has the Metal copy kernel write BT.709 video-range 4:2:0
     // (the encoder's own input format), which saves that conversion. NV12 is used only for 8-bit sessions
