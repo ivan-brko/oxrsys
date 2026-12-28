@@ -11,6 +11,10 @@
 #include <spdlog/sinks/ringbuffer_sink.h>
 
 #include <unistd.h>
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
 
 #include <atomic>
 #include <chrono>
@@ -828,4 +832,49 @@ TEST_CASE("Exit seals setup, close and submit without losing either side of a ca
     HoldBeforeEnd(idle);
     CHECK_FALSE(idle.TakePlace());
     CHECK_FALSE(idle.Admit(NowNs()));
+}
+
+TEST_CASE("Encoder place child", "[.guest-owner]")
+{
+    const char* directory = getenv("OXRSYS_TEST_PLACE");
+    REQUIRE(directory != nullptr);
+    Watch watch;
+    bool asked = false;
+    Place place(watch, [&] { asked = true; return true; }, [] {}, std::chrono::hours(1), directory);
+    const auto number = place.Take();
+    // Simulate process death without running a single destructor.
+    _exit(number ? 11 : asked ? 12 : 10);
+}
+
+TEST_CASE("The device lock survives a retained owner and dies with the process", "[guests3]")
+{
+    Folder folder;
+    auto child = [&] {
+        char path[4096]{};
+        uint32_t size = sizeof(path);
+        REQUIRE(_NSGetExecutablePath(path, &size) == 0);
+        char name[] = "Encoder place child";
+        char* argv[] = {path, name, nullptr};
+        pid_t pid{};
+        setenv("OXRSYS_TEST_PLACE", folder.path.c_str(), 1);
+        const int error = posix_spawn(&pid, path, nullptr, nullptr, argv, *_NSGetEnviron());
+        unsetenv("OXRSYS_TEST_PLACE");
+        REQUIRE(error == 0);
+        int status{};
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        return WEXITSTATUS(status);
+    };
+    Watch watch;
+    Place place(watch, [] { return true; }, [] {}, std::chrono::hours(1), folder.path);
+    const auto first = place.Take();
+    REQUIRE(first != 0);
+    CHECK(child() == 10); // refused before even the permission probe
+    place.GiveBack(first);
+    CHECK(child() == 11); // dies holding the lock
+    const auto next = place.Take();
+    REQUIRE(next != 0);
+    CHECK(child() == 10);
+    place.GiveBack(next);
+    CHECK(std::filesystem::exists(folder.path + "/encoder.lock"));
 }

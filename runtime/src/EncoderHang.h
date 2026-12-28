@@ -440,8 +440,9 @@ public:
     // mayOpen is asked when the place is had; look is called every interval until it is given back, and once more after that
     // thread has ended. look may take no lock of who gives back.
     Place(Watch& watch, std::function<bool()> mayOpen, std::function<void()> look,
-          std::chrono::milliseconds interval = std::chrono::milliseconds(100))
-        : watch_(watch), mayOpen_(std::move(mayOpen)), look_(std::move(look)), interval_(interval)
+          std::chrono::milliseconds interval = std::chrono::milliseconds(100), std::optional<std::string> directory = {})
+        : watch_(watch), mayOpen_(std::move(mayOpen)), look_(std::move(look)), interval_(interval),
+          directory_(std::move(directory))
     {
     }
     ~Place() { StopLooking(); }
@@ -453,14 +454,19 @@ public:
     void GiveBack(uint64_t number);
     // Ends the thread and waits for it: at the end of the process, before what it uses is destroyed.
     void StopLooking();
+    void ResetForTesting();
 
 private:
     void LookUntilStopped();
+    bool LockDevice();
+    void Release(uint64_t number);
 
     Watch& watch_;
     const std::function<bool()> mayOpen_;
     const std::function<void()> look_;
     const std::chrono::milliseconds interval_;
+    const std::optional<std::string> directory_; // absent only in isolated unit watches
+    int device_ = -1;
     std::mutex threadMutex_; // starting and joining; the thread never takes it
     std::thread thread_;
     std::mutex stopMutex_; // not held while anybody joins or looks

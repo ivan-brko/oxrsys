@@ -7,6 +7,9 @@
 #include <spdlog/spdlog.h>
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
@@ -87,7 +90,8 @@ void KeepLibraryLoaded()
 
 Place& ProcessPlace()
 {
-    static Place* const place = new Place(ProcessWatch(), [] { return MayOpenSession(); }, [] { Hangs(); }); // as ProcessWatch
+    static Place* const place = new Place(ProcessWatch(), [] { return MayOpenSession(); }, [] { Hangs(); },
+                                          std::chrono::milliseconds(100), MarkerDirectory());
     return *place;
 }
 } // namespace
@@ -307,6 +311,47 @@ void HoldBeforeEnd(Watch& watch)
     }
 }
 
+// Never unlink or rename the inode. The kernel drops ownership on last close, even on _exit.
+// The hang marker has a different lifetime and is still checked after acquisition.
+bool Place::LockDevice()
+{
+    if (!directory_)
+    {
+        return true;
+    }
+    std::error_code error;
+    std::filesystem::create_directories(*directory_, error);
+    if (!error)
+    {
+        const auto path = *directory_ + "/encoder.lock";
+        const int fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        if (fd >= 0)
+        {
+            struct stat info{};
+            if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && flock(fd, LOCK_EX | LOCK_NB) == 0)
+            {
+                device_ = fd;
+                return true;
+            }
+            close(fd);
+        }
+    }
+    spdlog::warn("EncoderHang: another process owns the encoder or its lock is unavailable");
+    return false;
+}
+
+void Place::Release(uint64_t number)
+{
+    if (watch_.MayFreePlace(number))
+    {
+        if (device_ >= 0)
+        {
+            close(std::exchange(device_, -1));
+        }
+        watch_.FreePlace(number);
+    }
+}
+
 uint64_t Place::Take()
 {
     // First the place, then the questions: from here on nobody else can open a session whose hang would come after the answer.
@@ -319,9 +364,9 @@ uint64_t Place::Take()
         }
         return 0;
     }
-    if (!mayOpen_())
+    if (!LockDevice() || !mayOpen_())
     {
-        watch_.FreePlace(number);
+        Release(number);
         return 0;
     }
     std::lock_guard<std::mutex> lock(threadMutex_);
@@ -332,7 +377,7 @@ uint64_t Place::Take()
     catch (const std::system_error& error)
     {
         spdlog::error("EncoderHang: no encoder session, for nothing would watch it: {}", error.what());
-        watch_.FreePlace(number);
+        Release(number);
         return 0;
     }
     return number;
@@ -346,7 +391,7 @@ void Place::GiveBack(uint64_t number)
     }
     StopLooking();
     look_(); // a hang that the thread did not get to tell
-    watch_.FreePlace(number);
+    Release(number);
 }
 
 void Place::StopLooking()
@@ -396,8 +441,17 @@ void StopWatching()
 
 void ForgetForTesting()
 {
-    ProcessPlace().StopLooking();
-    ProcessWatch().ForgetForTesting();
+    ProcessPlace().ResetForTesting();
+}
+
+void Place::ResetForTesting()
+{
+    StopLooking();
+    if (device_ >= 0)
+    {
+        close(std::exchange(device_, -1));
+    }
+    watch_.ForgetForTesting();
 }
 
 const std::string& MarkerDirectory()
