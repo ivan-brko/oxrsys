@@ -49,7 +49,7 @@ struct FakeChip
     enum class Mode { Answers, Keeps, Blocks }; // Blocks: the encode call itself does not come back
 
     enum class List { Hardware, Software, Error, Null, Empty, OtherCodec }; // what the list of encoders says
-    enum class At { Nowhere, List, Create, Prepare, Property, Query };      // which question of the setup does not come back
+    enum class At { Nowhere, List, Create, Prepare, Property, Colour, Query };      // which question of the setup does not come back
 
     struct Session
     {
@@ -373,8 +373,12 @@ OSStatus VTCompressionSessionPrepareToEncodeFrames(VTCompressionSessionRef)
     return noErr;
 }
 
-OSStatus VTSessionSetProperty(VTSessionRef, CFStringRef, CFTypeRef)
+OSStatus VTSessionSetProperty(VTSessionRef, CFStringRef key, CFTypeRef)
 {
+    if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries))
+    {
+        Chip().Pass(FakeChip::At::Colour);
+    }
     Chip().Pass(FakeChip::At::Property);
     std::lock_guard<std::mutex> lock(Chip().mutex);
     ++Chip().properties;
@@ -1142,7 +1146,7 @@ TEST_CASE("A setup that hangs is told while it hangs, and its session is closed 
     @autoreleasepool
     {
         using At = FakeChip::At;
-        for (const At where : {At::List, At::Create, At::Property, At::Prepare, At::Query})
+        for (const At where : {At::List, At::Create, At::Property, At::Colour, At::Prepare, At::Query})
         {
             INFO("blocked at " << static_cast<int>(where));
             Recover recover;

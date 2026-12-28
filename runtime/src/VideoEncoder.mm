@@ -1391,7 +1391,7 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     // The contract lives in EncoderSessionColor.h, shared with the out-of-process helper's session,
     // so the two encode paths cannot drift apart.
     const oxrsys::encoder_color::ApplyResult colorStatus =
-        oxrsys::encoder_color::ApplySessionColorProperties(compressionSession);
+        deviceCall(oxrsys::encoder_color::ApplySessionColorProperties, compressionSession);
     if (!colorStatus.ok())
     {
         spdlog::warn("VideoEncoder: failed to apply complete BT.709 color metadata (primaries={} transfer={} matrix={})",
