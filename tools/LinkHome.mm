@@ -114,6 +114,16 @@ int Run(const char* path, pid_t parent)
             !CreateEye(frame.right, device, width * scale, height * scale))
             return 1;
 
+    // Destruction retries Stop. Finish those retries before sealing admission, even on early return.
+    struct FinalWatch
+    {
+        ~FinalWatch()
+        {
+            oxrsys::encoder_hang::HoldBeforeEnd(oxrsys::encoder_hang::ProcessWatch());
+            oxrsys::encoder_hang::Hangs();
+            oxrsys::encoder_hang::StopWatching();
+        }
+    } finalWatch;
     LinkServer server(LinkServer::Role::Home, path);
     server.SetGraphicsContext(GraphicsContext::Metal(device, queue));
     RuntimeStatus::SetApplicationName("OXRSys Home");
@@ -160,9 +170,6 @@ int Run(const char* path, pid_t parent)
         }
     }
     const bool stopped = server.Stop();
-    // As the runtime does when it is unloaded (EntryPoint.cpp).
-    oxrsys::encoder_hang::HoldBeforeEnd(oxrsys::encoder_hang::ProcessWatch());
-    oxrsys::encoder_hang::StopWatching();
     RuntimeStatus::ClearApplicationName();
     return ok && stopped ? 0 : 1;
 }

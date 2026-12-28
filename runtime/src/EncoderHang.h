@@ -48,10 +48,27 @@ public:
 
     explicit Watch(const Settings& settings = {}) : settings_(settings) {}
 
-    // Just before a picture goes to the encoder. The number is for Answered.
+    // Seal and Admit share a lock. A granted submit can still publish its callback ticket
+    // after Seal, while the independent call ticket covers the handoff through return.
+    void Seal()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sealed_ = true;
+    }
+    uint64_t Admit(int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return sealed_ ? 0 : Register(nowNs);
+    }
     uint64_t Submitted(int64_t nowNs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        return Register(nowNs);
+    }
+
+private:
+    uint64_t Register(int64_t nowNs)
+    {
         if (pictures_.empty())
         {
             Restart(nowNs);
@@ -60,6 +77,7 @@ public:
         return last_;
     }
 
+public:
     // The encoder gave the picture back (encoded or not), or it never got it. When every picture that waited comes back
     // encoded, the encoder was only slow and the hang is over. Not when one comes back with an error.
     void Answered(uint64_t number, int64_t nowNs, bool encoded)
@@ -110,6 +128,7 @@ public:
     void ForgetForTesting()
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        sealed_ = false;
         previousLate_ = lateStop_ = false;
         openNoMore_ = false;
         place_ = 0;
@@ -120,7 +139,7 @@ public:
     uint64_t TakePlace()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (place_ != 0)
+        if (sealed_ || place_ != 0)
         {
             return 0;
         }
@@ -188,19 +207,12 @@ public:
         return hung_ && !pictures_.empty() ? std::max<int64_t>(0, settings_.holdNs - (nowNs - hungAtNs_)) : 0;
     }
 
-    // For the end of the process: the newest picture, setup or closing so far.
-    uint64_t Newest()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return last_;
-    }
-    // True while it is open whether the hardware hangs: the place is taken, one of the pictures up to newest is out, and it is
-    // not a hang yet. Ends after 2 s for each of them at the latest.
-    bool Undecided(uint64_t newest, int64_t nowNs)
+    // Observe all work, including answers published by calls admitted before Seal.
+    bool Undecided(int64_t nowNs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Look(nowNs);
-        return place_ != 0 && !hung_ && !pictures_.empty() && *pictures_.begin() <= newest;
+        return place_ != 0 && !hung_ && !pictures_.empty();
     }
     bool Outstanding()
     {
@@ -257,6 +269,7 @@ private:
     int64_t waitedNs_ = 0; // by the oldest one, in the time in which somebody looked
     int64_t lookedNs_ = 0;
     int64_t hungAtNs_ = 0;
+    bool sealed_ = false;
     bool previousLate_ = false;
     std::atomic<bool> lateStop_{false};
     bool hung_ = false;
@@ -359,6 +372,28 @@ inline const char* Refusal(const Watch& watch = ProcessWatch())
 }
 // Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
 int64_t NowNs();
+// Separate from callback lifetime. A synchronous answer cannot retire its caller.
+class Call
+{
+public:
+    explicit Call(Watch& watch = ProcessWatch()) : watch_(watch), number_(watch.Admit(NowNs())) {}
+    Call(const Call&) = delete;
+    Call& operator=(const Call&) = delete;
+    ~Call() { Finish(); }
+    explicit operator bool() const { return number_ != 0; }
+    void Finish()
+    {
+        if (number_)
+        {
+            watch_.Answered(std::exchange(number_, 0), NowNs(), true);
+        }
+    }
+
+private:
+    Watch& watch_;
+    uint64_t number_;
+};
+
 // How long the Mac has slept since its start.
 int64_t SleptNs();
 // Watch::Submitted and Watch::Answered of this process' watch, with the log line about a sleep.

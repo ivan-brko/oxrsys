@@ -284,8 +284,8 @@ bool Retry::May(Watch& watch, const std::string& directory, const std::string& b
 
 void HoldBeforeEnd(Watch& watch)
 {
-    const uint64_t newest = watch.Newest();
-    while (watch.Undecided(newest, NowNs()))
+    watch.Seal();
+    while (watch.Undecided(NowNs()))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

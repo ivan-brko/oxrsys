@@ -1260,7 +1260,11 @@ bool VideoEncoder::SetUp(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     if (!forceSoftware)
     {
         setupStartedNs_ = oxrsys::encoder_hang::NowNs();
-        setupNumber_ = oxrsys::encoder_hang::ProcessWatch().Submitted(setupStartedNs_);
+        setupNumber_ = oxrsys::encoder_hang::ProcessWatch().Admit(setupStartedNs_);
+        if (!setupNumber_)
+        {
+            return false;
+        }
     }
     const Hardware listed = forceSoftware ? Hardware::No : HardwareEncoderInProcess(VideoToolboxCodecType(codec_));
     const bool hardwareInProcess = listed != Hardware::No;
@@ -2123,7 +2127,12 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
             // without an answer: after 2 s a hang, and the encoder is left behind. It counts from here, before the thread runs,
             // so that the end of the process never sees a moment in which a closing is on its way and nothing is out.
             oxrsys::encoder_hang::Watch& watch = oxrsys::encoder_hang::ProcessWatch();
-            const uint64_t closing = inProcessSessionHardware_ ? watch.Submitted(oxrsys::encoder_hang::NowNs()) : 0;
+            const uint64_t closing = watch.Admit(oxrsys::encoder_hang::NowNs());
+            if (!closing)
+            {
+                sessionShutdownStarted_ = false;
+                return false;
+            }
             const auto close = [this, closing, &watch] {
                 if (void (*const hook)() = oxrsys::encoder_hang::ClosingHookForTesting())
                 {
@@ -2315,6 +2324,11 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
         {
             return false;
         }
+        oxrsys::encoder_hang::Call flush;
+        if (!flush)
+        {
+            return false;
+        }
         // Retain under the lock, complete outside it: CompleteFrames blocks and would otherwise
         // stall a concurrent EncodeFrame.
         VTCompressionSessionRef compressionSession = nullptr;
@@ -2336,6 +2350,7 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
         }
         VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
         CFRelease(compressionSession);
+        flush.Finish();
 
         if (inFlightFrameCount_.load() == 0)
         {
@@ -3073,7 +3088,8 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
             const bool locked = this->LockSession(sessionLock);
             VTCompressionSessionRef compressionSession =
                 locked ? (VTCompressionSessionRef)this->videoToolbox_.session : nullptr;
-            if (this->shuttingDown_.load() || EncoderHangs() || compressionSession == nullptr)
+            oxrsys::encoder_hang::Call submit;
+            if (!submit || this->shuttingDown_.load() || EncoderHangs() || compressionSession == nullptr)
             {
                 context->encodeSubmitFinished = Clock::now();
                 failedContext = context;
@@ -3115,6 +3131,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                     frameProps,
                     reinterpret_cast<void*>(static_cast<uintptr_t>(cookie)),
                     nullptr);
+                submit.Finish();
                 if (videoRangeBuffer != nullptr)
                 {
                     CVPixelBufferRelease(videoRangeBuffer);
@@ -3405,6 +3422,11 @@ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
                 return;
             }
 
+            oxrsys::encoder_hang::Call change;
+            if (!change)
+            {
+                return;
+            }
             previousBitrateMbps = bitrateMbps_;
             notifyHelper = useHelper_.load();
 

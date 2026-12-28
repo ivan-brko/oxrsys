@@ -800,3 +800,32 @@ TEST_CASE("Two consecutive late setups stop only this process until restart", "[
     watch.EncodedPicture();
     CHECK(watch.OpensNoMore());
 }
+
+TEST_CASE("Exit seals setup, close and submit without losing either side of a callback", "[guests2]")
+{
+    Watch watch;
+    REQUIRE(watch.TakePlace());
+    Call submit(watch);
+    REQUIRE(static_cast<bool>(submit));
+    watch.Seal(); // after grant but before publication
+    CHECK_FALSE(static_cast<bool>(Call(watch)));
+    CHECK(watch.Undecided(NowNs()));
+    const auto picture = watch.Submitted(NowNs());
+    SECTION("synchronous answer with a call still on the stack")
+    {
+        watch.Answered(picture, NowNs(), true);
+        CHECK(watch.Undecided(NowNs()));
+        submit.Finish();
+    }
+    SECTION("asynchronous answer published after seal")
+    {
+        submit.Finish();
+        CHECK(watch.Undecided(NowNs()));
+        watch.Answered(picture, NowNs(), true);
+    }
+    CHECK_FALSE(watch.Outstanding());
+    Watch idle;
+    HoldBeforeEnd(idle);
+    CHECK_FALSE(idle.TakePlace());
+    CHECK_FALSE(idle.Admit(NowNs()));
+}
