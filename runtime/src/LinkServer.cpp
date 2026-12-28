@@ -718,7 +718,7 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
             {
                 RuntimeStatus::SetLastError(encoder_hang::MayOpenSession()
                                                 ? "Quest Link encoder could not start within the USB frame limit"
-                                                : encoder_hang::kMessage);
+                                                : encoder_hang::Refusal());
                 encoderFailed_.store(true);
                 return;
             }

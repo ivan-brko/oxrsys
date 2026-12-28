@@ -1369,3 +1369,27 @@ TEST_CASE("What a second process of the same start of the Mac gets", "[.second-p
         [stand.queue release];
     }
 }
+
+TEST_CASE("Two late lists refuse a third before enumeration", "[guests1]")
+{
+    @autoreleasepool
+    {
+        Recover recover;
+        Lines lines;
+        Stand stand;
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            Chip().inList = [] { std::this_thread::sleep_for(650ms); };
+            VideoEncoder encoder;
+            CHECK_FALSE(stand.Start(encoder));
+            CHECK(encoder.Shutdown());
+        }
+        CHECK(lines.With("late during two") == 1);
+        CHECK_FALSE(std::filesystem::exists(OwnMarker()));
+        const int before = Chip().Calls();
+        VideoEncoder next;
+        CHECK_FALSE(stand.Start(next));
+        CHECK(Chip().Calls() == before);
+        [stand.queue release];
+    }
+}

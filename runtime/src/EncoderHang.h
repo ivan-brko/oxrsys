@@ -89,11 +89,28 @@ public:
 
     // From now on this process opens no session any more (MayOpenSession). A hang says it by itself.
     void OpenNoMore() { openNoMore_ = true; }
-    bool OpensNoMore() const { return openNoMore_; }
+    bool OpensNoMore() const { return openNoMore_ || lateStop_; }
+    // A late setup is still an answer. Refuse further opens locally, without a marker or exit hold.
+    void SetupFinished(bool late)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!openNoMore_ && !lateStop_)
+        {
+            lateStop_ = late && previousLate_;
+            previousLate_ = late;
+        }
+    }
+    void EncodedPicture()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previousLate_ = false;
+    }
+    bool LateStop() const { return lateStop_ && !openNoMore_; }
     // Only for a test program that has several hangs in one process.
     void ForgetForTesting()
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        previousLate_ = lateStop_ = false;
         openNoMore_ = false;
         place_ = 0;
         placeKept_ = false;
@@ -240,6 +257,8 @@ private:
     int64_t waitedNs_ = 0; // by the oldest one, in the time in which somebody looked
     int64_t lookedNs_ = 0;
     int64_t hungAtNs_ = 0;
+    bool previousLate_ = false;
+    std::atomic<bool> lateStop_{false};
     bool hung_ = false;
     bool failed_ = false;
     bool hangToTell_ = false;
@@ -332,6 +351,12 @@ inline constexpr const char* kMessage =
 
 // This process' watch. Never destroyed: callbacks may still come while the process ends.
 Watch& ProcessWatch();
+inline constexpr const char* kLateMessage =
+    "The video encoder was late during two consecutive setups. Restart the application.";
+inline const char* Refusal(const Watch& watch = ProcessWatch())
+{
+    return watch.LateStop() ? kLateMessage : kMessage;
+}
 // Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
 int64_t NowNs();
 // How long the Mac has slept since its start.

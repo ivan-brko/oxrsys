@@ -778,3 +778,25 @@ TEST_CASE("One encoder: none of the four wishes for a second one is granted, and
     }
     spdlog::default_logger()->sinks().pop_back();
 }
+
+TEST_CASE("Two consecutive late setups stop only this process until restart", "[guests1]")
+{
+    Watch watch;
+    watch.SetupFinished(true);
+    CHECK_FALSE(watch.OpensNoMore());
+    watch.EncodedPicture();
+    watch.SetupFinished(true);
+    CHECK_FALSE(watch.OpensNoMore());
+    watch.SetupFinished(false);
+    watch.SetupFinished(true);
+    CHECK_FALSE(watch.OpensNoMore());
+    watch.SetupFinished(true);
+    CHECK(watch.OpensNoMore());
+    CHECK_FALSE(MayOpenSession(watch, "", "", 0));
+    CHECK(std::string(Refusal(watch)).find("late") != std::string::npos);
+    CHECK_FALSE(watch.Hung(0));
+    CHECK(watch.TakeChange() == Watch::Change::None);
+    CHECK(watch.HoldLeftNs(0) == 0);
+    watch.EncodedPicture();
+    CHECK(watch.OpensNoMore());
+}

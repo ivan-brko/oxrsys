@@ -678,7 +678,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         RuntimeStatus::SetLastError(error);
         return false;
     }
-    RuntimeStatus::SetLastError(EncoderMustRest() ? oxrsys::encoder_hang::kMessage : "");
+    RuntimeStatus::SetLastError(EncoderMustRest() ? oxrsys::encoder_hang::Refusal() : "");
     if (config.encoderRenewal)
     {
         static_cast<void>(oxrsys::one_encoder::Allowed(oxrsys::one_encoder::Wish::Renewal)); // the log says so at the start
@@ -2596,7 +2596,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         return;
     }
 
-    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::kMessage : connectError);
+    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::Refusal() : connectError);
     if (encoderReady)
     {
         const char* transportName = oxrsys::streaming_transport::UdpTransportName(udpTransport);
@@ -2954,7 +2954,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         return;
     }
 
-    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::kMessage : connectError);
+    RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::Refusal() : connectError);
     if (encoderReady)
     {
         RuntimeStatus::SetStreaming("usb_adb", clientName);

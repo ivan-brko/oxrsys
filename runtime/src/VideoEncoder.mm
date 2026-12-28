@@ -975,7 +975,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // back, on whatever way it comes to that.
     if (!forceSoftwareForTesting_ && !place_.Take())
     {
-        spdlog::error("VideoEncoder: no new encoder session: the Mac's encoder does not answer, or another session is open");
+        spdlog::error("VideoEncoder: no new encoder session: {}", oxrsys::encoder_hang::ProcessWatch().LateStop()
+                          ? oxrsys::encoder_hang::kLateMessage : "encoder unavailable or another session open");
         return false;
     }
     setupInTime_ = true;
@@ -1005,10 +1006,11 @@ bool VideoEncoder::EndSetup()
     watch.Answered(std::exchange(setupNumber_, 0), nowNs, true);
     spdlog::info("VideoEncoder: encoder setup took {:.0f} ms", (nowNs - setupStartedNs_) / 1e6);
     // The hang may have been over before anybody looked; the lock for this process stays, and it counts for this session too.
+    watch.SetupFinished(late);
     setupInTime_ = !watch.OpensNoMore();
     if (!setupInTime_)
     {
-        spdlog::error("VideoEncoder: the Mac's encoder stopped answering during the setup; the session is closed again");
+        spdlog::error("VideoEncoder: {}", oxrsys::encoder_hang::Refusal(watch));
     }
     setupLate_ = late;
     return setupInTime_;

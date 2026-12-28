@@ -140,6 +140,10 @@ uint64_t PictureIn()
 
 void PictureOut(uint64_t number, bool encoded)
 {
+    if (encoded)
+    {
+        ProcessWatch().EncodedPicture();
+    }
     ProcessWatch().Answered(number, NowNs(), encoded);
     Write(ProcessSleepLog().Answered(number, NowNs(), SleptNs(), encoded));
 }
@@ -215,6 +219,10 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
     if (Hung(watch, directory, nowNs) || watch.Late(nowNs))
     {
         return false;
+    }
+    if (watch.LateStop())
+    {
+        return false; // EndSetup logged the reason once
     }
     if (watch.OpensNoMore())
     {
