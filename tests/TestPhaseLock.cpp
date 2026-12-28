@@ -2167,6 +2167,108 @@ TEST_CASE("Phase lock's start-up hold rides out the starts of the villa on 24 De
     }
 }
 
+// Three more starts from the logs, all given up by no_lock: 28 December, not worn, and 25 and 23 December, worn (aim 5.5,
+// 5.5 and 3.5 ms). The points are the log's lines, in seconds after the first report (the first line's time less its used
+// reports at 90 Hz); phase = aim + error + offset, as above. In the logs too:
+// - the lead of the first reports: the line's lead + explained, always the same sum. It is the median of the first 8, so
+//   the lead had not moved much by then: it stands still for 0.09 s here;
+// - lead and error are medians of up to 31 reports, so a line shows what the reports said about half of those earlier;
+// - between which phases the start was: the first line's lowest and highest error, with the grid not moved yet.
+// Assumed: where between those two it was, straight lines between the points, and after the give-up, where the logs have
+// no error any more, a phase that goes with the lead. The rule that took no period off gives up at 2.38, 1.19 and 0.50 s
+// from the phase in firstMs, the logs in the second up to 2.47 s, just after 1.19 s and just after 0.50 s (the grid
+// hardly moved after the last two). firstMs is the lowest phase, one between (chosen for that moment) and the highest.
+// The rule of today has to hold from each phase that the logs allow.
+TEST_CASE("Phase lock's start-up hold rides out three more starts, of 23, 25 and 28 December", "[phase-lock]")
+{
+    struct Point
+    {
+        double s;
+        double leadMs;
+        double phaseMs;     // up to the give-up's line
+        double explainedMs; // the log's, up to there too
+    };
+    struct Start
+    {
+        const char* name;
+        int64_t extraNs;
+        double lowestMs, firstMs, highestMs; // the phase at the first report
+        size_t gaveUp;                       // the point of the give-up's line
+        std::vector<Point> points;           // the first one: the first report
+    };
+    const std::vector<Start> starts = {
+        {"28 December, 02:19:34", 4'000'000, 5.79, 5.79, 9.01, 3,
+         {{0.0, 31.19, 0, 0}, {0.46, 29.71, 8.98, 1.48}, {1.46, 26.04, 1.46, 5.15}, {2.47, 25.23, -0.50, 5.96},
+          {3.48, 24.02, 0, 0}, {4.48, 23.16, 0, 0}, {5.48, 22.34, 0, 0}, {6.48, 22.34, 0, 0}, {7.48, 22.08, 0, 0},
+          {8.48, 21.85, 0, 0}, {9.49, 21.52, 0, 0}, {12.52, 21.93, 0, 0}, {21.56, 22.03, 0, 0}, {32.62, 21.37, 0, 0}}},
+        {"25 December, 14:57:33", 4'000'000, 5.92, 6.87, 7.36, 3,
+         {{0.0, 35.30, 0, 0}, {0.18, 33.73, 7.79, 1.57}, {1.19, 26.54, 3.63, 8.76}, {2.20, 26.29, 3.33, 9.01},
+          {3.20, 25.76, 0, 0}, {4.21, 24.66, 0, 0}, {5.22, 23.20, 0, 0}, {6.22, 22.80, 0, 0}, {7.22, 22.48, 0, 0},
+          {8.22, 22.00, 0, 0}, {9.22, 21.88, 0, 0}, {12.24, 21.83, 0, 0}, {20.28, 21.58, 0, 0}, {31.33, 21.76, 0, 0}}},
+        {"23 December, 19:22:37", 2'000'000, 1.59, 5.71, 5.71, 2,
+         {{0.0, 36.37, 0, 0}, {0.50, 27.79, 2.10, 8.59}, {1.51, 26.39, 2.00, 9.98}, {2.51, 25.74, 0, 0},
+          {3.52, 25.78, 0, 0}, {4.52, 23.86, 0, 0}, {5.53, 22.95, 0, 0}, {6.53, 22.44, 0, 0}, {7.53, 22.20, 0, 0},
+          {8.54, 21.60, 0, 0}, {9.54, 21.79, 0, 0}, {12.56, 21.41, 0, 0}, {20.62, 21.67, 0, 0}, {30.70, 21.60, 0, 0}}}};
+    for (const Start& start : starts)
+    {
+        std::vector<double> firsts = {start.firstMs};
+        for (int i = 0; i <= 8; ++i)
+        {
+            firsts.push_back(start.lowestMs + i * (start.highestMs - start.lowestMs) / 8);
+        }
+        for (const double firstMs : firsts)
+        {
+            std::vector<Point> points = start.points; // when the reports said it
+            for (Point& point : points)
+            {
+                point.s -= std::min(point.s * 90.0, 31.0) / 2 / 90.0;
+            }
+            points.front().phaseMs = firstMs;
+            points.insert(points.begin() + 1, {0.09, points.front().leadMs, firstMs, 0});
+            const Point last = points[start.gaveUp + 1];
+            const auto between = [&](double s, double Point::*value) {
+                for (size_t i = 1; i < points.size(); ++i)
+                {
+                    if (s <= points[i].s)
+                    {
+                        const double share = (s - points[i - 1].s) / (points[i].s - points[i - 1].s);
+                        return points[i - 1].*value + share * (points[i].*value - points[i - 1].*value);
+                    }
+                }
+                return points.back().*value;
+            };
+            const auto lead = [&](double s) { return static_cast<int64_t>(between(s, &Point::leadMs) * 1e6); };
+            const auto phase = [&](double s) {
+                const double ms = s <= last.s ? between(s, &Point::phaseMs)
+                                              : last.phaseMs + last.leadMs - between(s, &Point::leadMs);
+                return static_cast<int64_t>(ms * 1e6);
+            };
+            Controller controller(
+                Settings{.targetNs = 1'500'000, .targetExtraNs = start.extraNs, .targetFixed = true});
+            size_t line = 1;
+            double farthestMs = 0.0; // the replay's explained move from the log's
+            double lockedSince = -1.0;
+            const StreamOutcome o =
+                RunStream(controller, kPeriod, 40.0, phase, lead, [&](double s, const Controller& c) {
+                    if (line <= start.gaveUp && s >= start.points[line].s)
+                    {
+                        const double explainedMs = static_cast<double>(c.ExplainedNs()) / 1e6;
+                        farthestMs = std::max(farthestMs, std::fabs(explainedMs - start.points[line].explainedMs));
+                        ++line;
+                    }
+                    lockedSince = c.CurrentState() != State::Locked ? -1.0 : lockedSince < 0 ? s : lockedSince;
+                });
+            INFO(start.name << ", from " << firstMs << " ms: explained within " << farthestMs << " ms of the log, gave up "
+                            << o.giveUps << " (" << GiveUpReasonName(o.lastGiveUp) << ") at " << o.firstGiveUpSeconds
+                            << " s, locked for good since " << lockedSince << " s");
+            CHECK(line == start.gaveUp + 1);
+            CHECK(farthestMs < 0.3); // the leads do what the log says, or this tests nothing
+            CHECK(o.giveUps == 0);
+            CHECK(o.lastState == State::Locked);
+        }
+    }
+}
+
 // The other side of it. Reports that slide by more than the hold allows still end it (no_lock), also when the leads explain
 // a part of it in the same direction: no period is taken off then. Where they explain nearly a period, the grid's own
 // bound is there first (budget). 2.5 ms a second: the lock follows that locked, so that
