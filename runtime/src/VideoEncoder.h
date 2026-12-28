@@ -134,6 +134,7 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t fps,
                     uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
                     oxr::protocol::VideoCodec codec);
+    const char* StartErrorOr(const char* fallback) const { return place_.ErrorOr(fallback); }
     // The settings of this encoder's session (after Initialize).
     SessionSettings GetSessionSettings() const;
     // Initialize with exactly these settings, config included: the live config is not read, so a renewal after a

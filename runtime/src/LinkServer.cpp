@@ -712,13 +712,16 @@ void LinkServer::EncodeLoop(uint16_t codec, size_t limit, bool legacy, uint32_t 
         {
             // encoder_input = "nv12" is for the OXRSys player's stream; Meta's Link decoder keeps BGRA input.
             encoder_->SetQuestLinkEncoder(true);
-            if (size.width < 256 || size.height < 128 ||
-                !encoder_->Initialize(size.width, size.height, refreshHz_.load(), bitrate,
-                                     graphicsContext_, format))
+            const bool tooSmall = size.width < 256 || size.height < 128;
+            if (tooSmall || !encoder_->Initialize(size.width, size.height, refreshHz_.load(), bitrate,
+                                                  graphicsContext_, format))
             {
-                RuntimeStatus::SetLastError(encoder_hang::MayOpenSession()
-                                                ? "Quest Link encoder could not start within the USB frame limit"
-                                                : encoder_hang::Refusal());
+                const char* error = "Quest Link encoder could not start within the USB frame limit";
+                if (!tooSmall)
+                {
+                    error = encoder_->StartErrorOr(error);
+                }
+                RuntimeStatus::SetLastError(encoder_hang::MayOpenSession() ? error : encoder_hang::Refusal());
                 encoderFailed_.store(true);
                 return;
             }

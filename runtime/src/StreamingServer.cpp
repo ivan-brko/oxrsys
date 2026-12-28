@@ -2578,7 +2578,8 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible WiFi codec");
-                    connectError = "The video encoder failed to initialize for every compatible codec";
+                    connectError = encoder_->StartErrorOr(
+                        "The video encoder failed to initialize for every compatible codec");
                     encoder_.reset();
                 }
             }
@@ -2936,7 +2937,8 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible USB ADB codec");
-                    connectError = "The video encoder failed to initialize for every compatible codec";
+                    connectError = encoder_->StartErrorOr(
+                        "The video encoder failed to initialize for every compatible codec");
                     encoder_.reset();
                 }
             }

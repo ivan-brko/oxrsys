@@ -238,11 +238,13 @@ public:
     }
 
     // Observe all work, including answers published by calls admitted before Seal.
-    bool Undecided(int64_t nowNs)
+    bool Undecided(int64_t nowNs, bool includeLocal = true)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Look(nowNs);
-        return !hung_ && (!calls_.empty() || (place_ != 0 && !pictures_.empty()));
+        const bool pending = includeLocal ? !calls_.empty() :
+            std::any_of(calls_.begin(), calls_.end(), [](const auto& entry) { return entry.second.running; });
+        return !hung_ && (pending || (place_ != 0 && !pictures_.empty()));
     }
     bool Outstanding()
     {
@@ -560,9 +562,8 @@ bool MayOpenSession(Watch& watch, const std::string& directory, const std::strin
 void LeftBehind(Watch& watch);
 // The last try of a destructor: whatever has not drained by now is left behind, hang or not.
 std::atomic<bool>& LastTry();
-// For the end of the process: waits until it is clear whether the hardware hangs, when something is out and the place is taken
-// (up to 2 s). Then returns when no picture is in the encoder any more or the time to hold is over. While something is out the
-// library stays in memory.
+// At exit wait up to four awake minutes for unresolved work, pinning code if work remains.
+// A detected hardware hang still gets its own full hold from the time of detection.
 void HoldBeforeEnd(Watch& watch);
 
 // The one place for a session of the hardware encoder, with the thread that looks while it is taken. Any thread.
@@ -580,7 +581,7 @@ public:
     ~Place() { StopLooking(); }
 
     // 0: no session may be opened. Otherwise the number for GiveBack.
-    uint64_t Take();
+    uint64_t Take(const char** lockError = nullptr);
     // After the session is closed, or when none was made. The thread has ended before the place is free. Without effect with
     // another number and after LeftBehind: then the place stays taken and the thread goes on looking.
     void GiveBack(uint64_t number);
@@ -593,7 +594,7 @@ public:
 private:
     void JoinLocked();
     void LookUntilStopped();
-    bool LockDevice();
+    const char* LockDevice();
     void Release(uint64_t number);
 
     Watch& watch_;
@@ -620,8 +621,15 @@ public:
 
     bool Take();
     void GiveBack();
+    // Per reservation, so a concurrent attempt cannot change another caller's status.
+    const char* ErrorOr(const char* fallback) const
+    {
+        const char* error = lockError_.load();
+        return error ? error : fallback;
+    }
 
 private:
+    std::atomic<const char*> lockError_{nullptr};
     std::atomic<uint64_t> number_{0};
 };
 

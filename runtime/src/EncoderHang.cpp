@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -308,8 +309,25 @@ bool Retry::May(Watch& watch, const std::string& directory, const std::string& b
 void HoldBeforeEnd(Watch& watch)
 {
     watch.Seal();
-    while (watch.Undecided(NowNs()))
+    // Local work may never return. Bound this decision loop independently of
+    // the full hold below, which starts only at a diagnosed hardware hang.
+    const int64_t from = NowNs();
+    bool warned = false;
+    for (;;)
     {
+        const int64_t now = NowNs();
+        const int64_t waited = now - from;
+        // A driver call starting just before the local limit still needs a decision.
+        if (!watch.Undecided(now, waited < 240'000'000'000))
+        {
+            break;
+        }
+        if (!warned && waited >= 2'000'000'000)
+        {
+            warned = true;
+            std::fputs("OXRSys: Still waiting for video work to finish. Please leave the application open.\n", stderr);
+            std::fflush(stderr);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (watch.Outstanding())
@@ -332,11 +350,11 @@ void HoldBeforeEnd(Watch& watch)
 
 // Never unlink or rename the inode. The kernel drops ownership on last close, even on _exit.
 // The hang marker has a different lifetime and is still checked after acquisition.
-bool Place::LockDevice()
+const char* Place::LockDevice()
 {
     if (!directory_)
     {
-        return true;
+        return nullptr;
     }
     std::error_code error;
     std::filesystem::create_directories(*directory_, error);
@@ -347,16 +365,23 @@ bool Place::LockDevice()
         if (fd >= 0)
         {
             struct stat info{};
-            if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && flock(fd, LOCK_EX | LOCK_NB) == 0)
+            if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode))
             {
-                device_ = fd;
-                return true;
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+                {
+                    device_ = fd;
+                    return nullptr;
+                }
+                if (errno == EWOULDBLOCK)
+                {
+                    close(fd);
+                    return "Another application is using the headset's encoder. Close that application and try again.";
+                }
             }
             close(fd);
         }
     }
-    spdlog::warn("EncoderHang: another process owns the encoder or its lock is unavailable");
-    return false;
+    return "The application could not check whether the headset's encoder is free. Check access to the OXRSys folder.";
 }
 
 void Place::Release(uint64_t number)
@@ -367,8 +392,12 @@ void Place::Release(uint64_t number)
     }
 }
 
-uint64_t Place::Take()
+uint64_t Place::Take(const char** lockError)
 {
+    if (lockError)
+    {
+        *lockError = nullptr;
+    }
     std::unique_lock<std::mutex> lock(threadMutex_, std::try_to_lock);
     if (!lock)
     {
@@ -384,7 +413,17 @@ uint64_t Place::Take()
         }
         return 0;
     }
-    if (!LockDevice() || !mayOpen_())
+    if (const char* error = LockDevice())
+    {
+        if (lockError)
+        {
+            *lockError = error;
+        }
+        spdlog::warn("EncoderHang: {}", error);
+        Release(number);
+        return 0;
+    }
+    if (!mayOpen_())
     {
         Release(number);
         return 0;
@@ -470,7 +509,9 @@ void Place::LookUntilStopped()
 bool Reservation::Take()
 {
     GiveBack();
-    number_ = ProcessPlace().Take();
+    const char* error = nullptr;
+    number_ = ProcessPlace().Take(&error);
+    lockError_ = error;
     return number_ != 0;
 }
 
