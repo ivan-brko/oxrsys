@@ -306,13 +306,16 @@ bool Retry::May(Watch& watch, const std::string& directory, const std::string& b
     return false;
 }
 
+void PauseBeforeRetry()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
 void HoldBeforeEnd(Watch& watch)
 {
-    watch.Seal();
+    const int64_t from = watch.Seal();
     // Local work may never return. Bound this decision loop independently of
     // the full hold below, which starts only at a diagnosed hardware hang.
-    const int64_t from = NowNs();
-    bool warned = false;
     for (;;)
     {
         const int64_t now = NowNs();
@@ -322,11 +325,16 @@ void HoldBeforeEnd(Watch& watch)
         {
             break;
         }
-        if (!warned && waited >= 2'000'000'000)
+        if (waited >= 2'000'000'000 && watch.ClaimWaitWarning())
         {
-            warned = true;
-            std::fputs("OXRSys: Still waiting for video work to finish. Please leave the application open.\n", stderr);
+            constexpr const char* message = "Still waiting for video work to finish. Please leave the application open.";
+            std::fputs(message, stderr);
+            std::fputc('\n', stderr);
             std::fflush(stderr);
+            if (const auto report = reportExitWait.load())
+            {
+                report(message);
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -375,7 +383,7 @@ const char* Place::LockDevice()
                 if (errno == EWOULDBLOCK)
                 {
                     close(fd);
-                    return "Another application is using the headset's encoder. Close that application and try again.";
+                    return "Another app is using the headset. Quit that application normally, do not force it.";
                 }
             }
             close(fd);

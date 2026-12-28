@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "RuntimeStatus.h"
+#include "EncoderHang.h"
 #include "Config.h"
 #include "RuntimePlatform.h"
 
@@ -243,20 +244,21 @@ void WriteStatusLocked(const std::string& state,
                        const std::string& transport,
                        const std::string& clientName)
 {
-    const Config& config = Config::Get();
+    // A final wait can report after Config teardown. Keep only the two immutable paths.
+    static const auto* paths = new std::pair(Config::Get().appSupportDir, Config::Get().runtimeStatusPath);
     // The persistent Link Home process owns the headset and status file,
     // including while a launched game is shutting its OpenXR instance down.
     if (std::getenv("OXRSYS_LINK_HOME_CLIENT"))
         return;
     std::error_code ec;
-    std::filesystem::create_directories(config.appSupportDir, ec);
+    std::filesystem::create_directories(paths->first, ec);
     if (ec)
     {
         return;
     }
 
     const std::string deviceType = DeviceTypeForClientName(clientName);
-    const std::string tempPath = config.runtimeStatusPath + ".tmp";
+    const std::string tempPath = paths->second + ".tmp";
 
     std::ofstream file(tempPath, std::ios::trunc);
     if (!file.is_open())
@@ -303,7 +305,7 @@ void WriteStatusLocked(const std::string& state,
         return;
     }
 
-    std::filesystem::rename(tempPath, config.runtimeStatusPath, ec);
+    std::filesystem::rename(tempPath, paths->second, ec);
     if (ec)
     {
         std::filesystem::remove(tempPath, ec);
@@ -323,6 +325,7 @@ void RuntimeStatus::SetApplicationName(const std::string& applicationName)
     CurrentDiagnostics().linkPhase.clear();
     CurrentDiagnostics().waitingForClient = false;
     ApplicationName() = applicationName;
+    oxrsys::encoder_hang::reportExitWait = [](const char* message) { RuntimeStatus::SetLastError(message); };
     CurrentState() = "idle";
     CurrentTransport().clear();
     CurrentClientName().clear();

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Run the production exit loop with a virtual clock and the real file lock with another process."""
 import fcntl
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +24,8 @@ errors = re.findall(r'connectError = [^;]*failed to initialize for every compati
 status = "RuntimeStatus::SetLastError(!encoderReady && EncoderMustRest() ? oxrsys::encoder_hang::Refusal() : connectError);"
 if len(errors) != 2 or server.count(status) != 2:
     raise SystemExit("Check both streaming handlers")
+mac = (source / "RuntimeStatus.cpp").read_text().replace('#include "Config.h"', "")
+mac = mac.replace('#include "RuntimePlatform.h"', "")
 program = r'''
 #include "EncoderHang.h"
 #include <cerrno>
@@ -34,6 +37,12 @@ program = r'''
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+struct Config {
+    std::string appSupportDir, runtimeStatusPath;
+    static Config& Get() { static Config value; return value; }
+};
+namespace oxrsys::runtime_platform { int ProcessId() { return getpid(); } }
+''' + mac + r'''
 namespace spdlog { void warn(auto...) {} void error(auto...) {} }
 namespace oxrsys::encoder_hang {
 int64_t tick = 0;
@@ -68,7 +77,8 @@ std::atomic<void (*)(Worker)>& LaunchHookForTesting()
     static std::atomic<void (*)(Worker)> hook{nullptr};
     return hook;
 }
-''' + section(hang, 'void HoldBeforeEnd(', 'void StopWatching()').replace(
+std::atomic<bool>& LastTry() { static std::atomic<bool> last{false}; return last; }
+''' + section(hang, 'void PauseBeforeRetry(', 'void StopWatching()').replace(
     'std::this_thread::sleep_for(', 'advance('
 ).replace('std::fputs(', 'warnOnce(') + r'''
 }
@@ -78,7 +88,7 @@ struct Encoder {
     Reservation place_;
 ''' + section(video, "    const char* StartErrorOr", "    // The settings of this encoder") + r'''
 };
-struct RuntimeStatus {
+struct LinkStatus {
     static inline std::string message;
     static void SetLastError(const char* error) { message = error; }
 };
@@ -89,6 +99,11 @@ int main(int, char** argv)
     if (mode == "idle" || mode == "local" || mode == "back" || mode == "driver")
     {
         if (mode != "idle") ticket = watch.Admit(0);
+        Config::Get() = {directory, directory + "/" + mode + ".json"};
+        RuntimeStatus::SetApplicationName("Test");
+        RuntimeStatus::ClearApplicationName();
+        // Failure in TryToEnd runs the first hold. Unload calls it again unconditionally.
+        if (TryToEnd([] { return false; }, watch)) return 21;
         HoldBeforeEnd(watch);
         if (watch.Admit(tick)) return 10;
         if (mode == "driver") return !(pinned && watch.Hung(tick) && tick == 481 * second);
@@ -101,13 +116,13 @@ int main(int, char** argv)
     if (mode == "free") return !encoder.place_.Take() || std::string(encoder.StartErrorOr("ok")) != "ok";
     if (encoder.place_.Take()) return 12;
     const std::string expected = mode == "busy"
-        ? "Another application is using the headset's encoder. Close that application and try again."
+        ? "Another app is using the headset. Quit that application normally, do not force it."
         : "The application could not check whether the headset's encoder is free. Check access to the OXRSys folder.";
     std::string connectError;
 ''' + ''.join(expr + '\nif (connectError != expected) return 13;\nconnectError.clear();\n' for expr in errors) + '''
     const bool tooSmall = false;
-''' + section(link, '                const char* error = "Quest Link encoder', '                encoderFailed_.store') + '''
-    return RuntimeStatus::message != expected;
+''' + section(link, '                const char* error = "Quest Link encoder', '                encoderFailed_.store').replace("RuntimeStatus::", "LinkStatus::") + '''
+    return LinkStatus::message != expected;
 }
 '''
 with tempfile.TemporaryDirectory() as temp:
@@ -119,6 +134,11 @@ with tempfile.TemporaryDirectory() as temp:
         run = subprocess.run([exe, mode, temp], capture_output=True, text=True)
         if run.returncode or run.stderr.count("Still waiting") != int(mode in ("local", "driver")):
             raise SystemExit(f"{mode} failed ({run.returncode}) {run.stderr}")
+        if mode in ("local", "driver", "idle", "back"):
+            error = json.loads((Path(temp) / (mode + ".json")).read_text())["last_error"]
+            expected = "Still waiting for video work to finish. Please leave the application open."
+            if error != (expected if mode in ("local", "driver") else ""):
+                raise SystemExit(f"{mode} wrong Mac status {error!r}")
         print(mode, "passed")
 
     for scenario in ("idle", "back", "local", "driver"):

@@ -41,7 +41,12 @@ struct Settings
     int64_t holdNs = 240'000'000'000;
 };
 
-// The pictures that are in the hardware encoder, of all encoders of this process. Reads no clock. Any thread.
+// Awake time in nanoseconds.
+int64_t NowNs();
+// Registered by the Mac status writer when the application starts.
+inline std::atomic<void (*)(const char*)> reportExitWait{nullptr};
+
+// Driver calls and outstanding pictures for all encoders in this process. Any thread.
 class Watch
 {
 public:
@@ -52,10 +57,20 @@ public:
 
     // Seal and Admit share a lock. A granted submit can still publish its callback ticket
     // after Seal, while the independent call ticket covers the handoff through return.
-    void Seal()
+    int64_t Seal()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        sealed_ = true;
+        if (!sealed_)
+        {
+            sealed_ = true;
+            sealedAt_ = NowNs();
+        }
+        return sealedAt_;
+    }
+    bool ClaimWaitWarning()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !std::exchange(warned_, true);
     }
     uint64_t Admit(int64_t nowNs)
     {
@@ -155,7 +170,7 @@ public:
     void ForgetForTesting()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        sealed_ = false;
+        sealed_ = warned_ = false;
         previousLate_ = lateStop_ = false;
         openNoMore_ = false;
         place_ = 0;
@@ -346,6 +361,8 @@ private:
     int64_t lookedNs_ = 0;
     int64_t hungAtNs_ = 0;
     bool sealed_ = false;
+    int64_t sealedAt_ = 0;
+    bool warned_ = false;
     bool previousLate_ = false;
     std::atomic<bool> lateStop_{false};
     bool hung_ = false;
@@ -450,8 +467,6 @@ inline const char* Refusal(const Watch& watch = ProcessWatch())
 enum class Worker { Watcher, Close };
 std::atomic<void (*)(Worker)>& LaunchHookForTesting();
 std::atomic<uint64_t (*)(int)>& ClockHookForTesting();
-// Nanoseconds that do not go on while the Mac sleeps: the hours asleep are not time without an answer.
-int64_t NowNs();
 // Arguments are evaluated before timing begins. Pause the caller for local processing
 // when the driver delivers a callback on its own stack.
 class Driver
@@ -644,6 +659,11 @@ bool Hangs();
 bool IsLate();
 bool MayOpenSession();
 
+// Only the retrying owner waits. Shutdown itself must return immediately on
+// contention, including when called back by the very worker being joined.
+inline thread_local bool lifecycleBusy = false;
+void PauseBeforeRetry();
+
 // For destructors, which cannot be tried again: stops up to 8 times, because a picture that is late may take 2 s until it
 // counts as a hang and its encoder is left behind. After that DrainOrLeave leaves behind what still has not drained, so that no
 // encoder makes a destructor abort. False: it did not stop for another reason, and the time to hold is over.
@@ -652,9 +672,14 @@ bool TryToEnd(Stop&& stop, Watch& watch = ProcessWatch())
 {
     for (int attempt = 0; attempt < 8; ++attempt)
     {
+        lifecycleBusy = false;
         if (stop())
         {
             return true;
+        }
+        if (lifecycleBusy)
+        {
+            PauseBeforeRetry();
         }
     }
     LastTry() = true;

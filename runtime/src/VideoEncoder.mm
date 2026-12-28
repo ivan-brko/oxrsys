@@ -2108,7 +2108,12 @@ bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void*
 bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
 {
     std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
-    return lock && ShutdownLocked(timeout);
+    if (!lock)
+    {
+        oxrsys::encoder_hang::lifecycleBusy = true;
+        return false;
+    }
+    return ShutdownLocked(timeout);
 }
 
 bool VideoEncoder::ShutdownLocked(std::chrono::nanoseconds timeout)
